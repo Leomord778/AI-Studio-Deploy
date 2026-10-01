@@ -1,0 +1,10 @@
+.env
+__pycache__/
+media/
+rendered_videos/
+store_proofs/
+payment-proofs/
+*.mp4
+*.wasm
+Add-Content .gitignore "`nffmpeg/`n*.wasm"
+Add-Content .gitignore "`nsfx_assets/`n*.mp3`n*.wav`n*.m4a`n*.ogg"
