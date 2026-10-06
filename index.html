@@ -3284,12 +3284,12 @@ Format strictly as JSON ONLY:
                 
 
                 {String(globalSettings.tool_status_downloader) !== 'false' && globalSettings.tool_status_downloader !== false && (
-                    <button onClick={() => navigateTo('downloader')} className={`p-6 md:p-8 rounded-3xl flex flex-col items-center justify-center text-center transition-transform hover:-translate-y-2 ${neoClass}`}>
-                        <div className="p-5 rounded-full bg-cyan-500/20 text-cyan-400 mb-4"><Download className="w-8 h-8"/></div>
-                        <h2 className="text-lg font-black mb-1">🎵 TikTok Downloader</h2>
-                        <p className="text-xs opacity-70">Watermark ကင်းစင်သော HD ဗီဒီယိုများ ရယူမည်</p>
-                    </button>
-                )}
+    <button onClick={() => navigateTo('downloader')} className={`p-6 md:p-8 rounded-3xl flex flex-col items-center justify-center text-center transition-transform hover:-translate-y-2 ${neoClass}`}>
+        <div className="p-5 rounded-full bg-cyan-500/20 text-cyan-400 mb-4"><Download className="w-8 h-8"/></div>
+        <h2 className="text-lg font-black mb-1">📥 Video Downloader</h2>
+        <p className="text-xs opacity-70">YouTube, TikTok & RedNote ဗီဒီယိုများ ရယူမည်</p>
+    </button>
+)}
 
                 {/* Ads Animator ခလုတ် */}
                 {String(globalSettings.tool_status_animator) !== 'false' && globalSettings.tool_status_animator !== false && (
@@ -3391,54 +3391,70 @@ Format strictly as JSON ONLY:
 
                         {currentView === 'downloader' && (
     <div className="max-w-2xl mx-auto space-y-6">
-        <div className={`p-6 md:p-8 rounded-3xl ${neoClass} space-y-4`}>
-            <h2 className="text-xl font-bold flex items-center gap-2 text-cyan-400">
-                <Download className="w-6 h-6" /> 🎵 TikTok Video Downloader
-            </h2>
-            <p className="text-xs opacity-70">
-                TikTok နှင့် Douyin ဗီဒီယိုများမှ Watermark မပါသော မူရင်း HD ဖိုင်ကို တိုက်ရိုက်ဒေါင်းလုဒ် ရယူနိုင်ပါသည်။
-            </p>
-            <div className="flex gap-2">
-                <input 
-                    type="url" 
-                    value={dlUrl} 
-                    onChange={e => setDlUrl(e.target.value)} 
-                    placeholder="Paste TikTok / Douyin Video Link here..." 
-                    className={`flex-1 p-3.5 rounded-xl outline-none text-xs ${neoPressedClass}`} 
-                />
-                <button 
-                    onClick={handleInspectVideo} 
-                    disabled={dlLoading || !dlUrl.trim()} 
-                    className="px-6 bg-cyan-500 hover:bg-cyan-600 text-black font-bold rounded-xl text-xs shadow-md transition-all flex items-center justify-center gap-1.5"
-                >
-                    {dlLoading ? (
-                        <>
-                            <Loader2 className="w-4 h-4 animate-spin"/>
-                            <span>ဒေါင်းလုဒ်ဆွဲနေသည်...</span>
-                        </>
-                    ) : (
-                        <>
-                            <Download className="w-4 h-4"/>
-                            <span>Download</span>
-                        </>
-                    )}
-                </button>
+        <div className={`p-6 md:p-8 rounded-3xl ${neoClass} space-y-6`}>
+            
+            {/* Header Title */}
+            <div>
+                <h2 className="text-xl font-bold flex items-center gap-2 text-cyan-400">
+                    <Download className="w-6 h-6" /> Video Downloader
+                </h2>
+                <p className="text-xs opacity-70 mt-1">
+                    YouTube၊ TikTok နှင့် RedNote ဗီဒီယိုများကို အောက်ပါ Tool များမှတစ်ဆင့် လွယ်ကူစွာ ဒေါင်းလုဒ် ရယူနိုင်ပါသည်။
+                </p>
             </div>
 
-            {dlLoading && (
-                <div className="space-y-1.5 pt-2">
-                    <div className="flex justify-between text-xs font-bold">
-                        <span className="text-cyan-400">{dlStatusText}</span>
-                        <span className="font-mono text-emerald-400">{dlProgress}%</span>
+            {/* 🔥 Direct Downloader Buttons with Official SVG Logos */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                {/* 1. YouTube Downloader Button */}
+                <a 
+                    href="https://en1.savefrom.net/1-youtube-video-downloader-22wW" 
+                    target="_blank" 
+                    rel="noopener noreferrer"
+                    className="p-5 rounded-2xl flex flex-col items-center justify-center text-center transition-all duration-200 hover:scale-105 bg-red-600/10 hover:bg-red-600/20 border border-red-500/30 text-red-400 group shadow-md"
+                >
+                    <div className="mb-2 group-hover:scale-110 transition-transform">
+                        <svg className="w-10 h-10 fill-[#FF0000]" viewBox="0 0 24 24">
+                            <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/>
+                        </svg>
                     </div>
-                    <div className="w-full h-2.5 bg-black/20 rounded-full overflow-hidden p-0.5">
-                        <div 
-                            className="bg-cyan-400 h-full rounded-full transition-all duration-200" 
-                            style={{ width: `${dlProgress}%` }}
-                        ></div>
+                    <span className="text-xs font-black">YouTube</span>
+                    <span className="text-[10px] opacity-75 mt-0.5">Video Download လုပ်ရန်</span>
+                </a>
+
+                {/* 2. TikTok Downloader Button */}
+                <a 
+                    href="https://ssstik.io/" 
+                    target="_blank" 
+                    rel="noopener noreferrer"
+                    className="p-5 rounded-2xl flex flex-col items-center justify-center text-center transition-all duration-200 hover:scale-105 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-400 group shadow-md"
+                >
+                    <div className="mb-2 group-hover:scale-110 transition-transform">
+                        <svg className="w-10 h-10 fill-current text-cyan-400 dark:text-cyan-300" viewBox="0 0 24 24">
+                            <path d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64 2.93 2.93 0 0 1 .88.13V9.4a6.84 6.84 0 0 0-1-.05A6.33 6.33 0 0 0 3 15.68 6.34 6.34 0 0 0 9.34 22a6.34 6.34 0 0 0 6.33-6.33V9.05a8.16 8.16 0 0 0 3.92.95V6.69z"/>
+                        </svg>
                     </div>
-                </div>
-            )}
+                    <span className="text-xs font-black">TikTok</span>
+                    <span className="text-[10px] opacity-75 mt-0.5">Video Download လုပ်ရန်</span>
+                </a>
+
+                {/* 3. RedNote (Xiaohongshu) Downloader Button */}
+                <a 
+                    href="https://dy.kukutool.com/en" 
+                    target="_blank" 
+                    rel="noopener noreferrer"
+                    className="p-5 rounded-2xl flex flex-col items-center justify-center text-center transition-all duration-200 hover:scale-105 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-400 group shadow-md"
+                >
+                    <div className="mb-2 group-hover:scale-110 transition-transform">
+                        <svg className="w-10 h-10" viewBox="0 0 24 24" fill="none">
+                            <rect width="24" height="24" rx="6" fill="#ff2442"/>
+                            <path d="M5.5 15.5V8.5H8C9.5 8.5 10.5 9.3 10.5 10.5C10.5 11.5 9.8 12.2 8.8 12.4L10.7 15.5H9.2L7.5 12.7H6.9V15.5H5.5ZM6.9 11.5H7.9C8.7 11.5 9.2 11.1 9.2 10.5C9.2 9.9 8.7 9.6 7.9 9.6H6.9V11.5ZM11.7 15.5V8.5H15.8V9.7H13.1V11.4H15.5V12.6H13.1V14.3H15.8V15.5H11.7ZM17 15.5V8.5H19.5C21.4 8.5 22.5 9.8 22.5 12C22.5 14.2 21.4 15.5 19.5 15.5H17ZM18.4 14.3H19.4C20.6 14.3 21.1 13.4 21.1 12C21.1 10.6 20.6 9.7 19.4 9.7H18.4V14.3Z" fill="white"/>
+                        </svg>
+                    </div>
+                    <span className="text-xs font-black">RedNote</span>
+                    <span className="text-[10px] opacity-75 mt-0.5">(小红书) Download လုပ်ရန်</span>
+                </a>
+            </div>
+
         </div>
     </div>
 )}
