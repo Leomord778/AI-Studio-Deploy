@@ -1498,7 +1498,7 @@
                                 generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: recapVoice } } } }
                             };
                             const keyQuery = currentOwnKey ? `?key=${encodeURIComponent(currentOwnKey)}` : '';
-                            const url = `/api/gemini/v1beta/models/gemini-2.5-flash:generateContent${keyQuery}`;
+                            const url = `/api/gemini/v1beta/models/gemini-3.8-flash-lite-tts:generateContent${keyQuery}`;
                             const res = await apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
                             const data = await res.json();
                             const pcmBase64 = data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
