@@ -63,6 +63,8 @@ products_col = db["products"]
 orders_col = db["store_orders"]
 notifications_col = db["notifications"]
 messages_col = db["messages"]
+video_jobs_col = db["video_jobs"]
+from mingala_engine import process_mingala_server_job
 
 SESSION_SECRET = os.getenv("SESSION_SECRET", "ai-studio-super-secret-key-2026")
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "778leomord@gmail.com").strip().lower()
@@ -2758,6 +2760,101 @@ async def assign_ffmpeg_worker(request: Request):
         "active_jobs": best_worker["active_jobs"],
         "online_workers": len(available)
     }
+    # --- 🚀 MINGALA 20-SLOT ASYNC SERVER VIDEO ENGINE ENDPOINTS ---
+@app.post("/api/mingala/jobs")
+async def create_mingala_job(
+    request: Request,
+    video: UploadFile = File(...),
+    settings_json: str = Form(...)
+):
+    email = get_request_email(request)
+    try:
+        parsed_settings = json.loads(settings_json)
+    except Exception:
+        parsed_settings = {}
+
+    dur_sec = float(parsed_settings.get("duration", 60))
+    key_mode = str(parsed_settings.get("key_mode", "server")).lower()
+    is_clone = parsed_settings.get("recap_engine") == "voice_clone"
+
+    # Credit ကြိုတင်စစ်ဆေးပြီး ဖြတ်တောက်ခြင်း (QA Error တက်ရင် အလိုအလျောက် ပြန်အမ်းပေးမည်)
+    cost, is_free, free_consumed = calculate_video_cost(email, dur_sec, is_voice_clone=is_clone, key_mode=key_mode)
+    user = users_col.find_one({"email": email})
+    deducted = 0
+    if email != ADMIN_EMAIL and not is_free:
+        if not user or user.get("credits", 0) < cost:
+            raise HTTPException(status_code=402, detail=f"Credit မလုံလောက်ပါ။ ({cost} Credits လိုအပ်သည်)")
+        users_col.update_one({"email": email}, {"$inc": {"credits": -cost}})
+        deducted = cost
+
+    if free_consumed > 0 and email != ADMIN_EMAIL:
+        today_str = current_utc().strftime("%Y-%m-%d")
+        if user.get("free_mins_date") == today_str:
+            users_col.update_one({"email": email}, {"$inc": {"free_mins_used": free_consumed}})
+        else:
+            users_col.update_one({"email": email}, {"$set": {"free_mins_date": today_str, "free_mins_used": free_consumed}})
+
+    job_id = uuid.uuid4().hex[:10]
+    work_dir = (MEDIA_ROOT / "mingala_jobs" / job_id).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    input_path = work_dir / f"source_{uuid.uuid4().hex[:6]}.mp4"
+
+    with open(input_path, "wb") as out_f:
+        while chunk := await video.read(1024 * 1024):
+            out_f.write(chunk)
+    await video.close()
+
+    parsed_settings["filename"] = video.filename or "video.mp4"
+    parsed_settings["_deducted_cost"] = deducted
+
+    job_doc = {
+        "job_id": job_id,
+        "email": email,
+        "filename": parsed_settings["filename"],
+        "status": "queued",
+        "stage_text": "Server Queue ထဲသို့ ရောက်ရှိပါပြီ...",
+        "total_chunks": 0,
+        "completed_chunks": 0,
+        "active_slots": 0,
+        "qa_report": None,
+        "result_url": None,
+        "video_id": None,
+        "error": None,
+        "created_at": current_utc(),
+        "expires_at": (current_utc() + timedelta(hours=48)).isoformat()
+    }
+    video_jobs_col.insert_one(job_doc)
+
+    # User ဖုန်းပိတ်/App ထွက်သွားလည်း Server တွင် ဆက်လုပ်မည့် Async Task
+    deps = {
+        "video_jobs_col": video_jobs_col,
+        "video_history_col": video_history_col,
+        "users_col": users_col,
+        "ADMIN_EMAIL": ADMIN_EMAIL,
+        "MEDIA_ROOT": MEDIA_ROOT,
+        "current_utc": current_utc,
+        "timedelta": timedelta,
+        "get_groq_keys": lambda: list(dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS)),
+        "call_universal_ai": call_universal_ai,
+        "send_telegram_notification": send_telegram_notification,
+        "create_notification": create_notification,
+        "upload_to_pixeldrain_pool": upload_to_pixeldrain_pool,
+    }
+    asyncio.create_task(
+        process_mingala_server_job(job_id, email, input_path, work_dir, parsed_settings, deps)
+    )
+
+    return {"status": "queued", "job_id": job_id}
+
+
+@app.get("/api/mingala/jobs")
+async def list_mingala_jobs(request: Request):
+    email = get_request_email(request)
+    docs = list(video_jobs_col.find({"email": email}, {"_id": 0}).sort("created_at", DESCENDING).limit(20))
+    for d in docs:
+        if isinstance(d.get("created_at"), datetime):
+            d["created_at"] = d["created_at"].strftime("%d/%m %H:%M")
+    return {"jobs": docs}
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 10000))
