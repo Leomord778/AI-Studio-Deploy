@@ -1,12 +1,10 @@
 fastapi
 uvicorn
-pymongo
-python-dotenv
+python-multipart
 httpx
 edge-tts
-python-multipart
-pydantic
 yt-dlp
+python-dotenv
+pymongo
 google-auth
 requests
-google-auth

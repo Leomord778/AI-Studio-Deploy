@@ -155,7 +155,11 @@ def init_db():
             "6727ef80-0b35-4e30-bc3d-a4fd3860fff3",
             "4c72e4b8-eed9-46dd-90fe-77f2668ec846",
             "2a1bfa65-c9f9-4de0-a21d-d5e82ed32412"
-        ])
+        ]),"ffmpeg_worker_urls": json.dumps([
+            "https://8000-agre7ehpqvvsabofjlwou76mou.instabox.tech",
+            "https://8000-agre7hhyiow56u3cimxitwqqsy.instabox.tech"
+        ]),
+        "ffmpeg_worker_secret": "recap-worker-secret-2026"
     }
     for key, value in defaults.items(): 
         settings_col.update_one({"key": key}, {"$setOnInsert": {"value": value}}, upsert=True)
@@ -617,7 +621,9 @@ SECRET_SETTINGS_KEYS = {
     "primary_provider",
     "secondary_provider",
     "primary_model",
-    "secondary_model"
+    "secondary_model",
+    "ffmpeg_worker_urls",
+    "ffmpeg_worker_secret"
 }
 
 
@@ -2679,6 +2685,79 @@ async def admin_adjust_user_credits(request: Request, data: dict):
         f"Admin မှ သင့်အကောင့်၏ လက်ကျန် Credit အား {new_credits} Credits သို့ ပြင်ဆင်သတ်မှတ်ပေးလိုက်ပါပြီခင်ဗျာ။"
     )
     return {"status": "success", "message": f"{target_email} ၏ Credit အား {new_credits} သို့ ပြင်ဆင်ပြီးပါပြီ။"}
+    # --- ⚡ MULTI-SERVER FFMPEG WORKER POOL LOAD BALANCER ---
+@app.get("/api/ffmpeg/pool-status")
+async def ffmpeg_pool_status():
+    doc = settings_col.find_one({"key": "ffmpeg_worker_urls"})
+    urls = [u.strip().rstrip("/") for u in json.loads(doc["value"]) if u.strip()] if (doc and doc.get("value")) else []
+
+    async def ping(client_http: httpx.AsyncClient, u: str):
+        try:
+            r = await client_http.get(f"{u}/health")
+            if r.status_code == 200:
+                return {"url": u, "online": True, **r.json()}
+        except Exception as e:
+            return {"url": u, "online": False, "error": str(e)}
+        return {"url": u, "online": False}
+
+    async with httpx.AsyncClient(timeout=4.0) as client_http:
+        statuses = await asyncio.gather(*(ping(client_http, u) for u in urls))
+
+    online_count = sum(1 for s in statuses if s.get("online"))
+    return {"total": len(urls), "online": online_count, "workers": statuses}
+
+
+@app.post("/api/ffmpeg/assign-worker")
+async def assign_ffmpeg_worker(request: Request):
+    get_request_email(request)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+
+    exclude = set(u.strip().rstrip("/") for u in data.get("exclude_urls", []) if isinstance(u, str))
+
+    doc = settings_col.find_one({"key": "ffmpeg_worker_urls"})
+    raw_urls = json.loads(doc["value"]) if (doc and doc.get("value")) else []
+    worker_urls = [u.strip().rstrip("/") for u in raw_urls if u.strip() and u.strip().rstrip("/") not in exclude]
+
+    secret_doc = settings_col.find_one({"key": "ffmpeg_worker_secret"})
+    worker_secret = secret_doc["value"] if secret_doc else "recap-worker-secret-2026"
+
+    if not worker_urls:
+        raise HTTPException(status_code=503, detail="ချိတ်ဆက်ထားသော FFmpeg Server မရှိသေးပါ")
+
+    async def check_worker(client_http: httpx.AsyncClient, base_url: str):
+        try:
+            resp = await client_http.get(f"{base_url}/health")
+            if resp.status_code == 200:
+                info = resp.json()
+                if info.get("free_slots", 0) > 0:
+                    return {"url": base_url, "active_jobs": int(info.get("active_jobs", 0))}
+        except Exception:
+            pass
+        return None
+
+    async with httpx.AsyncClient(timeout=4.0) as client_http:
+        results = await asyncio.gather(*(check_worker(client_http, u) for u in worker_urls))
+
+    available = [r for r in results if r is not None]
+    if not available:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "busy", "detail": "FFmpeg ဆာဗာများ အားလုံး အလုပ်များနေပါသည်၊ ခေတ္တစောင့်ဆိုင်းပါ။"}
+        )
+
+    random.shuffle(available)
+    best_worker = min(available, key=lambda x: x["active_jobs"])
+
+    return {
+        "status": "ok",
+        "worker_url": best_worker["url"],
+        "worker_key": worker_secret,
+        "active_jobs": best_worker["active_jobs"],
+        "online_workers": len(available)
+    }
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 10000))
