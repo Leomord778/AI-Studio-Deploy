@@ -2,16 +2,24 @@ import asyncio
 import json
 import os
 import re
-import tempfile
+import shutil
 from pathlib import Path
-from typing import Dict, Any, List, Callable, Optional
+from typing import Dict, Any, List, Optional
 import edge_tts
 import httpx
 
+APP_DIR = Path(__file__).resolve().parent
+
 # 20-Slot Sliding Window Limits
-MAX_TOTAL_SLOTS = 20       # တစ်ခါလုပ်ရင် အပိုင်း 20 တစ်ပြိုင်နက် run မည် (၁ ပိုင်းပြီးတာနဲ့ နောက် ၁ ပိုင်း တန်းဝင်မည်)
+MAX_TOTAL_SLOTS = 20       # တစ်ခါလုပ်ရင် အပိုင်း 20 တစ်ပြိုင်နက် run မည်
 MAX_GROQ_CONCURRENT = 10   # Groq API Rate Limit ကာကွယ်ရန်
 MAX_FFMPEG_CONCURRENT = 6  # Server CPU/RAM မပြည့်အောင် ထိန်းရန်
+
+
+def escape_ffmpeg_path(p: Path) -> str:
+    """Windows / Linux နှစ်မျိုးလုံးအတွက် FFmpeg filter path escape လုပ်ခြင်း"""
+    s = str(p.resolve()).replace("\\", "/")
+    return s.replace(":", "\\:").replace("'", "\\'")
 
 
 async def run_cmd(cmd: List[str]) -> tuple[int, str, str]:
@@ -38,10 +46,7 @@ async def get_media_info(path: str) -> Dict[str, Any]:
 
 
 async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 10.0) -> List[Dict[str, Any]]:
-    """
-    Video ထဲမှ စကားပြောပါသောအပိုင်း (speech) နှင့် စကားမပြောသောအပိုင်း (silent) များကို
-    FFmpeg silencedetect ဖြင့် ခွဲထုတ်ပြီး 10 စက္ကန့်ဝန်းကျင် Chunks များအဖြစ် စီစဉ်ခြင်း
-    """
+    """Video ထဲမှ စကားပြောပါသောအပိုင်း (speech) နှင့် စကားမပြောသောအပိုင်း (silent) များကို 10s ဝန်းကျင် ခွဲထုတ်ခြင်း"""
     info = await get_media_info(video_path)
     total_dur = float(info.get("format", {}).get("duration", 0))
     if total_dur <= 0:
@@ -66,7 +71,6 @@ async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 1
     if cur_start is not None:
         silences.append((cur_start, total_dur))
 
-    # Speech နှင့် Silent အပိုင်းများ အစဉ်လိုက် ခွဲထုတ်ခြင်း
     raw_segments = []
     cursor = 0.0
     for s_start, s_end in silences:
@@ -81,7 +85,6 @@ async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 1
     if not raw_segments:
         raw_segments = [{"type": "speech", "start": 0.0, "end": total_dur}]
 
-    # Speech အပိုင်းရှည်များကို 10 စက္ကန့်ဝန်းကျင်စီ ခွဲခြင်း (တိုလွန်းတဲ့ speech များကို စုစည်းခြင်း)
     final_chunks = []
     idx = 0
     for seg in raw_segments:
@@ -101,17 +104,28 @@ async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 1
     return final_chunks
 
 
-def calc_local_freeze_points(chunk_start: float, chunk_end: float, interval: float) -> List[float]:
-    """Global Timeline Interval အရ ဤ Chunk ၏ ဘယ်နှစက္ကန့်မြောက်မှာ Freeze လုပ်ရမလဲ တွက်ခြင်း"""
-    if interval <= 0:
-        return []
-    points = []
-    first_mark = ((int(chunk_start // interval)) + 1) * interval
-    t = first_mark
-    while t < chunk_end - 0.25:
-        points.append(round(t - chunk_start, 3))
-        t += interval
-    return points
+def build_freeze_zoom_plan(total_dur: float, freeze_interval: float, zoom_dur: float) -> List[Dict[str, Any]]:
+    """
+    User ရွေးထားသော freeze_interval (3/4/5/6s) နှင့် zoom_dur (1/2/3/4s) အတိအကျအတိုင်း
+    Play နှင့် Freeze+Zoom အပိုင်းများကို အချိန်အတိအကျ တွက်ချက်ခြင်း (Audio အရှည်နှင့် ကွက်တိကိုက်မည်)
+    """
+    if freeze_interval <= 0 or zoom_dur <= 0 or total_dur <= freeze_interval + 0.3:
+        return [{"kind": "play", "dur": round(total_dur, 3)}]
+
+    plan = []
+    remaining = total_dur
+    while remaining > 0.05:
+        if remaining > freeze_interval + 0.35:
+            plan.append({"kind": "play", "dur": round(freeze_interval, 3)})
+            remaining -= freeze_interval
+            fz = min(zoom_dur, remaining)
+            if fz >= 0.25:
+                plan.append({"kind": "freeze", "dur": round(fz, 3)})
+                remaining -= fz
+        else:
+            plan.append({"kind": "play", "dur": round(remaining, 3)})
+            remaining = 0.0
+    return plan
 
 
 def hex_to_ass_color(hex_color: str) -> str:
@@ -123,15 +137,45 @@ def hex_to_ass_color(hex_color: str) -> str:
     return f"&H00{b}{g}{r}".upper()
 
 
-def write_chunk_ass_subtitle(ass_path: Path, text: str, duration: float, settings: Dict[str, Any]):
-    """အသံထွက်အရှည် (duration) နှင့် ကွက်တိကိုက်ညီသော Myanmar Unicode .ass စာတန်းထိုးဖိုင် ဖန်တီးခြင်း"""
+def wrap_burmese_ass_text(text: str, max_chars: int = 34) -> str:
+    """မြန်မာစာတန်း ရှည်လွန်းပါက Screen ဘေးမပြတ်အောင် စာကြောင်းခွဲပေးခြင်း"""
+    clean = re.sub(r"\s+", " ", text.strip())
+    if len(clean) <= max_chars:
+        return clean
+    if " " in clean:
+        words = clean.split(" ")
+        lines, cur = [], ""
+        for w in words:
+            if cur and len(cur) + 1 + len(w) > max_chars:
+                lines.append(cur)
+                cur = w
+            else:
+                cur = f"{cur} {w}".strip()
+        if cur:
+            lines.append(cur)
+        return "\\N".join(lines)
+    return "\\N".join([clean[i:i + max_chars] for i in range(0, len(clean), max_chars)])
+
+
+def write_chunk_ass_subtitle(ass_path: Path, text: str, duration: float, tw: int, th: int, settings: Dict[str, Any]):
+    """Noto Sans Myanmar Font ဖြင့် လေးထောင့်တုံးမပေါ်ဘဲ အသံထွက်နှင့်ကွက်တိကိုက်သော .ass ဖိုင်ထုတ်ခြင်း"""
     primary_col = hex_to_ass_color(settings.get("caption_color", "#eab308"))
     stroke = settings.get("stroke_color", "#000000")
     outline_col = "&H00000000" if stroke == "none" else hex_to_ass_color(stroke)
     outline_size = 0 if stroke == "none" else 2.5
-    font_size = int(42 * float(settings.get("sub_size", 1.0)))
-    sub_pos = float(settings.get("sub_position", 88.0))
-    margin_v = max(20, int((100.0 - sub_pos) * 10))
+
+    base_font = max(24, int(th * 0.036 * float(settings.get("sub_size", 1.0))))
+    auto_blur = bool(settings.get("auto_blur_caption", False))
+    box = settings.get("manual_blur_box") or {}
+
+    # Blur Box ဖွင့်ထားပါက Blur Box အလယ်တည့်တည့်တွင် စာတန်းချပေးမည်
+    if auto_blur and "yMin" in box and "yMax" in box:
+        center_pct = ((float(box["yMin"]) + float(box["yMax"])) / 2.0) * 100.0
+    else:
+        center_pct = float(settings.get("sub_position", 88.0))
+
+    margin_v = max(20, int(th * (100.0 - center_pct) / 100.0))
+    max_chars = 30 if tw <= 720 else 48
 
     def fmt_ass_t(sec: float) -> str:
         h = int(sec // 3600)
@@ -139,33 +183,155 @@ def write_chunk_ass_subtitle(ass_path: Path, text: str, duration: float, setting
         s = sec % 60
         return f"{h}:{m:02d}:{s:05.2f}"
 
-    # စာရှည်ပါက စကားစုအလိုက် အချိန်ခွဲပြီး ပြသမည်
-    words = text.strip().split()
-    lines = []
-    if len(words) > 10:
-        mid = len(words) // 2
-        p1 = " ".join(words[:mid])
-        p2 = " ".join(words[mid:])
-        half = round(duration * (len(p1) / max(1, len(text))), 2)
-        lines.append(f"Dialogue: 0,{fmt_ass_t(0.0)},{fmt_ass_t(half)},Default,,0,0,0,,{p1}")
-        lines.append(f"Dialogue: 0,{fmt_ass_t(half)},{fmt_ass_t(duration)},Default,,0,0,0,,{p2}")
+    clean_text = text.strip()
+    events = []
+    if len(clean_text) > max_chars * 2:
+        mid = len(clean_text) // 2
+        split_at = clean_text.find(" ", mid)
+        if split_at == -1:
+            split_at = mid
+        p1 = wrap_burmese_ass_text(clean_text[:split_at], max_chars)
+        p2 = wrap_burmese_ass_text(clean_text[split_at:], max_chars)
+        half = round(duration * (split_at / max(1, len(clean_text))), 2)
+        events.append(f"Dialogue: 0,{fmt_ass_t(0.0)},{fmt_ass_t(half)},Default,,0,0,0,,{p1}")
+        events.append(f"Dialogue: 0,{fmt_ass_t(half)},{fmt_ass_t(duration)},Default,,0,0,0,,{p2}")
     else:
-        lines.append(f"Dialogue: 0,{fmt_ass_t(0.0)},{fmt_ass_t(duration)},Default,,0,0,0,,{text.strip()}")
+        wrapped = wrap_burmese_ass_text(clean_text, max_chars)
+        events.append(f"Dialogue: 0,{fmt_ass_t(0.0)},{fmt_ass_t(duration)},Default,,0,0,0,,{wrapped}")
 
     ass_content = f"""[Script Info]
 ScriptType: v4.00+
-PlayResX: 720
-PlayResY: 1280
+PlayResX: {tw}
+PlayResY: {th}
+ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Pyidaungsu,{font_size},{primary_col},&H000000FF,{outline_col},&H80000000,-1,0,0,0,100,100,0,0,1,{outline_size},1,2,30,30,{margin_v},1
+Style: Default,Noto Sans Myanmar,{base_font},{primary_col},&H000000FF,{outline_col},&H80000000,-1,0,0,0,100,100,0,0,1,{outline_size},1,2,36,36,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-""" + "\n".join(lines) + "\n"
+""" + "\n".join(events) + "\n"
 
     ass_path.write_text(ass_content, encoding="utf-8")
+
+
+def build_chunk_filter_complex(
+    raw_dur: float,
+    target_dur: float,
+    tw: int,
+    th: int,
+    settings: Dict[str, Any],
+    ass_path: Optional[Path],
+    audio_mode: str  # "tts" | "mute" | "orig"
+) -> str:
+    """
+    1. Aspect Ratio + Mirror + Selected Subtitle Blur Box (ရွေးထားတဲ့အကွက်တစ်ကွက်တည်း Blur)
+    2. Exact Freeze Interval + Smooth Center Zoom-In (Audio လုံးဝမရပ်စေဘဲ)
+    3. Royal Gold Frame + Noto Sans Myanmar Subtitles Burn-in
+    4. Continuous Audio Stream Sync
+    """
+    parts = []
+
+    # 1. Base Canvas & Mirror
+    base_chain = [
+        f"scale={tw}:{th}:force_original_aspect_ratio=decrease",
+        f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=#080F25"
+    ]
+    if settings.get("mirror_video"):
+        base_chain.append("hflip")
+    base_chain.extend(["fps=30", "format=yuv420p", "setsar=1"])
+    parts.append(f"[0:v]{','.join(base_chain)}[vbase]")
+
+    # 2. Region-Only Subtitle Blur Box (ရွေးထားတဲ့ နေရာလေးတစ်ကွက်တည်းကိုသာ Blur လုပ်ခြင်း)
+    if settings.get("auto_blur_caption"):
+        box = settings.get("manual_blur_box") or {"xMin": 0.06, "xMax": 0.94, "yMin": 0.82, "yMax": 0.94}
+        x_min = max(0.0, min(0.95, float(box.get("xMin", 0.06))))
+        x_max = max(x_min + 0.04, min(1.0, float(box.get("xMax", 0.94))))
+        y_min = max(0.0, min(0.95, float(box.get("yMin", 0.82))))
+        y_max = max(y_min + 0.04, min(1.0, float(box.get("yMax", 0.94))))
+
+        bx = (int(tw * x_min) // 2) * 2
+        by = (int(th * y_min) // 2) * 2
+        bw = max(8, (int(tw * (x_max - x_min)) // 2) * 2)
+        bh = max(8, (int(th * (y_max - y_min)) // 2) * 2)
+        bw = min(bw, tw - bx)
+        bh = min(bh, th - by)
+
+        parts.append("[vbase]split=2[vmain][vforblur]")
+        parts.append(f"[vforblur]crop={bw}:{bh}:{bx}:{by},gblur=sigma=12[vblurred]")
+        parts.append(f"[vmain][vblurred]overlay={bx}:{by}[vclean]")
+    else:
+        parts.append("[vbase]null[vclean]")
+
+    # 3. Exact Freeze & Smooth Zoom-In (Video branch only -> Audio NEVER pauses!)
+    freeze_interval = float(settings.get("freeze_interval", 0))
+    zoom_dur = float(settings.get("zoom_duration", 2.0))
+    zoom_intensity = max(1.05, min(2.2, float(settings.get("zoom_intensity", 1.25))))
+
+    plan = build_freeze_zoom_plan(target_dur, freeze_interval, zoom_dur)
+    total_play_dur = sum(p["dur"] for p in plan if p["kind"] == "play")
+    pts_factor = max(0.35, min(2.5, total_play_dur / max(0.2, raw_dur)))
+
+    # Play အပိုင်းအားလုံးအတွက် Source Video ကို ချောချောမွေ့မွေ့ ညှိပြီး 1s safety pad ခံထားမည်
+    parts.append(f"[vclean]setpts={pts_factor:.5f}*PTS,tpad=stop_mode=clone:stop_duration=1.0[vprep]")
+
+    if len(plan) == 1:
+        parts.append(f"[vprep]trim=start=0:duration={target_dur:.3f},setpts=PTS-STARTPTS,setsar=1[vzoomed]")
+    else:
+        split_outs = "".join(f"[sp{k}]" for k in range(len(plan)))
+        parts.append(f"[vprep]split={len(plan)}{split_outs}")
+
+        src_t = 0.0
+        z_diff = round(zoom_intensity - 1.0, 4)
+        for k, seg in enumerate(plan):
+            if seg["kind"] == "play":
+                parts.append(
+                    f"[sp{k}]trim=start={src_t:.3f}:duration={seg['dur']:.3f},setpts=PTS-STARTPTS,setsar=1[seg{k}]"
+                )
+                src_t += seg["dur"]
+            else:
+                grab_t = max(0.0, src_t - 0.034)
+                frames = max(2, int(round(seg["dur"] * 30)))
+                max_n = max(1, frames - 1)
+                # Freeze ဖြစ်နေတဲ့ 1 Frame ကို Smooth Zoom-In (1.0x -> zoom_intensity) ဆွဲပေးခြင်း
+                parts.append(
+                    f"[sp{k}]trim=start={grab_t:.3f}:duration=0.12,select='eq(n,0)',setpts=PTS-STARTPTS,"
+                    f"loop=loop={frames - 1}:size=1:start=0,setpts=N/30/TB,"
+                    f"scale=w='trunc(iw*(1+{z_diff:.4f}*n/{max_n})/2)*2':"
+                    f"h='trunc(ih*(1+{z_diff:.4f}*n/{max_n})/2)*2':eval=frame,"
+                    f"crop={tw}:{th}:(iw-{tw})/2:(ih-{th})/2,setsar=1[seg{k}]"
+                )
+
+        concat_ins = "".join(f"[seg{k}]" for k in range(len(plan)))
+        parts.append(f"{concat_ins}concat=n={len(plan)}:v=1:a=0[vzoomed]")
+
+    # 4. Post-Zoom Layer: Royal Gold Frame + Noto Sans Myanmar Subtitles
+    post_chain = []
+    if settings.get("frame_enabled"):
+        post_chain.append("drawbox=x=10:y=10:w=iw-20:h=ih-20:color=#D9AD55@0.85:t=4")
+    if ass_path is not None:
+        safe_ass = escape_ffmpeg_path(ass_path)
+        safe_fonts = escape_ffmpeg_path(APP_DIR)
+        post_chain.append(f"ass='{safe_ass}':fontsdir='{safe_fonts}'")
+    post_chain.extend(["fps=30", "format=yuv420p", "setsar=1"])
+    parts.append(f"[vzoomed]{','.join(post_chain)}[vout]")
+
+    # 5. Continuous Audio Branch (Freeze ဖြစ်နေလည်း အသံလုံးဝမရပ်ဘဲ ဆက်တိုက်ဖွင့်မည်)
+    if audio_mode == "tts":
+        parts.append(
+            f"[1:a]aresample=44100,aformat=channel_layouts=stereo,"
+            f"apad=whole_dur={target_dur:.3f},atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[aout]"
+        )
+    elif audio_mode == "mute":
+        parts.append(f"[1:a]atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[aout]")
+    else:
+        parts.append(
+            f"[0:a]aresample=44100,aformat=channel_layouts=stereo,"
+            f"apad=whole_dur={target_dur:.3f},atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[aout]"
+        )
+
+    return ";".join(parts)
 
 
 async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[str, Any]:
@@ -243,14 +409,6 @@ async def process_mingala_server_job(
     settings: Dict[str, Any],
     deps: Dict[str, Any]
 ):
-    """
-    20-Slot Sliding Window Server Pipeline:
-    1. Speech/Silent ခွဲခြင်း (10s Chunks)
-    2. 20-Slot Parallel: Groq STT -> Translate -> Edge TTS -> Freeze & Frame -> Subtitle Burn-in
-    3. Fast Concat (-c copy)
-    4. Automated QA Check + Admin Telegram Alert
-    5. Pixeldrain Upload (48h Temp Storage) + User Notification
-    """
     video_jobs_col = deps["video_jobs_col"]
     video_history_col = deps["video_history_col"]
     users_col = deps["users_col"]
@@ -261,6 +419,9 @@ async def process_mingala_server_job(
 
     try:
         update_job({"status": "segmenting", "stage_text": "စကားပြော/မပြော အပိုင်းများ ခွဲထုတ်နေသည်..."})
+        src_info = await get_media_info(str(input_path))
+        has_orig_audio = any(s.get("codec_type") == "audio" for s in src_info.get("streams", []))
+
         chunks = await detect_speech_and_silent_chunks(str(input_path), target_len=10.0)
         total_chunks = len(chunks)
         update_job({
@@ -282,7 +443,6 @@ async def process_mingala_server_job(
         active_count = 0
         progress_lock = asyncio.Lock()
 
-        # Aspect Ratio Mapping
         ratio_map = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (720, 720), "4:5": (720, 900)}
         tw, th = ratio_map.get(settings.get("aspect_ratio", "9:16"), (720, 1280))
 
@@ -292,37 +452,18 @@ async def process_mingala_server_job(
             dur = max(0.35, round(chunk["end"] - chunk["start"], 3))
             out_mp4 = chunks_dir / f"chunk_{idx:04d}.mp4"
 
-            async with slot_sem:  # 20-Slot ထဲဝင်မည် (၁ ပိုင်းပြီးတာနဲ့ နောက် ၁ ပိုင်း တန်းအစားထိုးဝင်မည်)
+            async with slot_sem:
                 async with progress_lock:
                     active_count += 1
                     update_job({"active_slots": active_count})
                 try:
-                    # Visual Base Filters (Canvas, Mirror, Frame On/Off, Blur)
-                    v_filters = [
-                        f"scale={tw}:{th}:force_original_aspect_ratio=decrease",
-                        f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=#080F25"
-                    ]
-                    if settings.get("mirror_video"):
-                        v_filters.append("hflip")
-                    if settings.get("frame_enabled"):
-                        v_filters.append("drawbox=x=10:y=10:w=iw-20:h=ih-20:color=#D9AD55@0.85:t=4")
-                    if settings.get("auto_blur_caption"):
-                        blur_px = max(2, min(20, int(settings.get("blur_intensity", 10))))
-                        v_filters.append(f"boxblur={blur_px}:1")
-
-                    # Freeze & Frame Global-to-Local တွက်ချက်မှု
-                    freeze_interval = float(settings.get("freeze_interval", 0))
-                    zoom_dur = float(settings.get("zoom_duration", 2.0))
-                    local_freezes = calc_local_freeze_points(chunk["start"], chunk["end"], freeze_interval)
-
-                    # Speech Chunk Processing
                     is_speech = chunk["type"] == "speech" and settings.get("tool", "recap") == "recap"
                     tts_path = chunks_dir / f"tts_{idx:04d}.mp3"
                     ass_path = chunks_dir / f"sub_{idx:04d}.ass"
                     has_tts = False
                     translated_text = ""
 
-                    if is_speech:
+                    if is_speech and has_orig_audio:
                         wav_path = chunks_dir / f"raw_{idx:04d}.wav"
                         async with ffmpeg_sem:
                             await run_cmd([
@@ -330,12 +471,10 @@ async def process_mingala_server_job(
                                 "-i", str(input_path), "-vn", "-ac", "1", "-ar", "16000", str(wav_path)
                             ])
 
-                        # 1. Groq Whisper STT
                         async with groq_sem:
                             src_text = await groq_stt_chunk(str(wav_path), groq_keys)
 
                         if src_text:
-                            # 2. Translation (Existing Universal AI / Groq)
                             target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
                             mode = settings.get("recap_mode", "original")
                             sys_p = (
@@ -349,7 +488,6 @@ async def process_mingala_server_job(
                                     temperature=0.4
                                 )).strip()
 
-                            # 3. TTS Generation (Edge TTS)
                             if translated_text:
                                 voice = settings.get("recap_voice", "my-MM-ThihaNeural")
                                 speed = float(settings.get("voice_speed", 1.0))
@@ -359,71 +497,54 @@ async def process_mingala_server_job(
                                 await comm.save(str(tts_path))
                                 has_tts = tts_path.exists() and tts_path.stat().st_size > 100
 
-                    # 4. A/V Sync + Freeze Frame + Subtitle Burn-in
+                    # Output duration & Audio mode သတ်မှတ်ခြင်း (Freeze ဖြစ်လည်း အသံဆက်တိုက်လာမည်)
                     if has_tts:
                         tts_info = await get_media_info(str(tts_path))
                         tts_dur = float(tts_info.get("format", {}).get("duration", dur))
-
-                        # Freeze Frame ပါပါက video အရှည်ပေါ် ထည့်တွက်မည်
-                        freeze_added = zoom_dur if local_freezes else 0.0
-                        if local_freezes:
-                            v_filters.append(f"tpad=stop_mode=clone:stop_duration={zoom_dur}")
-
-                        # ရုပ်နဲ့အသံ ကွက်တိညီအောင် Video PTS ညှိခြင်း
-                        effective_v_dur = dur + freeze_added
-                        if tts_dur > effective_v_dur + 0.15:
-                            pts_factor = min(2.2, tts_dur / max(0.3, effective_v_dur))
-                            v_filters.append(f"setpts={pts_factor:.4f}*PTS")
-
-                        # Subtitle Burn-in (အသံထွက် duration နဲ့ ကွက်တိ)
-                        if settings.get("auto_caption") and translated_text:
-                            write_chunk_ass_subtitle(ass_path, translated_text, max(tts_dur, effective_v_dur), settings)
-                            safe_ass = str(ass_path).replace("\\", "/").replace(":", "\\:")
-                            v_filters.append(f"ass='{safe_ass}'")
-
-                        v_filters.extend(["fps=30", "format=yuv420p"])
-                        cmd = [
-                            "ffmpeg", "-y", "-threads", "2",
-                            "-ss", str(chunk["start"]), "-t", str(dur), "-i", str(input_path),
-                            "-i", str(tts_path),
-                            "-map", "0:v:0", "-map", "1:a:0",
-                            "-vf", ",".join(v_filters),
-                            "-af", f"apad=whole_dur={max(tts_dur, effective_v_dur):.3f}",
-                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-                            "-shortest", str(out_mp4)
-                        ]
+                        target_dur = round(max(dur, tts_dur), 3)
+                        audio_mode = "tts"
                     else:
-                        # စကားပြောမပါတဲ့ Silent Chunk (Recap Mode ဖြစ်ရင် အသံဖျောက်ပြီး Video ပြန်ထည့်မည်)
-                        if local_freezes:
-                            v_filters.append(f"tpad=stop_mode=clone:stop_duration={zoom_dur}")
-                        v_filters.extend(["fps=30", "format=yuv420p"])
+                        target_dur = dur
+                        mute_silent = (not bool(settings.get("preserve_original_audio", False))) or (not has_orig_audio)
+                        audio_mode = "mute" if mute_silent else "orig"
 
-                        mute_silent = not bool(settings.get("preserve_original_audio", False))
-                        cmd = [
-                            "ffmpeg", "-y", "-threads", "2",
-                            "-ss", str(chunk["start"]), "-t", str(dur), "-i", str(input_path)
-                        ]
-                        if mute_silent:
-                            cmd += [
-                                "-f", "lavfi", "-t", str(dur + (zoom_dur if local_freezes else 0)),
-                                "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                                "-map", "0:v:0", "-map", "1:a:0"
-                            ]
-                        else:
-                            cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+                    active_ass: Optional[Path] = None
+                    if settings.get("auto_caption") and translated_text:
+                        write_chunk_ass_subtitle(ass_path, translated_text, target_dur, tw, th, settings)
+                        active_ass = ass_path
 
-                        cmd += [
-                            "-vf", ",".join(v_filters),
-                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-                            "-shortest", str(out_mp4)
-                        ]
+                    fc = build_chunk_filter_complex(
+                        raw_dur=dur,
+                        target_dur=target_dur,
+                        tw=tw,
+                        th=th,
+                        settings=settings,
+                        ass_path=active_ass,
+                        audio_mode=audio_mode
+                    )
+
+                    cmd = [
+                        "ffmpeg", "-y", "-threads", "2",
+                        "-ss", str(chunk["start"]), "-t", str(dur), "-i", str(input_path)
+                    ]
+                    if audio_mode == "tts":
+                        cmd += ["-i", str(tts_path)]
+                    elif audio_mode == "mute":
+                        cmd += ["-f", "lavfi", "-t", str(target_dur), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+
+                    cmd += [
+                        "-filter_complex", fc,
+                        "-map", "[vout]", "-map", "[aout]",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+                        "-t", str(target_dur),
+                        str(out_mp4)
+                    ]
 
                     async with ffmpeg_sem:
                         code, _, err = await run_cmd(cmd)
                         if code != 0:
-                            raise RuntimeError(f"Chunk #{idx} FFmpeg error: {err[-250:]}")
+                            raise RuntimeError(f"Chunk #{idx} FFmpeg error: {err[-300:]}")
 
                     async with progress_lock:
                         completed_count += 1
@@ -437,11 +558,9 @@ async def process_mingala_server_job(
                         active_count -= 1
                         update_job({"active_slots": active_count})
 
-        # 20-Slot Parallel Execution
         results = await asyncio.gather(*(handle_one_chunk(c) for c in chunks))
         results.sort(key=lambda x: x["index"])
 
-        # 5. Fast Concat (-c copy) ဖြင့် အစဉ်လိုက် ပြန်ပေါင်းခြင်း
         update_job({"status": "merging", "stage_text": "အပိုင်းအားလုံးကို -c copy ဖြင့် ပြန်ပေါင်းနေသည်..."})
         concat_txt = work_dir / "concat.txt"
         with open(concat_txt, "w", encoding="utf-8") as f:
@@ -457,14 +576,12 @@ async def process_mingala_server_job(
         if code != 0:
             raise RuntimeError(f"Final Concat Error: {err[-250:]}")
 
-        # 6. Automated Video QA Checker (Error ပါ/မပါ စစ်ဆေးခြင်း)
         update_job({"status": "qa_checking", "stage_text": "အသံနှင့် Video Error ရှိ/မရှိ စစ်ဆေးနေသည်..."})
         qa = await run_automated_qa(str(final_mp4), settings)
 
         if not qa["passed"]:
             err_summary = " | ".join(qa["errors"])
             update_job({"status": "failed_qa", "qa_report": qa, "error": err_summary, "stage_text": "QA Error တွေ့ရှိပါသည်"})
-            # Credit ပြန်အမ်းခြင်း + Admin Telegram Alert ပို့ခြင်း
             cost = int(settings.get("_deducted_cost", 0))
             if cost > 0 and email != ADMIN_EMAIL:
                 users_col.update_one({"email": email}, {"$inc": {"credits": cost}})
@@ -478,7 +595,6 @@ async def process_mingala_server_job(
             deps["create_notification"](email, "ဗီဒီယို Error တွေ့ရှိ၍ Credit ပြန်အမ်းပြီးပါပြီ", f"Job {job_id} တွင် Error ({err_summary}) တွေ့ရှိသဖြင့် Admin ထံ အကြောင်းကြားပြီး Credit ပြန်အမ်းပေးလိုက်ပါသည်။")
             return
 
-        # 7. Upload to Pixeldrain / Save 48h Video History
         update_job({"status": "uploading", "stage_text": "48h Cloud Storage သို့ သိမ်းဆည်းနေသည်..."})
         pd_url, pd_id, pd_key = await deps["upload_to_pixeldrain_pool"](final_mp4, filename=f"MINGALA_{job_id}.mp4")
 
@@ -521,7 +637,6 @@ async def process_mingala_server_job(
             "stage_text": "အောင်မြင်စွာ ပြီးဆုံးပါပြီ (48h Storage Ready)"
         })
 
-        # User ဆီ Notification & Alarm trigger ပို့ခြင်း
         deps["create_notification"](
             email,
             "🎬 MINGALA ဗီဒီယို ပြီးဆုံးပါပြီ!",
@@ -537,9 +652,7 @@ async def process_mingala_server_job(
             f"🔥 <b>[MINGALA PIPELINE CRASH]</b>\nJob: <code>{job_id}</code>\nUser: <code>{email}</code>\nError: {exc}"
         )
     finally:
-        # ယာယီ Chunk ဖိုင်များ ရှင်းလင်းခြင်း (Server Disk မပြည့်စေရန်)
         try:
-            import shutil
             shutil.rmtree(work_dir, ignore_errors=True)
         except Exception:
             pass
