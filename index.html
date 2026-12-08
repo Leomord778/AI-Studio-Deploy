@@ -2470,8 +2470,9 @@ Format strictly as JSON ONLY:
                     voice_speed: voiceSpeed,
                     freeze_interval: freezeInterval,
                     zoom_duration: zoomDuration,
+                    zoom_intensity: zoomIntensity,
                     auto_blur_caption: autoBlurCaption,
-                    blur_intensity: blurIntensity,
+                    manual_blur_box: manualBlurBox,
                     auto_caption: autoCaption,
                     caption_color: captionColor,
                     stroke_color: strokeColor,
@@ -2755,7 +2756,10 @@ Format strictly as JSON ONLY:
                 }
 
                 const a = document.createElement("a");
-                a.href = targetVideoUrl;
+                const dlUrlFinal = targetVideoUrl.startsWith('blob:')
+                    ? targetVideoUrl
+                    : `${targetVideoUrl}${targetVideoUrl.includes('?') ? '&' : '?'}download=1`;
+                a.href = dlUrlFinal;
                 a.download = `AI_Video_${Date.now()}.mp4`;
                 a.click();
             };
@@ -4284,7 +4288,7 @@ Format strictly as JSON ONLY:
                                                     <h3 className="text-xs font-black text-[#F6DC93]">⚡ Server 20-Slot Queue (App ပိတ်ထားလည်း အလုပ်လုပ်နေသည်)</h3>
                                                     <span className="text-[10px] opacity-60">{serverJobs.length} Jobs</span>
                                                 </div>
-                                                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                                            <div className="space-y-2 max-h-[560px] overflow-y-auto pr-1">
                                                     {serverJobs.map(j => {
                                                         const pct = j.total_chunks > 0 ? Math.round((j.completed_chunks / j.total_chunks) * 100) : 0;
                                                         return (
@@ -4304,13 +4308,35 @@ Format strictly as JSON ONLY:
                                                                     <div className="text-[10px] text-rose-400">✖ QA Error (Admin ထံ ပို့ပြီး): {j.qa_report.errors?.join(', ')}</div>
                                                                 )}
                                                                 {j.status === 'completed' && j.result_url && (
-                                                                    <div className="flex justify-between items-center pt-1">
-                                                                        <span className="text-[10px] text-emerald-400">✔ QA Passed • 48h Temp Storage</span>
-                                                                        <button onClick={() => handleDownloadWithAds(j.result_url, null, j.video_id)} className="mingala-gold-btn px-3 py-1 rounded-lg text-[11px] font-black">
-                                                                            Download MP4
-                                                                        </button>
-                                                                    </div>
-                                                                )}
+                                                                 <div className="pt-2 space-y-2">
+                                                                     {/* ဖုန်းထဲ မဒေါင်းဘဲ တိုက်ရိုက်ဖွင့်ကြည့်ရန် Video Player */}
+                                                                     <video
+                                                                         src={j.result_url}
+                                                                         controls
+                                                                         playsInline
+                                                                         preload="metadata"
+                                                                         className="w-full max-h-64 rounded-xl bg-black border border-white/10"
+                                                                     />
+                                                                     <div className="flex items-center justify-between gap-2">
+                                                                         <button
+                                                                             onClick={() => {
+                                                                                 setFinalVideoUrl(j.result_url);
+                                                                                 setLastRenderedMeta({ media_key: null, video_id: j.video_id });
+                                                                                 window.scrollTo({ top: 0, behavior: 'smooth' });
+                                                                             }}
+                                                                             className="flex-1 py-1.5 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold"
+                                                                         >
+                                                                             ▶️ အကြီးချဲ့ကြည့်မည်
+                                                                         </button>
+                                                                         <button
+                                                                             onClick={() => handleDownloadWithAds(j.result_url, null, j.video_id)}
+                                                                             className="flex-1 mingala-gold-btn py-1.5 px-3 rounded-lg text-[11px] font-black"
+                                                                         >
+                                                                             ⬇️ Download MP4
+                                                                         </button>
+                                                                     </div>
+                                                                 </div>
+                                                             )}
                                                             </div>
                                                         );
                                                     })}
@@ -4821,9 +4847,9 @@ Format strictly as JSON ONLY:
                                                 ) : (
                                                     <>
                                         <video 
-                                            src={h.url} 
+                                            src={`${h.url}?token=${encodeURIComponent(sessionToken)}`} 
                                             controls 
-                                            preload="none"
+                                            preload="metadata"
                                             playsInline
                                             onError={(e) => {
                                                 e.target.style.display = 'none';
@@ -4841,7 +4867,7 @@ Format strictly as JSON ONLY:
                                                 <div className="flex justify-between items-center">
                                                     <p className="font-bold text-xs truncate max-w-[200px]">{h.title}</p>
                                                     {!isExpired && (
-                                                        <button onClick={() => handleDownloadWithAds(h.url, null, h.id)} className="px-3 py-1 bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold rounded-lg flex items-center gap-1 shadow">
+                                                        <button onClick={() => handleDownloadWithAds(`${h.url}?token=${encodeURIComponent(sessionToken)}`, null, h.id)} className="px-3 py-1 bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-bold rounded-lg flex items-center gap-1 shadow">
                                                             <Download className="w-4 h-4"/> Download
                                                         </button>
                                                     )}

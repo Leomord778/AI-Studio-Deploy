@@ -989,18 +989,9 @@ async def save_client_rendered(
 
     upload_res = await save_upload(file, "rendered_videos")
     final_key = upload_res["key"]
-    local_path = (MEDIA_ROOT / final_key).resolve()
-
-    # 🚀 Pixeldrain Multi-Key Pool သို့ တင်ပြီး Direct Link ရယူခြင်း
-    filename = f"{tool}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-    pd_url, pd_id, pd_used_key = await upload_to_pixeldrain_pool(local_path, filename=filename)
-
-    # Pixeldrain ပေါ် ရောက်သွားပါက Render Local Disk မပြည့်စေရန် ဒစ်ခ်ပေါ်က ဖိုင်ကို ချက်ချင်း ဖျက်ပစ်ပါမည်
-    if pd_url:
-        delete_media(final_key)
 
     video_doc = {
-        "email": email, # 🔒 အခြားသူ လုံးဝကြည့်မရအောင် User Email ဖြင့် သီးသန့်ချုပ်ဆိုခြင်း
+        "email": email,
         "title": f"{'Recap' if tool=='recap' else 'Subtitle'} Video ({datetime.now().strftime('%d/%m %H:%M')})",
         "tool": tool,
         "duration": duration,
@@ -1008,10 +999,10 @@ async def save_client_rendered(
         "cost": cost if email != ADMIN_EMAIL else 0,
         "status": "completed",
         "downloaded": False,
-        "direct_url": pd_url,
-        "pixeldrain_id": pd_id,
-        "pixeldrain_key": pd_used_key,
-        "media_key": final_key if not pd_url else None,
+        "direct_url": None,
+        "pixeldrain_id": None,
+        "pixeldrain_key": None,
+        "media_key": final_key,
         "content_type": "video/mp4",
         "created_at": current_utc(),
         "expires_at": current_utc() + timedelta(hours=48)
@@ -1019,8 +1010,7 @@ async def save_client_rendered(
     inserted = video_history_col.insert_one(video_doc)
     video_id_str = str(inserted.inserted_id)
 
-    stream_url = f"/api/video/stream/{video_id_str}" if pd_url else f"/media/{final_key}"
-    return {"status": "success", "result_url": stream_url, "video_id": video_id_str, "media_key": final_key}
+    return {"status": "success", "result_url": f"/media/{final_key}", "video_id": video_id_str, "media_key": final_key}
 
 @app.post("/api/video/consume-download")
 async def consume_download(request: Request, data: dict):
@@ -2760,6 +2750,190 @@ async def assign_ffmpeg_worker(request: Request):
         "active_jobs": best_worker["active_jobs"],
         "online_workers": len(available)
     }
+    # --- 🔗 INTERNAL ENDPOINTS FOR INSTABOX WORKERS (STREAM PULL) ---
+def _get_worker_secret() -> str:
+    doc = settings_col.find_one({"key": "ffmpeg_worker_secret"})
+    return doc["value"] if (doc and doc.get("value")) else "recap-worker-secret-2026"
+
+def _get_worker_urls() -> list:
+    doc = settings_col.find_one({"key": "ffmpeg_worker_urls"})
+    if doc and doc.get("value"):
+        try:
+            return [u.strip().rstrip("/") for u in json.loads(doc["value"]) if u.strip()]
+        except Exception:
+            pass
+    return []
+
+def _get_public_base_url(request: Request) -> str:
+    env_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip()
+    if not host or host.startswith(("127.", "0.0.0.0", "localhost")):
+        return "https://mingala.go.altare.global"
+    return f"https://{host}".rstrip("/")
+
+@app.get("/api/mingala/internal/source/{job_id}")
+async def serve_internal_source(job_id: str, secret: str = ""):
+    if secret != _get_worker_secret():
+        raise HTTPException(status_code=403, detail="Forbidden")
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", job_id)
+    work_dir = (MEDIA_ROOT / "mingala_jobs" / safe_id).resolve()
+    matches = list(work_dir.glob("source_*.mp4"))
+    if not matches:
+        raise HTTPException(status_code=404, detail="Source not found")
+    return FileResponse(str(matches[0]), media_type="video/mp4")
+
+@app.get("/api/mingala/internal/font")
+async def serve_internal_font(secret: str = ""):
+    if secret != _get_worker_secret():
+        raise HTTPException(status_code=403, detail="Forbidden")
+    font_path = (Path(__file__).resolve().parent / "NotoSansMyanmar-Regular.ttf").resolve()
+    if not font_path.exists():
+        raise HTTPException(status_code=404, detail="Font not found")
+    return FileResponse(str(font_path), media_type="font/ttf")
+    # --- 📦 MINGALA 8MB CHUNKED UPLOAD (FOR 1-2 HOUR VIDEOS OVER CLOUDFLARE / APK) ---
+@app.post("/api/mingala/upload/init")
+async def init_mingala_upload(request: Request, data: dict):
+    email = get_request_email(request)
+    filename = str(data.get("filename") or "video.mp4")
+    total_size = int(data.get("total_size", 0))
+    parsed_settings = data.get("settings") or {}
+
+    dur_sec = float(parsed_settings.get("duration", 60))
+    key_mode = str(parsed_settings.get("key_mode", "server")).lower()
+    is_clone = parsed_settings.get("recap_engine") == "voice_clone"
+
+    cost, is_free, _ = calculate_video_cost(email, dur_sec, is_voice_clone=is_clone, key_mode=key_mode)
+    user = users_col.find_one({"email": email})
+    if email != ADMIN_EMAIL and not is_free:
+        if not user or user.get("credits", 0) < cost:
+            raise HTTPException(status_code=402, detail=f"Credit မလုံလောက်ပါ။ ({cost} Credits လိုအပ်သည်)")
+
+    upload_id = uuid.uuid4().hex[:10]
+    work_dir = (MEDIA_ROOT / "mingala_jobs" / upload_id).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    input_path = work_dir / f"source_{upload_id}.mp4"
+    input_path.touch()
+
+    meta = {
+        "upload_id": upload_id,
+        "email": email,
+        "filename": filename,
+        "total_size": total_size,
+        "settings": parsed_settings,
+        "input_path": str(input_path)
+    }
+    (work_dir / "upload_meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return {"upload_id": upload_id}
+
+
+@app.post("/api/mingala/upload/chunk")
+async def upload_mingala_chunk(request: Request, upload_id: str, offset: int):
+    email = get_request_email(request)
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", upload_id)
+    work_dir = (MEDIA_ROOT / "mingala_jobs" / safe_id).resolve()
+    meta_file = work_dir / "upload_meta.json"
+    if not meta_file.exists():
+        raise HTTPException(status_code=404, detail="Upload session ရှာမတွေ့ပါ")
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    if meta.get("email") != email:
+        raise HTTPException(status_code=403, detail="ခွင့်ပြုချက် မရှိပါ")
+
+    chunk_bytes = await request.body()
+    if not chunk_bytes:
+        raise HTTPException(status_code=400, detail="Chunk ဖိုင် ဗလာဖြစ်နေသည်")
+
+    input_path = Path(meta["input_path"])
+    mode = "r+b" if input_path.exists() else "wb"
+    with open(input_path, mode) as f:
+        f.seek(offset)
+        f.write(chunk_bytes)
+
+    return {"status": "ok", "written": len(chunk_bytes)}
+
+
+@app.post("/api/mingala/upload/complete")
+async def complete_mingala_upload(request: Request, data: dict):
+    email = get_request_email(request)
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(data.get("upload_id") or ""))
+    work_dir = (MEDIA_ROOT / "mingala_jobs" / safe_id).resolve()
+    meta_file = work_dir / "upload_meta.json"
+    if not meta_file.exists():
+        raise HTTPException(status_code=404, detail="Upload session ရှာမတွေ့ပါ")
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    if meta.get("email") != email:
+        raise HTTPException(status_code=403, detail="ခွင့်ပြုချက် မရှိပါ")
+
+    input_path = Path(meta["input_path"])
+    if not input_path.exists() or input_path.stat().st_size == 0:
+        raise HTTPException(status_code=400, detail="Upload ဖိုင် မပြည့်စုံပါ")
+
+    parsed_settings = meta.get("settings") or {}
+    dur_sec = float(parsed_settings.get("duration", 60))
+    key_mode = str(parsed_settings.get("key_mode", "server")).lower()
+    is_clone = parsed_settings.get("recap_engine") == "voice_clone"
+
+    cost, is_free, free_consumed = calculate_video_cost(email, dur_sec, is_voice_clone=is_clone, key_mode=key_mode)
+    user = users_col.find_one({"email": email})
+    deducted = 0
+    if email != ADMIN_EMAIL and not is_free:
+        if not user or user.get("credits", 0) < cost:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise HTTPException(status_code=402, detail=f"Credit မလုံလောက်ပါ။ ({cost} Credits လိုအပ်သည်)")
+        users_col.update_one({"email": email}, {"$inc": {"credits": -cost}})
+        deducted = cost
+
+    if free_consumed > 0 and email != ADMIN_EMAIL:
+        today_str = current_utc().strftime("%Y-%m-%d")
+        if user.get("free_mins_date") == today_str:
+            users_col.update_one({"email": email}, {"$inc": {"free_mins_used": free_consumed}})
+        else:
+            users_col.update_one({"email": email}, {"$set": {"free_mins_date": today_str, "free_mins_used": free_consumed}})
+
+    parsed_settings["filename"] = meta.get("filename", "video.mp4")
+    parsed_settings["_deducted_cost"] = deducted
+
+    job_doc = {
+        "job_id": safe_id,
+        "email": email,
+        "filename": parsed_settings["filename"],
+        "status": "queued",
+        "stage_text": "Server Queue ထဲသို့ ရောက်ရှိပါပြီ...",
+        "total_chunks": 0,
+        "completed_chunks": 0,
+        "active_slots": 0,
+        "qa_report": None,
+        "result_url": None,
+        "video_id": None,
+        "error": None,
+        "created_at": current_utc(),
+        "expires_at": (current_utc() + timedelta(hours=48)).isoformat()
+    }
+    video_jobs_col.insert_one(job_doc)
+
+    deps = {
+        "video_jobs_col": video_jobs_col,
+        "video_history_col": video_history_col,
+        "users_col": users_col,
+        "ADMIN_EMAIL": ADMIN_EMAIL,
+        "MEDIA_ROOT": MEDIA_ROOT,
+        "current_utc": current_utc,
+        "timedelta": timedelta,
+        "get_groq_keys": lambda: list(dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS)),
+        "call_universal_ai": call_universal_ai,
+        "send_telegram_notification": send_telegram_notification,
+        "create_notification": create_notification,
+        "public_base_url": _get_public_base_url(request),
+        "get_worker_urls": _get_worker_urls,
+        "get_worker_secret": _get_worker_secret,
+    }
+    asyncio.create_task(
+        process_mingala_server_job(safe_id, email, input_path, work_dir, parsed_settings, deps)
+    )
+    return {"status": "queued", "job_id": safe_id}
     # --- 🚀 MINGALA 20-SLOT ASYNC SERVER VIDEO ENGINE ENDPOINTS ---
 @app.post("/api/mingala/jobs")
 async def create_mingala_job(
@@ -2838,7 +3012,9 @@ async def create_mingala_job(
         "call_universal_ai": call_universal_ai,
         "send_telegram_notification": send_telegram_notification,
         "create_notification": create_notification,
-        "upload_to_pixeldrain_pool": upload_to_pixeldrain_pool,
+        "public_base_url": _get_public_base_url(request),
+        "get_worker_urls": _get_worker_urls,
+        "get_worker_secret": _get_worker_secret,
     }
     asyncio.create_task(
         process_mingala_server_job(job_id, email, input_path, work_dir, parsed_settings, deps)

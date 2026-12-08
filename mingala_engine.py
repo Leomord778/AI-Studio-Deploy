@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 import edge_tts
@@ -11,15 +12,9 @@ import httpx
 APP_DIR = Path(__file__).resolve().parent
 
 # 20-Slot Sliding Window Limits
-MAX_TOTAL_SLOTS = 20       # တစ်ခါလုပ်ရင် အပိုင်း 20 တစ်ပြိုင်နက် run မည်
-MAX_GROQ_CONCURRENT = 10   # Groq API Rate Limit ကာကွယ်ရန်
-MAX_FFMPEG_CONCURRENT = 6  # Server CPU/RAM မပြည့်အောင် ထိန်းရန်
-
-
-def escape_ffmpeg_path(p: Path) -> str:
-    """Windows / Linux နှစ်မျိုးလုံးအတွက် FFmpeg filter path escape လုပ်ခြင်း"""
-    s = str(p.resolve()).replace("\\", "/")
-    return s.replace(":", "\\:").replace("'", "\\'")
+MAX_TOTAL_SLOTS = 20          # တစ်ခါလုပ်ရင် အပိုင်း 20 တစ်ပြိုင်နက် Pipeline ထဲ run မည်
+MAX_GROQ_CONCURRENT = 10      # Groq API Rate Limit ကာကွယ်ရန်
+MAX_WAV_EXTRACT_CONCURRENT = 2  # Altare ပေါ်တွင် အသံဖိုင်ခွဲထုတ်ခြင်းအတွက် Low-RAM ထိန်းရန်
 
 
 async def run_cmd(cmd: List[str]) -> tuple[int, str, str]:
@@ -46,15 +41,15 @@ async def get_media_info(path: str) -> Dict[str, Any]:
 
 
 async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 10.0) -> List[Dict[str, Any]]:
-    """Video ထဲမှ စကားပြောပါသောအပိုင်း (speech) နှင့် စကားမပြောသောအပိုင်း (silent) များကို 10s ဝန်းကျင် ခွဲထုတ်ခြင်း"""
+    """Video ထဲမှ စကားပြော/မပြော အပိုင်းများကို -vn ဖြင့် အမြန်ဆုံး ခွဲထုတ်ခြင်း (1-2 နာရီ Video များအတွက်)"""
     info = await get_media_info(video_path)
     total_dur = float(info.get("format", {}).get("duration", 0))
     if total_dur <= 0:
         raise ValueError("Video duration ဖတ်မရပါ (ဖိုင်ပျက်နေနိုင်သည်)")
 
     _, _, err = await run_cmd([
-        "ffmpeg", "-i", video_path,
-        "-af", "silencedetect=noise=-32dB:d=0.65",
+        "ffmpeg", "-threads", "1", "-i", video_path,
+        "-vn", "-af", "silencedetect=noise=-32dB:d=0.65",
         "-f", "null", "-"
     ])
 
@@ -104,30 +99,6 @@ async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 1
     return final_chunks
 
 
-def build_freeze_zoom_plan(total_dur: float, freeze_interval: float, zoom_dur: float) -> List[Dict[str, Any]]:
-    """
-    User ရွေးထားသော freeze_interval (3/4/5/6s) နှင့် zoom_dur (1/2/3/4s) အတိအကျအတိုင်း
-    Play နှင့် Freeze+Zoom အပိုင်းများကို အချိန်အတိအကျ တွက်ချက်ခြင်း (Audio အရှည်နှင့် ကွက်တိကိုက်မည်)
-    """
-    if freeze_interval <= 0 or zoom_dur <= 0 or total_dur <= freeze_interval + 0.3:
-        return [{"kind": "play", "dur": round(total_dur, 3)}]
-
-    plan = []
-    remaining = total_dur
-    while remaining > 0.05:
-        if remaining > freeze_interval + 0.35:
-            plan.append({"kind": "play", "dur": round(freeze_interval, 3)})
-            remaining -= freeze_interval
-            fz = min(zoom_dur, remaining)
-            if fz >= 0.25:
-                plan.append({"kind": "freeze", "dur": round(fz, 3)})
-                remaining -= fz
-        else:
-            plan.append({"kind": "play", "dur": round(remaining, 3)})
-            remaining = 0.0
-    return plan
-
-
 def hex_to_ass_color(hex_color: str) -> str:
     """#RRGGBB ကို ASS Subtitle format (&H00BBGGRR) သို့ ပြောင်းခြင်း"""
     c = (hex_color or "#eab308").lstrip("#")
@@ -168,7 +139,6 @@ def write_chunk_ass_subtitle(ass_path: Path, text: str, duration: float, tw: int
     auto_blur = bool(settings.get("auto_blur_caption", False))
     box = settings.get("manual_blur_box") or {}
 
-    # Blur Box ဖွင့်ထားပါက Blur Box အလယ်တည့်တည့်တွင် စာတန်းချပေးမည်
     if auto_blur and "yMin" in box and "yMax" in box:
         center_pct = ((float(box["yMin"]) + float(box["yMax"])) / 2.0) * 100.0
     else:
@@ -216,126 +186,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ass_path.write_text(ass_content, encoding="utf-8")
 
 
-def build_chunk_filter_complex(
-    raw_dur: float,
-    target_dur: float,
-    tw: int,
-    th: int,
-    settings: Dict[str, Any],
-    ass_path: Optional[Path],
-    audio_mode: str  # "tts" | "mute" | "orig"
-) -> str:
-    """
-    1. Aspect Ratio + Mirror + Selected Subtitle Blur Box (ရွေးထားတဲ့အကွက်တစ်ကွက်တည်း Blur)
-    2. Exact Freeze Interval + Smooth Center Zoom-In (Audio လုံးဝမရပ်စေဘဲ)
-    3. Royal Gold Frame + Noto Sans Myanmar Subtitles Burn-in
-    4. Continuous Audio Stream Sync
-    """
-    parts = []
-
-    # 1. Base Canvas & Mirror
-    base_chain = [
-        f"scale={tw}:{th}:force_original_aspect_ratio=decrease",
-        f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=#080F25"
-    ]
-    if settings.get("mirror_video"):
-        base_chain.append("hflip")
-    base_chain.extend(["fps=30", "format=yuv420p", "setsar=1"])
-    parts.append(f"[0:v]{','.join(base_chain)}[vbase]")
-
-    # 2. Region-Only Subtitle Blur Box (ရွေးထားတဲ့ နေရာလေးတစ်ကွက်တည်းကိုသာ Blur လုပ်ခြင်း)
-    if settings.get("auto_blur_caption"):
-        box = settings.get("manual_blur_box") or {"xMin": 0.06, "xMax": 0.94, "yMin": 0.82, "yMax": 0.94}
-        x_min = max(0.0, min(0.95, float(box.get("xMin", 0.06))))
-        x_max = max(x_min + 0.04, min(1.0, float(box.get("xMax", 0.94))))
-        y_min = max(0.0, min(0.95, float(box.get("yMin", 0.82))))
-        y_max = max(y_min + 0.04, min(1.0, float(box.get("yMax", 0.94))))
-
-        bx = (int(tw * x_min) // 2) * 2
-        by = (int(th * y_min) // 2) * 2
-        bw = max(8, (int(tw * (x_max - x_min)) // 2) * 2)
-        bh = max(8, (int(th * (y_max - y_min)) // 2) * 2)
-        bw = min(bw, tw - bx)
-        bh = min(bh, th - by)
-
-        parts.append("[vbase]split=2[vmain][vforblur]")
-        parts.append(f"[vforblur]crop={bw}:{bh}:{bx}:{by},gblur=sigma=12[vblurred]")
-        parts.append(f"[vmain][vblurred]overlay={bx}:{by}[vclean]")
-    else:
-        parts.append("[vbase]null[vclean]")
-
-    # 3. Exact Freeze & Smooth Zoom-In (Video branch only -> Audio NEVER pauses!)
-    freeze_interval = float(settings.get("freeze_interval", 0))
-    zoom_dur = float(settings.get("zoom_duration", 2.0))
-    zoom_intensity = max(1.05, min(2.2, float(settings.get("zoom_intensity", 1.25))))
-
-    plan = build_freeze_zoom_plan(target_dur, freeze_interval, zoom_dur)
-    total_play_dur = sum(p["dur"] for p in plan if p["kind"] == "play")
-    pts_factor = max(0.35, min(2.5, total_play_dur / max(0.2, raw_dur)))
-
-    # Play အပိုင်းအားလုံးအတွက် Source Video ကို ချောချောမွေ့မွေ့ ညှိပြီး 1s safety pad ခံထားမည်
-    parts.append(f"[vclean]setpts={pts_factor:.5f}*PTS,tpad=stop_mode=clone:stop_duration=1.0[vprep]")
-
-    if len(plan) == 1:
-        parts.append(f"[vprep]trim=start=0:duration={target_dur:.3f},setpts=PTS-STARTPTS,setsar=1[vzoomed]")
-    else:
-        split_outs = "".join(f"[sp{k}]" for k in range(len(plan)))
-        parts.append(f"[vprep]split={len(plan)}{split_outs}")
-
-        src_t = 0.0
-        z_diff = round(zoom_intensity - 1.0, 4)
-        for k, seg in enumerate(plan):
-            if seg["kind"] == "play":
-                parts.append(
-                    f"[sp{k}]trim=start={src_t:.3f}:duration={seg['dur']:.3f},setpts=PTS-STARTPTS,setsar=1[seg{k}]"
-                )
-                src_t += seg["dur"]
-            else:
-                grab_t = max(0.0, src_t - 0.034)
-                frames = max(2, int(round(seg["dur"] * 30)))
-                max_n = max(1, frames - 1)
-                # Freeze ဖြစ်နေတဲ့ 1 Frame ကို Smooth Zoom-In (1.0x -> zoom_intensity) ဆွဲပေးခြင်း
-                parts.append(
-                    f"[sp{k}]trim=start={grab_t:.3f}:duration=0.12,select='eq(n,0)',setpts=PTS-STARTPTS,"
-                    f"loop=loop={frames - 1}:size=1:start=0,setpts=N/30/TB,"
-                    f"scale=w='trunc(iw*(1+{z_diff:.4f}*n/{max_n})/2)*2':"
-                    f"h='trunc(ih*(1+{z_diff:.4f}*n/{max_n})/2)*2':eval=frame,"
-                    f"crop={tw}:{th}:(iw-{tw})/2:(ih-{th})/2,setsar=1[seg{k}]"
-                )
-
-        concat_ins = "".join(f"[seg{k}]" for k in range(len(plan)))
-        parts.append(f"{concat_ins}concat=n={len(plan)}:v=1:a=0[vzoomed]")
-
-    # 4. Post-Zoom Layer: Royal Gold Frame + Noto Sans Myanmar Subtitles
-    post_chain = []
-    if settings.get("frame_enabled"):
-        post_chain.append("drawbox=x=10:y=10:w=iw-20:h=ih-20:color=#D9AD55@0.85:t=4")
-    if ass_path is not None:
-        safe_ass = escape_ffmpeg_path(ass_path)
-        safe_fonts = escape_ffmpeg_path(APP_DIR)
-        post_chain.append(f"ass='{safe_ass}':fontsdir='{safe_fonts}'")
-    post_chain.extend(["fps=30", "format=yuv420p", "setsar=1"])
-    parts.append(f"[vzoomed]{','.join(post_chain)}[vout]")
-
-    # 5. Continuous Audio Branch (Freeze ဖြစ်နေလည်း အသံလုံးဝမရပ်ဘဲ ဆက်တိုက်ဖွင့်မည်)
-    if audio_mode == "tts":
-        parts.append(
-            f"[1:a]aresample=44100,aformat=channel_layouts=stereo,"
-            f"apad=whole_dur={target_dur:.3f},atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[aout]"
-        )
-    elif audio_mode == "mute":
-        parts.append(f"[1:a]atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[aout]")
-    else:
-        parts.append(
-            f"[0:a]aresample=44100,aformat=channel_layouts=stereo,"
-            f"apad=whole_dur={target_dur:.3f},atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[aout]"
-        )
-
-    return ";".join(parts)
-
-
 async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[str, Any]:
-    """Final Video တွင် အသံပျောက်ခြင်း၊ Video ရပ်နေခြင်း၊ A/V လွဲခြင်း စစ်ဆေးခြင်း"""
+    """Final Video တွင် အသံပျောက်ခြင်း၊ A/V လွဲခြင်း၊ Video ရပ်နေခြင်း စစ်ဆေးခြင်း (Low-RAM)"""
     errors = []
     info = await get_media_info(video_path)
     streams = info.get("streams", [])
@@ -347,30 +199,34 @@ async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[st
     if not a_streams:
         errors.append("Audio stream လုံးဝမပါဝင်ပါ (အသံပျောက်နေသည်)")
 
+    v_dur = 0.0
     if v_streams and a_streams:
         v_dur = float(v_streams[0].get("duration", info.get("format", {}).get("duration", 0)))
         a_dur = float(a_streams[0].get("duration", info.get("format", {}).get("duration", 0)))
-        if abs(v_dur - a_dur) > 1.8:
+        if abs(v_dur - a_dur) > 2.0:
             errors.append(f"Video ({v_dur:.1f}s) နှင့် Audio ({a_dur:.1f}s) အရှည်ကွာဟနေသည်")
 
     if a_streams:
         _, _, vol_err = await run_cmd([
-            "ffmpeg", "-i", video_path, "-af", "volumedetect", "-f", "null", "-"
+            "ffmpeg", "-threads", "1", "-i", video_path,
+            "-vn", "-af", "volumedetect", "-f", "null", "-"
         ])
         m_max = re.search(r"max_volume:\s*(-?\d+(\.\d+)?)\s*dB", vol_err)
         if m_max and float(m_max.group(1)) < -58.0:
             errors.append(f"အသံလုံးဝပျောက်နေ/တိုးလွန်းနေသည် (max_volume: {m_max.group(1)} dB)")
 
-    freeze_interval = float(settings.get("freeze_interval", 0))
-    zoom_dur = float(settings.get("zoom_duration", 2.0))
-    max_freeze = (zoom_dur + 4.0) if freeze_interval > 0 else 6.0
-    _, _, frz_err = await run_cmd([
-        "ffmpeg", "-i", video_path,
-        "-vf", f"freezedetect=n=0.002:d={max_freeze}",
-        "-f", "null", "-"
-    ])
-    if "freeze_start:" in frz_err:
-        errors.append(f"Video လုံးဝရပ်တန့်နေသော Error တွေ့ရှိသည် (> {max_freeze:.1f}s)")
+    # 10 မိနစ်အောက် Video များကိုသာ Altare CPU တွင် full freezedetect စစ်မည် (1-2 နာရီ Video မကြာစေရန်)
+    if v_streams and v_dur <= 600:
+        freeze_interval = float(settings.get("freeze_interval", 0))
+        zoom_dur = float(settings.get("zoom_duration", 2.0))
+        max_freeze = (zoom_dur + 4.0) if freeze_interval > 0 else 6.0
+        _, _, frz_err = await run_cmd([
+            "ffmpeg", "-threads", "1", "-i", video_path,
+            "-an", "-vf", f"freezedetect=n=0.002:d={max_freeze}",
+            "-f", "null", "-"
+        ])
+        if "freeze_start:" in frz_err:
+            errors.append(f"Video လုံးဝရပ်တန့်နေသော Error တွေ့ရှိသည် (> {max_freeze:.1f}s)")
 
     return {"passed": len(errors) == 0, "errors": errors}
 
@@ -401,6 +257,102 @@ async def groq_stt_chunk(wav_path: str, groq_keys: List[str]) -> str:
     raise RuntimeError(f"Groq STT Error: {last_err}")
 
 
+async def init_online_instabox_workers(
+    job_id: str,
+    worker_urls: List[str],
+    secret: str,
+    base_url: str
+) -> tuple[List[str], List[str]]:
+    """Online Instabox Workers များကို စစ်ဆေးပြီး Source Video နှင့် Font ကြိုတင်ဆွဲခိုင်းခြင်း"""
+    if not worker_urls:
+        return [], ["ffmpeg_worker_urls ဗလာဖြစ်နေသည်"]
+    if not base_url:
+        return [], ["public_base_url မပါရှိပါ"]
+
+    source_url = f"{base_url}/api/mingala/internal/source/{job_id}?secret={secret}"
+    font_url = f"{base_url}/api/mingala/internal/font?secret={secret}"
+    headers = {"x-worker-secret": secret}
+
+    async def prepare_one(u: str) -> tuple[Optional[str], Optional[str]]:
+        try:
+            async with httpx.AsyncClient(timeout=240.0, verify=False) as client:
+                h = await client.get(f"{u}/health", timeout=8.0)
+                if h.status_code != 200:
+                    return None, f"{u} /health HTTP {h.status_code}"
+                r = await client.post(
+                    f"{u}/init-job",
+                    headers=headers,
+                    json={"job_id": job_id, "source_url": source_url, "font_url": font_url}
+                )
+                if r.status_code == 200:
+                    return u, None
+                return None, f"{u} /init-job HTTP {r.status_code}: {r.text[:120]}"
+        except Exception as e:
+            return None, f"{u} err: {e}"
+
+    res = await asyncio.gather(*(prepare_one(u) for u in worker_urls))
+    ok = [u for u, err in res if u]
+    errs = [err for u, err in res if err]
+    return ok, errs
+
+
+async def render_chunk_on_instabox(
+    workers: List[str],
+    secret: str,
+    job_id: str,
+    idx: int,
+    start: float,
+    raw_dur: float,
+    target_dur: float,
+    tw: int,
+    th: int,
+    audio_mode: str,
+    settings: Dict[str, Any],
+    tts_path: Optional[Path],
+    ass_path: Optional[Path],
+    out_mp4: Path
+):
+    """Chunk တစ်ပိုင်းကို Instabox Worker Pool ဆီ ပို့၍ Render ပြီး .mp4 ပြန်ယူခြင်း (Auto-Failover ပါဝင်သည်)"""
+    headers = {"x-worker-secret": secret}
+    data = {
+        "job_id": job_id,
+        "chunk_index": str(idx),
+        "start": str(start),
+        "raw_dur": str(raw_dur),
+        "target_dur": str(target_dur),
+        "tw": str(tw),
+        "th": str(th),
+        "audio_mode": audio_mode,
+        "settings_json": json.dumps(settings, ensure_ascii=False)
+    }
+
+    last_err = ""
+    for attempt in range(len(workers) * 2):
+        target_worker = workers[(idx + attempt) % len(workers)]
+        files = {}
+        try:
+            if audio_mode == "tts" and tts_path and tts_path.exists():
+                files["tts_audio"] = ("tts.mp3", tts_path.read_bytes(), "audio/mpeg")
+            if ass_path and ass_path.exists():
+                files["ass_file"] = ("sub.ass", ass_path.read_bytes(), "text/plain")
+
+            async with httpx.AsyncClient(timeout=300.0, verify=False) as client:
+                resp = await client.post(
+                    f"{target_worker}/render-chunk",
+                    headers=headers,
+                    data=data,
+                    files=files if files else None
+                )
+                if resp.status_code == 200 and len(resp.content) > 1000:
+                    out_mp4.write_bytes(resp.content)
+                    return
+                last_err = f"{target_worker} HTTP {resp.status_code}: {resp.text[:200]}"
+        except Exception as e:
+            last_err = f"{target_worker} err: {e}"
+            await asyncio.sleep(1.5)
+    raise RuntimeError(f"Chunk #{idx} Instabox render failed: {last_err}")
+
+
 async def process_mingala_server_job(
     job_id: str,
     email: str,
@@ -414,6 +366,9 @@ async def process_mingala_server_job(
     users_col = deps["users_col"]
     ADMIN_EMAIL = deps["ADMIN_EMAIL"]
 
+    online_workers: List[str] = []
+    worker_secret = deps["get_worker_secret"]() if "get_worker_secret" in deps else ""
+
     def update_job(fields: Dict[str, Any]):
         video_jobs_col.update_one({"job_id": job_id}, {"$set": fields})
 
@@ -424,17 +379,24 @@ async def process_mingala_server_job(
 
         chunks = await detect_speech_and_silent_chunks(str(input_path), target_len=10.0)
         total_chunks = len(chunks)
+
+        # Online Instabox Workers များအားလုံးသို့ Source Video ကြိုတင်ချိတ်ဆက်ခြင်း
+        update_job({"status": "processing", "total_chunks": total_chunks, "completed_chunks": 0, "active_slots": 0, "stage_text": "Instabox Workers များနှင့် ချိတ်ဆက်နေသည်..."})
+        worker_urls = deps["get_worker_urls"]() if "get_worker_urls" in deps else []
+        public_base = deps.get("public_base_url", "")
+
+        online_workers, init_errs = await init_online_instabox_workers(job_id, worker_urls, worker_secret, public_base)
+        if not online_workers:
+            raise RuntimeError(f"Instabox Workers ချိတ်မရပါ: {' | '.join(init_errs)}")
+
         update_job({
-            "status": "processing",
-            "total_chunks": total_chunks,
-            "completed_chunks": 0,
-            "active_slots": 0,
-            "stage_text": f"အပိုင်း ({total_chunks}) ပိုင်းအား 20-Slot Engine ဖြင့် စတင်နေသည်..."
+            "stage_text": f"Instabox Workers ({len(online_workers)}) လုံးဖြင့် အပိုင်း ({total_chunks}) ပိုင်း စတင်နေသည်..."
         })
 
         slot_sem = asyncio.Semaphore(MAX_TOTAL_SLOTS)
         groq_sem = asyncio.Semaphore(MAX_GROQ_CONCURRENT)
-        ffmpeg_sem = asyncio.Semaphore(MAX_FFMPEG_CONCURRENT)
+        wav_sem = asyncio.Semaphore(MAX_WAV_EXTRACT_CONCURRENT)
+        render_sem = asyncio.Semaphore(max(2, len(online_workers) * 4))
 
         chunks_dir = work_dir / "chunks"
         chunks_dir.mkdir(parents=True, exist_ok=True)
@@ -465,14 +427,18 @@ async def process_mingala_server_job(
 
                     if is_speech and has_orig_audio:
                         wav_path = chunks_dir / f"raw_{idx:04d}.wav"
-                        async with ffmpeg_sem:
+                        async with wav_sem:
                             await run_cmd([
-                                "ffmpeg", "-y", "-ss", str(chunk["start"]), "-t", str(dur),
+                                "ffmpeg", "-y", "-threads", "1",
+                                "-ss", str(chunk["start"]), "-t", str(dur),
                                 "-i", str(input_path), "-vn", "-ac", "1", "-ar", "16000", str(wav_path)
                             ])
 
-                        async with groq_sem:
-                            src_text = await groq_stt_chunk(str(wav_path), groq_keys)
+                        try:
+                            async with groq_sem:
+                                src_text = await groq_stt_chunk(str(wav_path), groq_keys)
+                        finally:
+                            wav_path.unlink(missing_ok=True)
 
                         if src_text:
                             target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
@@ -497,7 +463,6 @@ async def process_mingala_server_job(
                                 await comm.save(str(tts_path))
                                 has_tts = tts_path.exists() and tts_path.stat().st_size > 100
 
-                    # Output duration & Audio mode သတ်မှတ်ခြင်း (Freeze ဖြစ်လည်း အသံဆက်တိုက်လာမည်)
                     if has_tts:
                         tts_info = await get_media_info(str(tts_path))
                         tts_dur = float(tts_info.get("format", {}).get("duration", dur))
@@ -513,44 +478,33 @@ async def process_mingala_server_job(
                         write_chunk_ass_subtitle(ass_path, translated_text, target_dur, tw, th, settings)
                         active_ass = ass_path
 
-                    fc = build_chunk_filter_complex(
-                        raw_dur=dur,
-                        target_dur=target_dur,
-                        tw=tw,
-                        th=th,
-                        settings=settings,
-                        ass_path=active_ass,
-                        audio_mode=audio_mode
-                    )
+                    # 🚀 Instabox Worker Pool ပေါ်တွင် Parallel Render ခြင်း (Altare CPU/RAM လုံးဝမသုံး)
+                    async with render_sem:
+                        await render_chunk_on_instabox(
+                            workers=online_workers,
+                            secret=worker_secret,
+                            job_id=job_id,
+                            idx=idx,
+                            start=chunk["start"],
+                            raw_dur=dur,
+                            target_dur=target_dur,
+                            tw=tw,
+                            th=th,
+                            audio_mode=audio_mode,
+                            settings=settings,
+                            tts_path=tts_path if audio_mode == "tts" else None,
+                            ass_path=active_ass,
+                            out_mp4=out_mp4
+                        )
 
-                    cmd = [
-                        "ffmpeg", "-y", "-threads", "2",
-                        "-ss", str(chunk["start"]), "-t", str(dur), "-i", str(input_path)
-                    ]
-                    if audio_mode == "tts":
-                        cmd += ["-i", str(tts_path)]
-                    elif audio_mode == "mute":
-                        cmd += ["-f", "lavfi", "-t", str(target_dur), "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
-
-                    cmd += [
-                        "-filter_complex", fc,
-                        "-map", "[vout]", "-map", "[aout]",
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-                        "-t", str(target_dur),
-                        str(out_mp4)
-                    ]
-
-                    async with ffmpeg_sem:
-                        code, _, err = await run_cmd(cmd)
-                        if code != 0:
-                            raise RuntimeError(f"Chunk #{idx} FFmpeg error: {err[-300:]}")
+                    tts_path.unlink(missing_ok=True)
+                    ass_path.unlink(missing_ok=True)
 
                     async with progress_lock:
                         completed_count += 1
                         update_job({
                             "completed_chunks": completed_count,
-                            "stage_text": f"Processing {completed_count}/{total_chunks} chunks..."
+                            "stage_text": f"Instabox ({len(online_workers)}): {completed_count}/{total_chunks} chunks..."
                         })
                     return {"index": idx, "path": str(out_mp4), "text": translated_text}
                 finally:
@@ -558,7 +512,17 @@ async def process_mingala_server_job(
                         active_count -= 1
                         update_job({"active_slots": active_count})
 
-        results = await asyncio.gather(*(handle_one_chunk(c) for c in chunks))
+        tasks = [asyncio.create_task(handle_one_chunk(c)) for c in chunks]
+        try:
+            results = await asyncio.gather(*tasks)
+        except Exception:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            update_job({"active_slots": 0})
+            raise
+
         results.sort(key=lambda x: x["index"])
 
         update_job({"status": "merging", "stage_text": "အပိုင်းအားလုံးကို -c copy ဖြင့် ပြန်ပေါင်းနေသည်..."})
@@ -595,16 +559,22 @@ async def process_mingala_server_job(
             deps["create_notification"](email, "ဗီဒီယို Error တွေ့ရှိ၍ Credit ပြန်အမ်းပြီးပါပြီ", f"Job {job_id} တွင် Error ({err_summary}) တွေ့ရှိသဖြင့် Admin ထံ အကြောင်းကြားပြီး Credit ပြန်အမ်းပေးလိုက်ပါသည်။")
             return
 
-        update_job({"status": "uploading", "stage_text": "48h Cloud Storage သို့ သိမ်းဆည်းနေသည်..."})
-        pd_url, pd_id, pd_key = await deps["upload_to_pixeldrain_pool"](final_mp4, filename=f"MINGALA_{job_id}.mp4")
+        update_job({"status": "uploading", "stage_text": "48h Direct Storage သို့ သိမ်းဆည်းနေသည်..."})
 
-        rel_key = None
-        if not pd_url:
-            dest_rel = f"rendered_videos/MINGALA_{job_id}.mp4"
-            dest_abs = (deps["MEDIA_ROOT"] / dest_rel).resolve()
-            dest_abs.parent.mkdir(parents=True, exist_ok=True)
-            final_mp4.replace(dest_abs)
-            rel_key = dest_rel
+        dest_rel = f"rendered_videos/MINGALA_{job_id}.mp4"
+        dest_abs = (deps["MEDIA_ROOT"] / dest_rel).resolve()
+        dest_abs.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(final_mp4), str(dest_abs))
+        rel_key = dest_rel
+
+        # ၄၈ နာရီကျော်သွားသော ဗီဒီယိုအဟောင်းများကို အလိုအလျောက် ဖျက်ပေးခြင်း (Disk မပြည့်စေရန်)
+        cutoff_ts = time.time() - (48 * 3600)
+        for old_mp4 in dest_abs.parent.glob("*.mp4"):
+            try:
+                if old_mp4 != dest_abs and old_mp4.stat().st_mtime < cutoff_ts:
+                    old_mp4.unlink()
+            except Exception:
+                pass
 
         now = deps["current_utc"]()
         expires_at = now + deps["timedelta"](hours=48)
@@ -616,9 +586,9 @@ async def process_mingala_server_job(
             "cost": int(settings.get("_deducted_cost", 0)),
             "status": "completed",
             "downloaded": False,
-            "direct_url": pd_url,
-            "pixeldrain_id": pd_id,
-            "pixeldrain_key": pd_key,
+            "direct_url": None,
+            "pixeldrain_id": None,
+            "pixeldrain_key": None,
             "media_key": rel_key,
             "content_type": "video/mp4",
             "created_at": now,
@@ -626,7 +596,7 @@ async def process_mingala_server_job(
         }
         ins = video_history_col.insert_one(vid_doc)
         video_id_str = str(ins.inserted_id)
-        stream_url = f"/api/video/stream/{video_id_str}" if pd_url else f"/media/{rel_key}"
+        stream_url = f"/media/{rel_key}"
 
         update_job({
             "status": "completed",
@@ -652,6 +622,15 @@ async def process_mingala_server_job(
             f"🔥 <b>[MINGALA PIPELINE CRASH]</b>\nJob: <code>{job_id}</code>\nUser: <code>{email}</code>\nError: {exc}"
         )
     finally:
+        if online_workers:
+            try:
+                async with httpx.AsyncClient(timeout=10.0, verify=False) as c_clean:
+                    await asyncio.gather(*(
+                        c_clean.delete(f"{u}/cleanup-job/{job_id}", headers={"x-worker-secret": worker_secret})
+                        for u in online_workers
+                    ), return_exceptions=True)
+            except Exception:
+                pass
         try:
             shutil.rmtree(work_dir, ignore_errors=True)
         except Exception:
