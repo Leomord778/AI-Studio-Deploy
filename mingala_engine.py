@@ -6,20 +6,21 @@ import re
 import shutil
 import time
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional
 import httpx
 
 from mingala_voice import synthesize_mingala_voice, synthesize_1min_batch_studio_tts
 
 APP_DIR = Path(__file__).resolve().parent
 
-# Altare RAM မပြည့်စေရန် Concurrent Slot ကို 6 ခုဖြင့် တည်ငြိမ်စွာ ထိန်းချုပ်ထားသည်
+# Altare Container RAM မပြည့်စေရန် Concurrent Slot ကို 6 ခုဖြင့် တည်ငြိမ်စွာ ထိန်းချုပ်ထားသည်
 MAX_TOTAL_SLOTS = 6
 MAX_WAV_EXTRACT_CONCURRENT = 2
 
 
 class SmartAudioKeyPool:
     """User များရင်များသလို Key အားလုံးဆီ Round-Robin + Least-Loaded ဖြင့် မျှဝေသုံးစွဲပေးမည့် Global Pool"""
+
     def __init__(self):
         self._lock = asyncio.Lock()
         self._rr_index = 0
@@ -44,7 +45,9 @@ class SmartAudioKeyPool:
                 now = time.time()
                 candidates = [
                     k for k in clean_keys
-                    if k not in self._dead_keys and k not in exclude and now >= self._cooldown_until.get(k, 0.0)
+                    if k not in self._dead_keys
+                    and k not in exclude
+                    and now >= self._cooldown_until.get(k, 0.0)
                 ]
                 if candidates:
                     n = len(candidates)
@@ -99,7 +102,7 @@ async def run_cmd(cmd: List[str]) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE
+        stderr=asyncio.subprocess.PIPE,
     )
     stdout, stderr = await proc.communicate()
     return proc.returncode, stdout.decode(errors="ignore"), stderr.decode(errors="ignore")
@@ -108,7 +111,7 @@ async def run_cmd(cmd: List[str]) -> tuple[int, str, str]:
 async def get_media_info(path: str) -> Dict[str, Any]:
     code, out, _ = await run_cmd([
         "ffprobe", "-v", "quiet", "-print_format", "json",
-        "-show_format", "-show_streams", path
+        "-show_format", "-show_streams", path,
     ])
     if code != 0 or not out:
         return {}
@@ -119,6 +122,7 @@ async def get_media_info(path: str) -> Dict[str, Any]:
 
 
 async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 10.0) -> List[Dict[str, Any]]:
+    """Video ထဲမှ စကားပြော/မပြော အပိုင်းများကို -vn ဖြင့် အမြန်ဆုံး ခွဲထုတ်ခြင်း"""
     info = await get_media_info(video_path)
     total_dur = float(info.get("format", {}).get("duration", 0))
     if total_dur <= 0:
@@ -127,7 +131,7 @@ async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 1
     _, _, err = await run_cmd([
         "ffmpeg", "-threads", "1", "-i", video_path,
         "-vn", "-af", "silencedetect=noise=-32dB:d=0.65",
-        "-f", "null", "-"
+        "-f", "null", "-",
     ])
 
     silences = []
@@ -184,74 +188,121 @@ def hex_to_ass_color(hex_color: str) -> str:
     return f"&H00{b}{g}{r}".upper()
 
 
-def wrap_burmese_ass_text(text: str, max_chars: int = 34) -> str:
-    clean = re.sub(r"\s+", " ", text.strip())
-    if len(clean) <= max_chars:
-        return clean
-    if " " in clean:
-        words = clean.split(" ")
-        lines, cur = [], ""
-        for w in words:
-            if cur and len(cur) + 1 + len(w) > max_chars:
-                lines.append(cur)
-                cur = w
+def split_burmese_single_line_phrases(text: str, max_chars: int = 20) -> List[str]:
+    """မြန်မာစာလုံး တစ်ဝက်တစ်ပျက် မပြတ်စေဘဲ စကားတစ်ခွန်းစာ (တစ်ကြောင်းတည်း) စီ ခွဲထုတ်ပေးခြင်း"""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return []
+
+    raw_clauses = [c.strip() for c in re.split(r"(?<=[။၊,.!?])\s*", clean) if c.strip()]
+    phrases: List[str] = []
+
+    def is_safe_break(s: str, i: int) -> bool:
+        if i <= 0 or i >= len(s):
+            return False
+        if s[i] == " ":
+            return True
+        ch = s[i]
+        # မြန်မာဗျည်းအစ ဖြစ်ပြီး အသတ်(်) သို့မဟုတ် ပါဌ်ဆင့်(္) မဟုတ်မှသာ ဖြတ်မည်
+        is_base = ("\u1000" <= ch <= "\u1021") or ("\u1023" <= ch <= "\u102A")
+        prev_virama = s[i - 1] == "\u1039"
+        next_coda = i + 1 < len(s) and s[i + 1] in ("\u103A", "\u1039")
+        return is_base and (not prev_virama) and (not next_coda)
+
+    for clause in raw_clauses:
+        rem = clause
+        while len(rem) > max_chars:
+            cut = -1
+            sp = rem.rfind(" ", int(max_chars * 0.45), max_chars + 1)
+            if sp != -1:
+                cut = sp
             else:
-                cur = f"{cur} {w}".strip()
-        if cur:
-            lines.append(cur)
-        return "\\N".join(lines)
-    return "\\N".join([clean[i:i + max_chars] for i in range(0, len(clean), max_chars)])
+                for idx in range(max_chars, int(max_chars * 0.45), -1):
+                    if is_safe_break(rem, idx):
+                        cut = idx
+                        break
+            if cut == -1:
+                cut = max_chars
+            part = rem[:cut].strip()
+            if part:
+                phrases.append(part)
+            rem = rem[cut:].strip()
+        if rem:
+            phrases.append(rem)
+
+    # နောက်ဆုံးအပိုင်း အရမ်းတိုနေပါက ရှေ့အပိုင်းနှင့် ပေါင်းပေးမည်
+    if len(phrases) >= 2 and len(phrases[-1]) <= 4 and len(phrases[-2]) + len(phrases[-1]) <= max_chars + 5:
+        phrases[-2] = f"{phrases[-2]} {phrases[-1]}".strip()
+        phrases.pop()
+
+    return phrases
 
 
 def write_chunk_ass_subtitle(ass_path: Path, text: str, duration: float, tw: int, th: int, settings: Dict[str, Any]):
     primary_col = hex_to_ass_color(settings.get("caption_color", "#eab308"))
     stroke = settings.get("stroke_color", "#000000")
     outline_col = "&H00000000" if stroke == "none" else hex_to_ass_color(stroke)
-    outline_size = 0 if stroke == "none" else 2.5
+    outline_size = 0 if stroke == "none" else 2.6
 
-    base_font = max(24, int(th * 0.036 * float(settings.get("sub_size", 1.0))))
+    sub_scale = float(settings.get("sub_size", 1.0))
     auto_blur = bool(settings.get("auto_blur_caption", False))
     box = settings.get("manual_blur_box") or {}
 
-    if auto_blur and "yMin" in box and "yMax" in box:
-        center_pct = ((float(box["yMin"]) + float(box["yMax"])) / 2.0) * 100.0
-    else:
-        center_pct = float(settings.get("sub_position", 88.0))
+    if auto_blur and all(k in box for k in ("xMin", "xMax", "yMin", "yMax")):
+        # Blur ဖွင့်ထားပါက Blur Box အတွင်းတည့်တည့်တွင်သာ ချုပ်ထည့်မည်
+        bx1 = max(0, int(tw * float(box["xMin"])))
+        bx2 = min(tw, int(tw * float(box["xMax"])))
+        by1 = max(0, int(th * float(box["yMin"])))
+        by2 = min(th, int(th * float(box["yMax"])))
+        box_w = max(80, bx2 - bx1)
+        box_h = max(36, by2 - by1)
+        cx = (bx1 + bx2) // 2
+        cy = (by1 + by2) // 2
 
-    margin_v = max(20, int(th * (100.0 - center_pct) / 100.0))
-    max_chars = 30 if tw <= 720 else 48
+        base_font = max(20, min(int(box_h * 0.62), int(th * 0.036 * sub_scale)))
+        max_chars = max(10, min(26, int(box_w / max(14, base_font * 0.62))))
+        pos_tag = f"{{\\an5\\pos({cx},{cy})\\clip({bx1},{by1},{bx2},{by2})}}"
+    else:
+        # Blur မဖွင့်ထားပါက User ချိန်ထားသော Position Y အတိုင်း အလယ်တည့်တည့် ပြမည်
+        base_font = max(24, int(th * 0.038 * sub_scale))
+        center_pct = float(settings.get("sub_position", 88.0))
+        cx = tw // 2
+        cy = max(30, min(th - 30, int(th * center_pct / 100.0)))
+        max_chars = 18 if tw <= 720 else 30
+        pos_tag = f"{{\\an5\\pos({cx},{cy})}}"
 
     def fmt_ass_t(sec: float) -> str:
+        sec = max(0.0, sec)
         h = int(sec // 3600)
         m = int((sec % 3600) // 60)
         s = sec % 60
         return f"{h}:{m:02d}:{s:05.2f}"
 
-    clean_text = text.strip()
+    phrases = split_burmese_single_line_phrases(text, max_chars=max_chars)
+    if not phrases:
+        return
+
+    # စကားတစ်ခွန်းစီကို တစ်ကြောင်းပြီးမှ တစ်ကြောင်း တန်းတန်းပေါ်စေမည်
+    total_chars = sum(max(1, len(p)) for p in phrases)
+    cur_t = 0.0
     events = []
-    if len(clean_text) > max_chars * 2:
-        mid = len(clean_text) // 2
-        split_at = clean_text.find(" ", mid)
-        if split_at == -1:
-            split_at = mid
-        p1 = wrap_burmese_ass_text(clean_text[:split_at], max_chars)
-        p2 = wrap_burmese_ass_text(clean_text[split_at:], max_chars)
-        half = round(duration * (split_at / max(1, len(clean_text))), 2)
-        events.append(f"Dialogue: 0,{fmt_ass_t(0.0)},{fmt_ass_t(half)},Default,,0,0,0,,{p1}")
-        events.append(f"Dialogue: 0,{fmt_ass_t(half)},{fmt_ass_t(duration)},Default,,0,0,0,,{p2}")
-    else:
-        wrapped = wrap_burmese_ass_text(clean_text, max_chars)
-        events.append(f"Dialogue: 0,{fmt_ass_t(0.0)},{fmt_ass_t(duration)},Default,,0,0,0,,{wrapped}")
+    for i, phrase in enumerate(phrases):
+        seg_len = duration * (max(1, len(phrase)) / total_chars)
+        end_t = duration if i == len(phrases) - 1 else min(duration, cur_t + seg_len)
+        safe_phrase = phrase.replace("{", "(").replace("}", ")")
+        events.append(f"Dialogue: 0,{fmt_ass_t(cur_t)},{fmt_ass_t(end_t)},Default,,0,0,0,,{pos_tag}{safe_phrase}")
+        cur_t = end_t
 
     ass_content = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {tw}
 PlayResY: {th}
+WrapStyle: 2
 ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Noto Sans Myanmar,{base_font},{primary_col},&H000000FF,{outline_col},&H80000000,-1,0,0,0,100,100,0,0,1,{outline_size},1,2,36,36,{margin_v},1
+Style: Default,Noto Sans Myanmar,{base_font},{primary_col},&H000000FF,{outline_col},&H80000000,-1,0,0,0,100,100,0,0,1,{outline_size},1,5,24,24,24,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -282,7 +333,7 @@ async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[st
     if a_streams:
         _, _, vol_err = await run_cmd([
             "ffmpeg", "-threads", "1", "-i", video_path,
-            "-vn", "-af", "volumedetect", "-f", "null", "-"
+            "-vn", "-af", "volumedetect", "-f", "null", "-",
         ])
         m_max = re.search(r"max_volume:\s*(-?\d+(\.\d+)?)\s*dB", vol_err)
         if m_max and float(m_max.group(1)) < -58.0:
@@ -295,7 +346,7 @@ async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[st
         _, _, frz_err = await run_cmd([
             "ffmpeg", "-threads", "1", "-i", video_path,
             "-an", "-vf", f"freezedetect=n=0.002:d={max_freeze}",
-            "-f", "null", "-"
+            "-f", "null", "-",
         ])
         if "freeze_start:" in frz_err:
             errors.append(f"Video ရပ်တန့်နေသော Error တွေ့ရှိသည် (> {max_freeze:.1f}s)")
@@ -304,7 +355,7 @@ async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[st
 
 
 async def groq_stt_chunk(wav_path: str, groq_keys: List[str], gemini_keys: Optional[List[str]] = None) -> str:
-    """Load-Balanced Key Pool ဖြင့် အသံဖိုင်အား စာသားဖတ်ခြင်း"""
+    """Load-Balanced Key Pool ဖြင့် အသံဖိုင်အား စာသားဖတ်ခြင်း (Dead Key Auto-Skip + Cooldown + Backup Fallback)"""
     with open(wav_path, "rb") as f:
         wav_bytes = f.read()
 
@@ -323,7 +374,7 @@ async def groq_stt_chunk(wav_path: str, groq_keys: List[str], gemini_keys: Optio
                     "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {key}"},
                     files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
-                    data={"model": "whisper-large-v3-turbo", "response_format": "json"}
+                    data={"model": "whisper-large-v3-turbo", "response_format": "json"},
                 )
                 if res.status_code == 200:
                     await AUDIO_KEY_POOL.release_key(key, "ok")
@@ -342,6 +393,7 @@ async def groq_stt_chunk(wav_path: str, groq_keys: List[str], gemini_keys: Optio
                 await AUDIO_KEY_POOL.release_key(key, "cooldown", 5.0)
                 last_err = f"STT_NET: {e}"
 
+        # Primary Pool အားလုံး Limit ပြည့်/ပျက်သွားပါက Backup Audio Engine သို့ အလိုအလျောက် ကူးပြောင်းမည်
         for gk in (gemini_keys or []):
             g_clean = (gk or "").strip()
             if not g_clean:
@@ -354,11 +406,11 @@ async def groq_stt_chunk(wav_path: str, groq_keys: List[str], gemini_keys: Optio
                         "contents": [{
                             "parts": [
                                 {"text": "Transcribe the spoken speech in this audio accurately. Return ONLY the spoken transcript text, or empty string if silent."},
-                                {"inlineData": {"mimeType": "audio/wav", "data": b64_wav}}
+                                {"inlineData": {"mimeType": "audio/wav", "data": b64_wav}},
                             ]
                         }],
-                        "generationConfig": {"temperature": 0.1}
-                    }
+                        "generationConfig": {"temperature": 0.1},
+                    },
                 )
                 if g_res.status_code == 200:
                     g_data = g_res.json()
@@ -394,7 +446,7 @@ def group_chunks_by_minute(chunks: List[Dict[str, Any]], window_sec: float = 60.
 async def batch_translate_1min_group(
     group: List[Dict[str, Any]],
     settings: Dict[str, Any],
-    call_universal_ai
+    call_universal_ai,
 ) -> Dict[int, str]:
     """၁ မိနစ်စာ စာသားအတွဲတစ်ခုလုံးကို API တစ်ကြိမ်တည်းဖြင့် ဘာသာပြန်ပြီး ID အလိုက် ပြန်ခွဲပေးခြင်း"""
     speech_items = [
@@ -406,7 +458,8 @@ async def batch_translate_1min_group(
         return {}
 
     target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
-    mode = settings.get("recap_mode", "original")
+    tool = settings.get("tool", "recap")
+    mode = "original" if tool == "subtitle" else settings.get("recap_mode", "original")
 
     if mode == "own":
         sys_p = (
@@ -429,7 +482,7 @@ async def batch_translate_1min_group(
     try:
         raw_reply = await call_universal_ai(
             [{"role": "system", "content": sys_p}, {"role": "user", "content": user_msg}],
-            temperature=temp
+            temperature=temp,
         )
         clean_json = raw_reply.strip()
         if clean_json.startswith("```"):
@@ -454,7 +507,7 @@ async def batch_translate_1min_group(
             )
             single_res = await call_universal_ai(
                 [{"role": "system", "content": single_sys}, {"role": "user", "content": item["text"]}],
-                temperature=temp
+                temperature=temp,
             )
             translated_map[cid] = single_res.strip()
 
@@ -465,7 +518,7 @@ async def init_online_instabox_workers(
     job_id: str,
     worker_urls: List[str],
     secret: str,
-    base_url: str
+    base_url: str,
 ) -> tuple[List[str], List[str]]:
     if not worker_urls:
         return [], ["NODE_CONNECT: worker_urls empty"]
@@ -485,7 +538,7 @@ async def init_online_instabox_workers(
                 r = await client.post(
                     f"{u}/init-job",
                     headers=headers,
-                    json={"job_id": job_id, "source_url": source_url, "font_url": font_url}
+                    json={"job_id": job_id, "source_url": source_url, "font_url": font_url},
                 )
                 if r.status_code == 200:
                     return u, None
@@ -513,7 +566,10 @@ async def render_chunk_on_instabox(
     settings: Dict[str, Any],
     tts_path: Optional[Path],
     ass_path: Optional[Path],
-    out_mp4: Path
+    out_mp4: Path,
+    logo_path: Optional[Path] = None,
+    wm_path: Optional[Path] = None,
+wm_t0: float = 0.0,
 ):
     headers = {"x-worker-secret": secret}
     data = {
@@ -525,7 +581,7 @@ async def render_chunk_on_instabox(
         "tw": str(tw),
         "th": str(th),
         "audio_mode": audio_mode,
-        "settings_json": json.dumps(settings, ensure_ascii=False)
+        "settings_json": json.dumps(settings, ensure_ascii=False),
     }
 
     last_err = ""
@@ -537,13 +593,17 @@ async def render_chunk_on_instabox(
                 files["tts_audio"] = ("tts.mp3", tts_path.read_bytes(), "audio/mpeg")
             if ass_path and ass_path.exists():
                 files["ass_file"] = ("sub.ass", ass_path.read_bytes(), "text/plain")
+            if logo_path and logo_path.exists():
+                files["logo_file"] = ("logo.png", logo_path.read_bytes(), "image/png")
+            if wm_path and wm_path.exists():
+                files["wm_file"] = ("wm.png", wm_path.read_bytes(), "image/png")    
 
             async with httpx.AsyncClient(timeout=300.0, verify=False) as client:
                 resp = await client.post(
                     f"{target_worker}/render-chunk",
                     headers=headers,
                     data=data,
-                    files=files if files else None
+                    files=files if files else None,
                 )
                 if resp.status_code == 200 and len(resp.content) > 1000:
                     out_mp4.write_bytes(resp.content)
@@ -561,7 +621,7 @@ async def process_mingala_server_job(
     input_path: Path,
     work_dir: Path,
     settings: Dict[str, Any],
-    deps: Dict[str, Any]
+    deps: Dict[str, Any],
 ):
     video_jobs_col = deps["video_jobs_col"]
     video_history_col = deps["video_history_col"]
@@ -587,7 +647,7 @@ async def process_mingala_server_job(
             "total_chunks": total_chunks,
             "completed_chunks": 0,
             "active_slots": 0,
-            "stage_text": "MINGALA Cloud Cluster နှင့် ချိတ်ဆက်နေသည်..."
+            "stage_text": "MINGALA Cloud Cluster နှင့် ချိတ်ဆက်နေသည်...",
         })
         worker_urls = deps["get_worker_urls"]() if "get_worker_urls" in deps else []
         public_base = deps.get("public_base_url", "")
@@ -602,10 +662,12 @@ async def process_mingala_server_job(
 
         chunks_dir = work_dir / "chunks"
         chunks_dir.mkdir(parents=True, exist_ok=True)
-        is_recap_tool = settings.get("tool", "recap") == "recap"
+        tool = settings.get("tool", "recap")
+        needs_transcript = tool in ("recap", "subtitle") and has_orig_audio
+        tts_paths_map: Dict[int, Path] = {}
 
         # --- အဆင့် (၁) စကားပြောအပိုင်းများအားလုံးကို Parallel STT ဖြင့် စာသားဖတ်ခြင်း ---
-        if is_recap_tool and has_orig_audio:
+        if needs_transcript:
             update_job({"stage_text": "အသံများကို စာသားအဖြစ် ပြောင်းလဲဖတ်ရှုနေသည်..."})
             stt_sem = asyncio.Semaphore(dynamic_stt_limit)
             wav_sem = asyncio.Semaphore(MAX_WAV_EXTRACT_CONCURRENT)
@@ -621,7 +683,7 @@ async def process_mingala_server_job(
                     await run_cmd([
                         "ffmpeg", "-y", "-threads", "1",
                         "-ss", str(c["start"]), "-t", str(dur),
-                        "-i", str(input_path), "-vn", "-ac", "1", "-ar", "16000", str(wav_path)
+                        "-i", str(input_path), "-vn", "-ac", "1", "-ar", "16000", str(wav_path),
                     ])
                 try:
                     async with stt_sem:
@@ -645,46 +707,44 @@ async def process_mingala_server_job(
 
             await asyncio.gather(*(translate_group_task(g) for g in minute_groups))
 
-            # --- အဆင့် (၃) ရွေးချယ်ထားသော အသံမော်ဒယ် (12 Voices / Studio Pro) ဖြင့် အသံထုတ်ခြင်း ---
-            voice_id = settings.get("recap_voice", "aung_thu")
-            voice_speed = float(settings.get("voice_speed", 1.0))
-            recap_engine = settings.get("recap_engine", "edge")
-            tts_paths_map: Dict[int, Path] = {}
+            # --- အဆင့် (၃) Recap ဖြစ်ပါက ရွေးချယ်ထားသော အသံမော်ဒယ် (14 Voices / Studio Pro) ဖြင့် အသံထုတ်ခြင်း ---
+            if tool == "recap":
+                voice_id = settings.get("recap_voice", "aung_thu")
+                voice_speed = float(settings.get("voice_speed", 1.0))
+                recap_engine = settings.get("recap_engine", "edge")
 
-            update_job({"stage_text": "MINGALA Studio Voice Engine ဖြင့် အသံသွင်းနေသည်..."})
+                update_job({"stage_text": "MINGALA Studio Voice Engine ဖြင့် အသံသွင်းနေသည်..."})
 
-            if recap_engine == "gemini" and gemini_keys:
-                # Studio Pro အတွက် ၁ မိနစ်စာ စုထုတ်ပြီး Silence Pause နေရာများမှ ပြန်ဖြတ်ထုတ်မည်
-                tts_sem = asyncio.Semaphore(2)
+                if recap_engine == "gemini" and gemini_keys:
+                    # Studio Pro အတွက် ၁ မိနစ်စာ စုထုတ်ပြီး Silence Pause နေရာများမှ ပြန်ဖြတ်ထုတ်မည်
+                    tts_sem = asyncio.Semaphore(2)
 
-                async def batch_tts_task(grp: List[Dict[str, Any]]):
-                    async with tts_sem:
-                        part_map = await synthesize_1min_batch_studio_tts(
-                            grp, voice_id, gemini_keys, chunks_dir, speed_mult=voice_speed
-                        )
-                        tts_paths_map.update(part_map)
+                    async def batch_tts_task(grp: List[Dict[str, Any]]):
+                        async with tts_sem:
+                            part_map = await synthesize_1min_batch_studio_tts(
+                                grp, voice_id, gemini_keys, chunks_dir, speed_mult=voice_speed
+                            )
+                            tts_paths_map.update(part_map)
 
-                await asyncio.gather(*(batch_tts_task(g) for g in minute_groups))
-            else:
-                # 12 Burmese Voice Models (မောင်မောင်၊ အောင်သူ၊ ကျော်ကြီး၊ ရွှန်းလဲ့ စသည်) ဖြင့် Parallel ထုတ်ခြင်း
-                tts_sem = asyncio.Semaphore(4)
+                    await asyncio.gather(*(batch_tts_task(g) for g in minute_groups))
+                else:
+                    # မူရင်း သီဟ/နီလာ + အသံမော်ဒယ် ၁၂ မျိုး (အောင်သူ၊ မောင်မောင်၊ ကျော်ကြီး၊ ရွှန်းလဲ့ စသည်)
+                    tts_sem = asyncio.Semaphore(4)
 
-                async def single_voice_task(c: Dict[str, Any]):
-                    txt = (c.get("translated_text") or "").strip()
-                    if not txt:
-                        return
-                    idx = c["index"]
-                    out_p = chunks_dir / f"tts_{idx:04d}.mp3"
-                    async with tts_sem:
-                        await synthesize_mingala_voice(txt, voice_id, out_p, speed_mult=voice_speed)
-                    if out_p.exists() and out_p.stat().st_size > 100:
-                        tts_paths_map[idx] = out_p
+                    async def single_voice_task(c: Dict[str, Any]):
+                        txt = (c.get("translated_text") or "").strip()
+                        if not txt:
+                            return
+                        idx = c["index"]
+                        out_p = chunks_dir / f"tts_{idx:04d}.mp3"
+                        async with tts_sem:
+                            await synthesize_mingala_voice(txt, voice_id, out_p, speed_mult=voice_speed)
+                        if out_p.exists() and out_p.stat().st_size > 100:
+                            tts_paths_map[idx] = out_p
 
-                await asyncio.gather(*(single_voice_task(c) for c in chunks))
-        else:
-            tts_paths_map = {}
+                    await asyncio.gather(*(single_voice_task(c) for c in chunks))
 
-        # --- အဆင့် (၄) Instabox Cloud Nodes များပေါ်သို့ ပို့ဆောင်ပြီး Video Render လုပ်ခြင်း ---
+        # --- အဆင့် (၄) Logo Watermark ပြင်ဆင်ပြီး Instabox Cloud Nodes များပေါ်သို့ ပို့ဆောင် Render လုပ်ခြင်း ---
         update_job({
             "stage_text": f"MINGALA Cloud ({len(online_workers)} Nodes) ဖြင့် အပိုင်း ({total_chunks}) ပိုင်း Render နေသည်..."
         })
@@ -697,6 +757,51 @@ async def process_mingala_server_job(
 
         ratio_map = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (720, 720), "4:5": (720, 900)}
         tw, th = ratio_map.get(settings.get("aspect_ratio", "9:16"), (720, 1280))
+
+        logo_path: Optional[Path] = None
+        if settings.get("logo_enabled") and settings.get("logo_base64"):
+            try:
+                raw_b64 = str(settings["logo_base64"])
+                if "," in raw_b64:
+                    raw_b64 = raw_b64.split(",", 1)[1]
+                lp = work_dir / "user_logo.png"
+                lp.write_bytes(base64.b64decode(raw_b64))
+                if lp.exists() and lp.stat().st_size > 100:
+                    logo_path = lp
+            except Exception:
+                logo_path = None
+
+        # Worker ဆီ Base64 စာသားအရှည်ကြီး ပြန်မပို့ဘဲ ဖိုင်သီးသန့်ပဲ ပို့မည်
+        wm_path: Optional[Path] = None
+        if settings.get("wm_text_enabled") and settings.get("wm_text_base64"):
+            try:
+                raw_wm = str(settings["wm_text_base64"])
+                if "," in raw_wm:
+                    raw_wm = raw_wm.split(",", 1)[1]
+                wp = work_dir / "wm_text.png"
+                wp.write_bytes(base64.b64decode(raw_wm))
+                if wp.exists() and wp.stat().st_size > 100:
+                    wm_path = wp
+            except Exception:
+                wm_path = None
+
+        worker_settings = {k: v for k, v in settings.items() if k not in ("logo_base64", "wm_text_base64")}
+
+        async def _precalc_dur(c: Dict[str, Any]):
+            dur_c = max(0.35, round(c["end"] - c["start"], 3))
+            tp = tts_paths_map.get(c["index"])
+            if tool == "recap" and tp is not None and tp.exists() and tp.stat().st_size > 100:
+                tinfo = await get_media_info(str(tp))
+                td = float(tinfo.get("format", {}).get("duration", dur_c))
+                c["_target_dur"] = round(max(dur_c, td), 3)
+            else:
+                c["_target_dur"] = dur_c
+
+        await asyncio.gather(*(_precalc_dur(c) for c in chunks))
+        cum_t = 0.0
+        for c in chunks:
+            c["_wm_t0"] = round(cum_t, 3)
+            cum_t += c["_target_dur"]
 
         async def handle_one_chunk(chunk: Dict[str, Any]) -> Dict[str, Any]:
             nonlocal completed_count, active_count
@@ -714,7 +819,10 @@ async def process_mingala_server_job(
                     has_tts = tts_path is not None and tts_path.exists() and tts_path.stat().st_size > 100
                     translated_text = (chunk.get("translated_text") or "").strip()
 
-                    if has_tts:
+                    if tool == "subtitle":
+                        target_dur = dur
+                        audio_mode = "orig" if has_orig_audio else "mute"
+                    elif has_tts:
                         tts_info = await get_media_info(str(tts_path))
                         tts_dur = float(tts_info.get("format", {}).get("duration", dur))
                         target_dur = round(max(dur, tts_dur), 3)
@@ -725,9 +833,10 @@ async def process_mingala_server_job(
                         audio_mode = "mute" if mute_silent else "orig"
 
                     active_ass: Optional[Path] = None
-                    if settings.get("auto_caption") and translated_text:
+                    if (settings.get("auto_caption") or tool == "subtitle") and translated_text:
                         write_chunk_ass_subtitle(ass_path, translated_text, target_dur, tw, th, settings)
-                        active_ass = ass_path
+                        if ass_path.exists() and ass_path.stat().st_size > 20:
+                            active_ass = ass_path
 
                     async with render_sem:
                         await render_chunk_on_instabox(
@@ -741,10 +850,13 @@ async def process_mingala_server_job(
                             tw=tw,
                             th=th,
                             audio_mode=audio_mode,
-                            settings=settings,
+                            settings=worker_settings,
                             tts_path=tts_path if audio_mode == "tts" else None,
                             ass_path=active_ass,
-                            out_mp4=out_mp4
+                            out_mp4=out_mp4,
+                            logo_path=logo_path,
+                            wm_path=wm_path,
+                            wm_t0=float(chunk.get("_wm_t0", 0.0)),
                         )
 
                     if tts_path:
@@ -755,7 +867,7 @@ async def process_mingala_server_job(
                         completed_count += 1
                         update_job({
                             "completed_chunks": completed_count,
-                            "stage_text": f"MINGALA Cloud ({len(online_workers)} Nodes): {completed_count}/{total_chunks} chunks..."
+                            "stage_text": f"MINGALA Cloud ({len(online_workers)} Nodes): {completed_count}/{total_chunks} chunks...",
                         })
                     return {"index": idx, "path": str(out_mp4), "text": translated_text}
                 finally:
@@ -786,7 +898,7 @@ async def process_mingala_server_job(
         final_mp4 = work_dir / f"MINGALA_{job_id}.mp4"
         code, _, err = await run_cmd([
             "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-            "-i", str(concat_txt), "-c", "copy", "-movflags", "+faststart", str(final_mp4)
+            "-i", str(concat_txt), "-c", "copy", "-movflags", "+faststart", str(final_mp4),
         ])
         if code != 0:
             raise RuntimeError(f"RENDER_SEG concat: {err[-250:]}")
@@ -807,7 +919,11 @@ async def process_mingala_server_job(
                 f"❌ <b>Errors:</b>\n• " + "\n• ".join(qa["errors"])
             )
             deps["create_notification"](ADMIN_EMAIL, f"QA Error Alert (Job {job_id})", f"User: {email}\nErrors: {err_summary}")
-            deps["create_notification"](email, "ဗီဒီယို Error တွေ့ရှိ၍ Credit ပြန်အမ်းပြီးပါပြီ", f"Job {job_id} တွင် Error ({err_summary}) တွေ့ရှိသဖြင့် Credit ပြန်အမ်းပေးလိုက်ပါသည်။")
+            deps["create_notification"](
+                email,
+                "ဗီဒီယို Error တွေ့ရှိ၍ Credit ပြန်အမ်းပြီးပါပြီ",
+                f"Job {job_id} တွင် Error ({err_summary}) တွေ့ရှိသဖြင့် Credit ပြန်အမ်းပေးလိုက်ပါသည်။",
+            )
             return
 
         update_job({"status": "uploading", "stage_text": "MINGALA 48h Storage သို့ သိမ်းဆည်းနေသည်..."})
@@ -831,7 +947,7 @@ async def process_mingala_server_job(
         vid_doc = {
             "email": email,
             "title": f"MINGALA {settings.get('filename', 'Video')} ({now.strftime('%d/%m %H:%M')})",
-            "tool": settings.get("tool", "recap"),
+            "tool": tool,
             "duration": str(settings.get("duration", 0)),
             "cost": int(settings.get("_deducted_cost", 0)),
             "status": "completed",
@@ -842,7 +958,7 @@ async def process_mingala_server_job(
             "media_key": rel_key,
             "content_type": "video/mp4",
             "created_at": now,
-            "expires_at": expires_at
+            "expires_at": expires_at,
         }
         ins = video_history_col.insert_one(vid_doc)
         video_id_str = str(ins.inserted_id)
@@ -854,13 +970,13 @@ async def process_mingala_server_job(
             "video_id": video_id_str,
             "result_url": stream_url,
             "expires_at": expires_at.isoformat(),
-            "stage_text": "အောင်မြင်စွာ ပြီးဆုံးပါပြီ (48h Storage Ready)"
+            "stage_text": "အောင်မြင်စွာ ပြီးဆုံးပါပြီ (48h Storage Ready)",
         })
 
         deps["create_notification"](
             email,
             "🎬 MINGALA ဗီဒီယို ပြီးဆုံးပါပြီ!",
-            f"သင်တင်ထားသော ဗီဒီယို ({settings.get('filename', job_id)}) ပြီးဆုံးသွားပါပြီ။ ၄၈ နာရီအတွင်း App ထဲမှ Preview ကြည့်ရှုပြီး Download ရယူထားပါ။"
+            f"သင်တင်ထားသော ဗီဒီယို ({settings.get('filename', job_id)}) ပြီးဆုံးသွားပါပြီ။ ၄၈ နာရီအတွင်း App ထဲမှ Preview ကြည့်ရှုပြီး Download ရယူထားပါ။",
         )
 
     except Exception as exc:
@@ -870,6 +986,7 @@ async def process_mingala_server_job(
         cost = int(settings.get("_deducted_cost", 0))
         if cost > 0 and email != ADMIN_EMAIL:
             users_col.update_one({"email": email}, {"$inc": {"credits": cost}})
+        # Admin Telegram ဆီသို့သာ Technical Error အပြည့်အစုံ ပို့ပေးမည်
         await deps["send_telegram_notification"](
             f"🔥 <b>[MINGALA PIPELINE CRASH]</b>\nJob: <code>{job_id}</code>\nUser: <code>{email}</code>\nRaw Error: <code>{raw_err[:600]}</code>"
         )
@@ -877,10 +994,13 @@ async def process_mingala_server_job(
         if online_workers:
             try:
                 async with httpx.AsyncClient(timeout=10.0, verify=False) as c_clean:
-                    await asyncio.gather(*(
-                        c_clean.delete(f"{u}/cleanup-job/{job_id}", headers={"x-worker-secret": worker_secret})
-                        for u in online_workers
-                    ), return_exceptions=True)
+                    await asyncio.gather(
+                        *(
+                            c_clean.delete(f"{u}/cleanup-job/{job_id}", headers={"x-worker-secret": worker_secret})
+                            for u in online_workers
+                        ),
+                        return_exceptions=True,
+                    )
             except Exception:
                 pass
         try:

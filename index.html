@@ -694,11 +694,27 @@
             const [strokeColor, setStrokeColor] = useState("#000000");
             const [subPosition, setSubPosition] = useState(88.0);
             const [subSize, setSubSize] = useState(1.0);
+            const [logoEnabled, setLogoEnabled] = useState(false);
+            const [logoBase64, setLogoBase64] = useState('');
+            const [logoFileName, setLogoFileName] = useState('');
+            const [logoPos, setLogoPos] = useState({ x: 0.04, y: 0.04 }); 
+            const [logoSize, setLogoSize] = useState(0.20);              
+            const [logoOpacity, setLogoOpacity] = useState(1.0);
+            const logoInputRef = useRef(null);
+            const videoBoxRef = useRef(null);
+            const dragInfoRef = useRef(null);
+            const [wmTextEnabled, setWmTextEnabled] = useState(false);
+            const [wmText, setWmText] = useState('');
+            const [wmTextColor, setWmTextColor] = useState('#ffffff');
+            const [wmTextOpacity, setWmTextOpacity] = useState(0.32); 
+            const [wmTextBlur, setWmTextBlur] = useState(1.8);      
+            const [wmTextSpeed, setWmTextSpeed] = useState(48);       
+            const [wmTextScale, setWmTextScale] = useState(0.32);     
+            const wmPreviewRef = useRef(null);
             const [mirrorVideo, setMirrorVideo] = useState(false);
             const [preserveOriginalAudio, setPreserveOriginalAudio] = useState(false); 
             const [recapMode, setRecapMode] = useState('original');
             const [renderPercentage, setRenderPercentage] = useState(0);
-            // MINGALA Studio Controls & 20-Slot Server Queue States
             const [aspectRatio, setAspectRatio] = useState('9:16');
             const [frameEnabled, setFrameEnabled] = useState(true);
             const [blurIntensity, setBlurIntensity] = useState(10);
@@ -1156,7 +1172,126 @@
                 const ret = await ffmpegRef.current.exec(['-y', ...args]);
                 if (ret !== 0) throw new Error(`FFmpeg error (code ${ret}) on: ${args.join(' ')}`);
             };
+            const handleLogoUpload = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                setLogoFileName(file.name);
+                const reader = new FileReader();
+                reader.onload = (ev) => {
+                    const img = new Image();
+                    img.onload = () => {
+                        const maxDim = 512;
+                        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+                        const c = document.createElement('canvas');
+                        c.width = Math.max(2, Math.round(img.width * scale));
+                        c.height = Math.max(2, Math.round(img.height * scale));
+                        const ctx = c.getContext('2d');
+                        ctx.drawImage(img, 0, 0, c.width, c.height);
+                        setLogoBase64(c.toDataURL('image/png'));
+                    };
+                    img.src = ev.target.result;
+                };
+                reader.readAsDataURL(file);
+            };
 
+            const handleLogoPointerDown = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!videoBoxRef.current) return;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                const box = videoBoxRef.current.getBoundingClientRect();
+                const logoLeftPx = logoPos.x * box.width;
+                const logoTopPx = logoPos.y * box.height;
+                dragInfoRef.current = {
+                    type: 'logo',
+                    offsetX: (e.clientX - box.left) - logoLeftPx,
+                    offsetY: (e.clientY - box.top) - logoTopPx
+                };
+            };
+
+            const handleLogoPointerMove = (e) => {
+                if (!dragInfoRef.current || dragInfoRef.current.type !== 'logo' || !videoBoxRef.current) return;
+                e.preventDefault();
+                const box = videoBoxRef.current.getBoundingClientRect();
+                const nx = (e.clientX - box.left - dragInfoRef.current.offsetX) / box.width;
+                const ny = (e.clientY - box.top - dragInfoRef.current.offsetY) / box.height;
+                setLogoPos({
+                    x: Math.max(0, Math.min(1 - logoSize, nx)),
+                    y: Math.max(0, Math.min(0.90, ny))
+                });
+            };
+
+            const handleSubPointerDown = (e) => {
+                if (autoBlurCaption) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.setPointerCapture(e.pointerId);
+                dragInfoRef.current = { type: 'sub' };
+            };
+
+            const handleSubPointerMove = (e) => {
+                if (!dragInfoRef.current || dragInfoRef.current.type !== 'sub' || !videoBoxRef.current) return;
+                e.preventDefault();
+                const box = videoBoxRef.current.getBoundingClientRect();
+                const pct = ((e.clientY - box.top) / box.height) * 100;
+                setSubPosition(Math.round(Math.max(12, Math.min(94, pct))));
+            };
+
+            const handlePointerEnd = () => {
+                dragInfoRef.current = null;
+            };
+            const generateWatermarkPng = (text, color) => {
+                const clean = (text || '').trim();
+                if (!clean) return '';
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                const fontSpec = "800 56px 'Pyidaungsu', 'Inter', sans-serif";
+                ctx.font = fontSpec;
+                const tw = Math.ceil(ctx.measureText(clean).width);
+                const padX = 36;
+                const padY = 34;
+                canvas.width = Math.max(160, tw + padX * 2);
+                canvas.height = 72 + padY * 2;
+
+                ctx.font = fontSpec;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.shadowColor = 'rgba(0,0,0,0.45)';
+                ctx.shadowBlur = 8;
+                ctx.fillStyle = color || '#ffffff';
+                ctx.fillText(clean, canvas.width / 2, canvas.height / 2);
+                return canvas.toDataURL('image/png');
+            };
+
+            useEffect(() => {
+                if (!wmTextEnabled || !wmText.trim() || !videoUrl || finalVideoUrl) return;
+                let rafId = null;
+                const tStart = performance.now();
+                const tick = () => {
+                    const boxEl = videoBoxRef.current;
+                    const wmEl = wmPreviewRef.current;
+                    if (boxEl && wmEl) {
+                        const bw = boxEl.clientWidth;
+                        const bh = boxEl.clientHeight;
+                        const ww = wmEl.offsetWidth || 80;
+                        const wh = wmEl.offsetHeight || 24;
+                        const mx = Math.max(2, bw - ww);
+                        const my = Math.max(2, bh - wh);
+                        const elapsed = (performance.now() - tStart) / 1000;
+                        // Preview ပေါ်မှာ Video Resolution အချိုးအတိုင်း ဘိလိယက်ဘောလုံးလို ဘောင်ရိုက်ပြေးမည်
+                        const ratio = bw / 720;
+                        const vx = wmTextSpeed * ratio;
+                        const vy = wmTextSpeed * 0.73 * ratio;
+                        const x = Math.abs((((vx * elapsed) + 0.7 * mx) % (2 * mx)) - mx);
+                        const y = Math.abs((((vy * elapsed) + 0.6 * my) % (2 * my)) - my);
+                        wmEl.style.left = `${x}px`;
+                        wmEl.style.top = `${y}px`;
+                    }
+                    rafId = requestAnimationFrame(tick);
+                };
+                rafId = requestAnimationFrame(tick);
+                return () => { if (rafId) cancelAnimationFrame(rafId); };
+            }, [wmTextEnabled, wmText, wmTextSpeed, wmTextScale, videoUrl, finalVideoUrl]);
             const handleVideoUpload = (e) => {
                 const file = e.target.files[0];
                 if (!file) return;
@@ -2493,7 +2628,20 @@ Format strictly as JSON ONLY:
                     mirror_video: mirrorVideo,
                     preserve_original_audio: preserveOriginalAudio,
                     aspect_ratio: aspectRatio,
-                    frame_enabled: frameEnabled
+                    frame_enabled: frameEnabled,
+                    logo_enabled: Boolean(logoEnabled && logoBase64),
+                    logo_base64: logoEnabled ? logoBase64 : '',
+                    logo_x: Number(logoPos.x.toFixed(4)),
+                    logo_y: Number(logoPos.y.toFixed(4)),
+                    logo_scale: Number(logoSize.toFixed(3)),
+                    logo_opacity: Number(logoOpacity.toFixed(2)),
+                    logo_opacity: Number(logoOpacity.toFixed(2)),
+                    wm_text_enabled: Boolean(wmTextEnabled && wmText.trim()),
+                    wm_text_base64: (wmTextEnabled && wmText.trim()) ? generateWatermarkPng(wmText, wmTextColor) : '',
+                    wm_text_opacity: Number(wmTextOpacity.toFixed(2)),
+                    wm_text_blur: Number(wmTextBlur.toFixed(2)),
+                    wm_text_speed: Number(wmTextSpeed),
+                    wm_text_scale: Number(wmTextScale.toFixed(3))
                 };
 
                 try {
@@ -3935,7 +4083,26 @@ Format strictly as JSON ONLY:
                                         )}
                                         <div className="mb-6">
                                             <input type="file" accept="video/*" onChange={handleVideoUpload} ref={fileInputRef} className="hidden" />
-                                            <button onClick={() => fileInputRef.current.click()} className={`w-full py-4 rounded-xl flex items-center justify-center gap-3 font-bold ${neoBtnClass}`}><Upload className="w-6 h-6 text-indigo-500" />{videoFile ? <span className="truncate max-w-[200px]">{videoFile.name}</span> : "ဗီဒီယို ဖိုင်ရွေးပါ"}</button>
+                                            <button
+                                                type="button"
+                                                onClick={() => fileInputRef.current.click()}
+                                                className={`w-full min-h-[128px] p-6 rounded-2xl border-2 border-dashed transition-all flex flex-col items-center justify-center gap-2.5 text-center group ${videoFile ? 'border-emerald-400 bg-emerald-500/10' : 'border-[#D9AD55]/70 bg-[#D9AD55]/10 hover:bg-[#D9AD55]/20 hover:border-[#F6DC93]'}`}
+                                            >
+                                                <div className={`p-3.5 rounded-2xl transition-transform group-hover:scale-110 ${videoFile ? 'bg-emerald-500/20 text-emerald-400' : 'mingala-gold-btn'}`}>
+                                                    <Upload className="w-7 h-7" />
+                                                </div>
+                                                {videoFile ? (
+                                                    <div className="space-y-0.5 max-w-full px-2">
+                                                        <p className="text-sm font-black text-emerald-400 truncate max-w-[280px] mx-auto">✅ {videoFile.name}</p>
+                                                        <p className="text-[11px] opacity-75">{(videoFile.size / (1024 * 1024)).toFixed(1)} MB • ဗီဒီယိုအသစ် ပြောင်းရွေးရန် နှိပ်ပါ</p>
+                                                    </div>
+                                                ) : (
+                                                    <div className="space-y-0.5">
+                                                        <p className="text-base font-black text-[#F6DC93]">🎬 Upload Video (ဗီဒီယို ဖိုင်တင်ရန် နှိပ်ပါ)</p>
+                                                        <p className="text-[11px] opacity-75">MP4, MOV, MKV ဗီဒီယိုအတို/အရှည် အားလုံး တင်နိုင်ပါသည်</p>
+                                                    </div>
+                                                )}
+                                            </button>
                                         </div>
 
                                         {currentView === 'recap' && (
@@ -4137,9 +4304,109 @@ Format strictly as JSON ONLY:
     </div>
 </div>
                                         </div>
-
+                                        {/* Logo Watermark Toggle & Controls */}
                                         <div className={`flex flex-col gap-3 p-4 rounded-2xl mb-6 ${neoPressedClass}`}>
                                             <div className="flex items-center justify-between">
+                                                <div>
+                                                    <div className="text-sm font-bold flex items-center gap-2 text-[#F6DC93]">🏷️ Logo ထည့်မည် (Watermark)</div>
+                                                    <div className="text-[11px] opacity-70">ဖွင့်ပြီး Logo တင်ကာ Video ပေါ်မှာ လက်ဖြင့်ဖိရွှေ့နိုင်သည်</div>
+                                                </div>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={logoEnabled}
+                                                    onChange={(e) => setLogoEnabled(e.target.checked)}
+                                                    className="w-5 h-5 accent-[#D9AD55] cursor-pointer"
+                                                />
+                                            </div>
+
+                                            {logoEnabled && (
+                                                <div className="pt-3 border-t border-current/10 space-y-3 text-xs">
+                                                    <input type="file" accept="image/*" ref={logoInputRef} onChange={handleLogoUpload} className="hidden" />
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => logoInputRef.current.click()}
+                                                        className={`w-full py-3 px-4 rounded-xl border border-dashed border-[#D9AD55]/60 flex items-center justify-center gap-2 font-bold ${neoBtnClass}`}
+                                                    >
+                                                        <Upload className="w-4 h-4 text-[#F6DC93]" />
+                                                        {logoBase64 ? <span className="text-emerald-400 truncate max-w-[220px]">✅ {logoFileName || 'Logo တင်ပြီး'} (ပြောင်းရန်)</span> : "🖼️ Logo ပုံ Upload တင်ပါ (PNG/JPG)"}
+                                                    </button>
+
+                                                    {logoBase64 && (
+                                                        <div className="space-y-3">
+                                                            <div className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-black/20">
+                                                                <img src={logoBase64} alt="Logo" className="w-12 h-12 object-contain rounded-lg bg-white/10 p-1" />
+                                                                <p className="text-[11px] opacity-80 flex-1">👉 ညာဘက် <b>Video Preview</b> ထဲမှာ Logo ကို လက်ဖြင့်ဖိပြီး ကြိုက်တဲ့နေရာ ဆွဲရွှေ့ထားနိုင်ပါတယ်။</p>
+                                                            </div>
+                                                            <div>
+                                                                <div className="flex justify-between mb-1"><span>Logo အရွယ်အစား (Size):</span><span className="font-mono font-bold text-[#F6DC93]">{Math.round(logoSize * 100)}%</span></div>
+                                                                <input type="range" min="8" max="45" value={Math.round(logoSize * 100)} onChange={e => setLogoSize(parseInt(e.target.value) / 100)} className="w-full accent-[#D9AD55]" />
+                                                            </div>
+                                                            <div>
+                                                                <div className="flex justify-between mb-1"><span>Logo အကြည်နှုန်း (Opacity):</span><span className="font-mono font-bold text-[#F6DC93]">{Math.round(logoOpacity * 100)}%</span></div>
+                                                                <input type="range" min="30" max="100" value={Math.round(logoOpacity * 100)} onChange={e => setLogoOpacity(parseInt(e.target.value) / 100)} className="w-full accent-[#D9AD55]" />
+                                                            </div>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )}
+                                        </div>
+                                        <div className={`flex flex-col gap-3 p-4 rounded-2xl mb-6 ${neoPressedClass}`}>
+                                            <div className="flex items-center justify-between">
+                                                {/* Bouncing Channel Name Watermark Controls */}
+                                        <div className={`flex flex-col gap-3 p-4 rounded-2xl mb-6 ${neoPressedClass}`}>
+                                            <div className="flex items-center justify-between">
+                                                <div>
+                                                    <div className="text-sm font-bold flex items-center gap-2 text-[#F6DC93]">🎱 Moving Channel Name (ဘောင်ရိုက်ပြေးမည်)</div>
+                                                    <div className="text-[11px] opacity-70">ဝါးဝါးမှိန်မှိန်လေးနဲ့ မျက်နှာပြင်အနှံ့ ဖြည်းဖြည်းပြေးနေမည်</div>
+                                                </div>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={wmTextEnabled}
+                                                    onChange={(e) => setWmTextEnabled(e.target.checked)}
+                                                    className="w-5 h-5 accent-[#D9AD55] cursor-pointer"
+                                                />
+                                            </div>
+
+                                            {wmTextEnabled && (
+                                                <div className="pt-3 border-t border-current/10 space-y-3 text-xs">
+                                                    <div>
+                                                        <label className="opacity-80 font-bold block mb-1">Channel Name / စာသား ရိုက်ထည့်ပါ:</label>
+                                                        <input
+                                                            type="text"
+                                                            value={wmText}
+                                                            onChange={(e) => setWmText(e.target.value)}
+                                                            placeholder="ဥပမာ - Just Watch MM / @MyChannel"
+                                                            className={`w-full p-3 rounded-xl outline-none font-bold ${neoClass}`}
+                                                        />
+                                                    </div>
+                                                    <div className="flex items-center justify-between">
+                                                        <span className="opacity-80 font-bold">စာလုံးအရောင်:</span>
+                                                        <div className="flex items-center gap-2">
+                                                            {['#ffffff', '#F6DC93', '#38bdf8', '#f43f5e'].map(c => (
+                                                                <button key={c} type="button" onClick={() => setWmTextColor(c)} className={`w-5 h-5 rounded-full border-2 ${wmTextColor === c ? 'border-indigo-400 scale-110' : 'border-transparent'}`} style={{ backgroundColor: c }} />
+                                                            ))}
+                                                            <input type="color" value={wmTextColor} onChange={e => setWmTextColor(e.target.value)} className="w-6 h-6 rounded bg-transparent cursor-pointer" />
+                                                        </div>
+                                                    </div>
+                                                    <div>
+                                                        <div className="flex justify-between mb-1"><span>မှိန်နှုန်း (Opacity):</span><span className="font-mono text-[#F6DC93]">{Math.round(wmTextOpacity * 100)}%</span></div>
+                                                        <input type="range" min="10" max="80" value={Math.round(wmTextOpacity * 100)} onChange={e => setWmTextOpacity(parseInt(e.target.value) / 100)} className="w-full accent-[#D9AD55]" />
+                                                    </div>
+                                                    <div>
+                                                        <div className="flex justify-between mb-1"><span>ဝါးနှုန်း (Blur):</span><span className="font-mono text-[#F6DC93]">{wmTextBlur.toFixed(1)}px</span></div>
+                                                        <input type="range" min="0" max="5" step="0.2" value={wmTextBlur} onChange={e => setWmTextBlur(parseFloat(e.target.value))} className="w-full accent-[#D9AD55]" />
+                                                    </div>
+                                                    <div>
+                                                        <div className="flex justify-between mb-1"><span>ပြေးနှုန်း (Speed):</span><span className="font-mono text-[#F6DC93]">{wmTextSpeed} px/s</span></div>
+                                                        <input type="range" min="20" max="120" step="4" value={wmTextSpeed} onChange={e => setWmTextSpeed(parseInt(e.target.value))} className="w-full accent-[#D9AD55]" />
+                                                    </div>
+                                                    <div>
+                                                        <div className="flex justify-between mb-1"><span>စာလုံးဆိုဒ် (Size):</span><span className="font-mono text-[#F6DC93]">{Math.round(wmTextScale * 100)}%</span></div>
+                                                        <input type="range" min="15" max="55" value={Math.round(wmTextScale * 100)} onChange={e => setWmTextScale(parseInt(e.target.value) / 100)} className="w-full accent-[#D9AD55]" />
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </div>
                                                 <div className="text-sm font-bold flex items-center gap-2"><Type className="w-4 h-4 text-indigo-500"/> Subtitle Burn-In (Compact Movie Style)</div>
                                                 <input type="checkbox" checked={autoCaption} onChange={(e) => setAutoCaption(e.target.checked)} className="w-5 h-5 accent-indigo-500 cursor-pointer"/>
                                             </div>
@@ -4272,52 +4539,163 @@ Format strictly as JSON ONLY:
 
                                         <div className="w-full flex items-center justify-center min-h-[420px]">
                                             {!finalVideoUrl && videoUrl && (
-                                                <div style={{ position: 'relative', width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#000', borderRadius: '16px', overflow: 'hidden' }}>
-                                                    <video 
-    key={videoUrl}
-    ref={previewVideoRef} 
-    src={videoUrl} 
-    controls 
-    playsInline 
-    muted={false}
-    onLoadedMetadata={(e) => {
-        e.target.muted = false;
-        e.target.volume = 1.0;
-    }}
-    style={{ 
-        width: '100%', 
-        height: 'auto', 
-        maxHeight: '75vh', 
-        display: 'block', 
-        objectFit: 'contain',
-        filter: `${activeFilter !== 'none' ? activeFilter : ''} brightness(${manualAdjust.b}%) contrast(${manualAdjust.c}%) saturate(${manualAdjust.s}%)`, 
-        transform: mirrorVideo ? 'scaleX(-1)' : 'none' 
-    }} 
-/>
+                                                <div
+                                                    ref={videoBoxRef}
+                                                    style={{ position: 'relative', display: 'inline-block', maxWidth: '100%', backgroundColor: '#000', borderRadius: '16px', overflow: 'hidden' }}
+                                                >
+                                                    <video
+                                                        key={videoUrl}
+                                                        ref={previewVideoRef}
+                                                        src={videoUrl}
+                                                        controls
+                                                        playsInline
+                                                        muted={false}
+                                                        onLoadedMetadata={(e) => {
+                                                            e.target.muted = false;
+                                                            e.target.volume = 1.0;
+                                                        }}
+                                                        style={{
+                                                            width: '100%',
+                                                            height: 'auto',
+                                                            maxHeight: '75vh',
+                                                            display: 'block',
+                                                            objectFit: 'contain',
+                                                            filter: `${activeFilter !== 'none' ? activeFilter : ''} brightness(${manualAdjust.b}%) contrast(${manualAdjust.c}%) saturate(${manualAdjust.s}%)`,
+                                                            transform: mirrorVideo ? 'scaleX(-1)' : 'none'
+                                                        }}
+                                                    />
+
+                                                    {/* ၁။ Blur Box + Blur ဖွင့်ထားပါက စာတန်းထိုးကို Blur Box ထဲတွင်သာ ချုပ်ပြမည် */}
                                                     {autoBlurCaption && (
-                                                        <div 
+                                                        <div
                                                             style={{
                                                                 position: 'absolute',
                                                                 border: '2px solid #ef4444',
-                                                                backgroundColor: 'rgba(239, 68, 68, 0.35)',
+                                                                backgroundColor: 'rgba(239, 68, 68, 0.28)',
+                                                                backdropFilter: `blur(${Math.min(12, blurIntensity)}px)`,
                                                                 pointerEvents: 'none',
                                                                 display: 'flex',
                                                                 alignItems: 'center',
                                                                 justifyContent: 'center',
-                                                                color: '#fff',
-                                                                fontSize: '11px',
-                                                                fontWeight: 'bold',
+                                                                overflow: 'hidden',
+                                                                padding: '2px 6px',
                                                                 zIndex: 30,
-                                                                transition: 'all 75ms ease',
-                                                                top: `${manualBlurBox.yMin * 100}%`, 
+                                                                top: `${manualBlurBox.yMin * 100}%`,
                                                                 height: `${(manualBlurBox.yMax - manualBlurBox.yMin) * 100}%`,
-                                                                left: `${manualBlurBox.xMin * 100}%`, 
+                                                                left: `${manualBlurBox.xMin * 100}%`,
                                                                 width: `${(manualBlurBox.xMax - manualBlurBox.xMin) * 100}%`
                                                             }}
                                                         >
-                                                            <span style={{ backgroundColor: 'rgba(0,0,0,0.8)', padding: '2px 8px', borderRadius: '4px', fontSize: '10px', color: '#fde047' }}>
-                                                                Blur Area ({Math.round((manualBlurBox.yMax - manualBlurBox.yMin) * 100)}% H)
+                                                            {autoCaption ? (
+                                                                <span
+                                                                    style={{
+                                                                        color: captionColor,
+                                                                        fontSize: `${Math.max(12, Math.round(16 * subSize))}px`,
+                                                                        fontWeight: 800,
+                                                                        whiteSpace: 'nowrap',
+                                                                        textAlign: 'center',
+                                                                        textShadow: strokeColor !== 'none'
+                                                                            ? `-1.5px -1.5px 0 ${strokeColor}, 1.5px -1.5px 0 ${strokeColor}, -1.5px 1.5px 0 ${strokeColor}, 1.5px 1.5px 0 ${strokeColor}`
+                                                                            : 'none'
+                                                                    }}
+                                                                >
+                                                                    ဒီကောင်လေးကတော့...
+                                                                </span>
+                                                            ) : (
+                                                                <span style={{ backgroundColor: 'rgba(0,0,0,0.75)', padding: '2px 8px', borderRadius: '4px', fontSize: '10px', color: '#fde047', fontWeight: 'bold' }}>
+                                                                    Blur Area ({Math.round((manualBlurBox.yMax - manualBlurBox.yMin) * 100)}% H)
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                    )}
+
+                                                    {/* ၂။ Blur မဖွင့်ဘဲ စာတန်းထိုးဖွင့်ထားပါက Manual Preview (လက်ဖြင့် အပေါ်/အောက် ဆွဲရွှေ့နိုင်သည်) */}
+                                                    {autoCaption && !autoBlurCaption && (
+                                                        <div
+                                                            onPointerDown={handleSubPointerDown}
+                                                            onPointerMove={handleSubPointerMove}
+                                                            onPointerUp={handlePointerEnd}
+                                                            onPointerCancel={handlePointerEnd}
+                                                            title="အပေါ်/အောက် ဖိဆွဲ၍ နေရာချိန်နိုင်သည်"
+                                                            style={{
+                                                                position: 'absolute',
+                                                                left: '50%',
+                                                                top: `${subPosition}%`,
+                                                                transform: 'translate(-50%, -50%)',
+                                                                zIndex: 35,
+                                                                touchAction: 'none',
+                                                                cursor: 'ns-resize',
+                                                                userSelect: 'none',
+                                                                padding: '4px 12px',
+                                                                borderRadius: '8px',
+                                                                border: '1px dashed rgba(246, 220, 147, 0.75)',
+                                                                backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                                                                whiteSpace: 'nowrap'
+                                                            }}
+                                                        >
+                                                            <span
+                                                                style={{
+                                                                    color: captionColor,
+                                                                    fontSize: `${Math.max(13, Math.round(18 * subSize))}px`,
+                                                                    fontWeight: 800,
+                                                                    textShadow: strokeColor !== 'none'
+                                                                        ? `-2px -2px 0 ${strokeColor}, 2px -2px 0 ${strokeColor}, -2px 2px 0 ${strokeColor}, 2px 2px 0 ${strokeColor}`
+                                                                        : 'none'
+                                                                }}
+                                                            >
+                                                                ဒီကောင်လေးကတော့...
                                                             </span>
+                                                        </div>
+                                                    )}
+
+                                                    
+                                                    {logoEnabled && logoBase64 && (
+                                                        <div
+                                                            onPointerDown={handleLogoPointerDown}
+                                                            onPointerMove={handleLogoPointerMove}
+                                                            onPointerUp={handlePointerEnd}
+                                                            onPointerCancel={handlePointerEnd}
+                                                            style={{
+                                                                position: 'absolute',
+                                                                left: `${logoPos.x * 100}%`,
+                                                                top: `${logoPos.y * 100}%`,
+                                                                width: `${logoSize * 100}%`,
+                                                                opacity: logoOpacity,
+                                                                zIndex: 40,
+                                                                touchAction: 'none',
+                                                                cursor: 'grab',
+                                                                userSelect: 'none',
+                                                                border: '1.5px dashed #F6DC93',
+                                                                borderRadius: '6px'
+                                                            }}
+                                                        >
+                                                            <img src={logoBase64} alt="Watermark Logo" draggable={false} style={{ width: '100%', height: 'auto', display: 'block', pointerEvents: 'none' }} />
+                                                            <span style={{ position: 'absolute', bottom: '-16px', left: '50%', transform: 'translateX(-50%)', backgroundColor: 'rgba(8,15,37,0.85)', color: '#F6DC93', fontSize: '9px', padding: '1px 5px', borderRadius: '4px', whiteSpace: 'nowrap', pointerEvents: 'none' }}>
+                                                                🖐️ ဖိရွှေ့ပါ
+                                                            </span>
+                                                        </div>
+                                                    )}
+                                                    {/* ၄။ ဘိလိယက်ဘောလုံးလို ဘောင်ရိုက်ပြေးနေမည့် Channel Name Live Preview */}
+                                                    {wmTextEnabled && wmText.trim() && (
+                                                        <div
+                                                            ref={wmPreviewRef}
+                                                            style={{
+                                                                position: 'absolute',
+                                                                left: '25%',
+                                                                top: '35%',
+                                                                pointerEvents: 'none',
+                                                                userSelect: 'none',
+                                                                zIndex: 32,
+                                                                color: wmTextColor,
+                                                                opacity: wmTextOpacity,
+                                                                filter: `blur(${wmTextBlur}px)`,
+                                                                fontSize: `${Math.max(12, Math.round(wmTextScale * 48))}px`,
+                                                                fontWeight: 800,
+                                                                whiteSpace: 'nowrap',
+                                                                textShadow: '0 2px 6px rgba(0,0,0,0.45)'
+                                                            }}
+                                                        >
+                                                            {wmText}
                                                         </div>
                                                     )}
                                                 </div>
