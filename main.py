@@ -1891,6 +1891,12 @@ async def voice_clone_proxy(
         users_col.update_one({"email": email}, {"$inc": {"credits": cost}})
     raise HTTPException(status_code=502, detail=f"Colab Server အားလုံး ပိတ်နေပါသည် သို့မဟုတ် လင့်ခ်ပျက်နေပါသည်: {last_error}")
 
+from mingala_voice import synthesize_mingala_voice, get_public_voice_list
+
+@app.get("/api/mingala/voices")
+async def list_mingala_voices():
+    return {"voices": get_public_voice_list()}
+
 @app.post("/api/tts")
 async def edge_tts_api(request: Request, background_tasks: BackgroundTasks):
     try:
@@ -1900,8 +1906,8 @@ async def edge_tts_api(request: Request, background_tasks: BackgroundTasks):
             raise HTTPException(status_code=400, detail="Invalid JSON body")
 
         text = data.get("text", "").strip()
-        voice = data.get("voice", "my-MM-ThihaNeural")
-        rate = data.get("rate", "+10%")
+        voice = data.get("voice", "aung_thu")
+        rate = str(data.get("rate", "+0%"))
 
         if not text:
             raise HTTPException(status_code=400, detail="Text is required")
@@ -1933,16 +1939,19 @@ async def edge_tts_api(request: Request, background_tasks: BackgroundTasks):
 
         users_col.update_one({"email": u_email}, {"$inc": {"tts_count": 1}})
 
-        communicate = edge_tts.Communicate(text, voice, rate=rate)
+        m_rate = re.search(r"([+-]?\d+)%", rate)
+        pct = int(m_rate.group(1)) if m_rate else 0
+        speed_mult = max(0.7, min(1.5, 1.0 + (pct / 100.0)))
+
         tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
         tmp_file.close()
-        await communicate.save(tmp_file.name)
+        await synthesize_mingala_voice(text, voice, Path(tmp_file.name), speed_mult=speed_mult)
         background_tasks.add_task(os.remove, tmp_file.name)
         return FileResponse(tmp_file.name, media_type="audio/mpeg")
     except HTTPException:
         raise
     except Exception as e:
-        print(f"[Edge TTS Error]: {e}")
+        print(f"[Voice Engine Error]: {e}")
         return JSONResponse(status_code=500, content={"error": "MINGALA Voice Engine Error"})
 
 # --- NEURAL COMPUTE ENGINE (MULTI-PROVIDER ORCHESTRATOR) ---

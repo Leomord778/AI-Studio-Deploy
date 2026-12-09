@@ -181,8 +181,20 @@
         ];
 
         const EDGE_VOICES = [
-            { id: "my-MM-ThihaNeural", name: "Thiha (သီဟ - မြန်မာ)", gender: "Male" },
-            { id: "my-MM-NilarNeural", name: "Nilar (နီလာ - မြန်မာ)", gender: "Female" },
+            { id: "my-MM-ThihaNeural", name: "🎙️ သီဟ (မူရင်းအသံ - Standard)", gender: "Male" },
+            { id: "my-MM-NilarNeural", name: "🎙️ နီလာ (မူရင်းအသံ - Standard)", gender: "Female" },
+            { id: "aung_thu", name: "🎙️ အောင်သူ (နွေးထွေးတည်ငြိမ် - Movie Recap)", gender: "Male" },
+            { id: "mg_mg", name: "⚡ မောင်မောင် (သွက်လက်ကြည်လင် - TikTok/Viral)", gender: "Male" },
+            { id: "kyaw_gyi", name: "🌑 ကျော်ကြီး (ဩဇာပြည့်ဝ - Mystery/Horror)", gender: "Male" },
+            { id: "thiha_zaw", name: "📰 သီဟဇော် (ပြတ်သားမှန်ကန် - News/Knowledge)", gender: "Male" },
+            { id: "min_khant", name: "😎 မင်းခန့် (ဖော်ရွေပေါ့ပါး - Vlog/Review)", gender: "Male" },
+            { id: "nay_lin", name: "🎭 နေလင်း (ခံစားချက်အပြည့် - Drama/Story)", gender: "Male" },
+            { id: "shoon_lai", name: "🌸 ရွှန်းလဲ့ (နူးညံ့ချိုသာ - Romance/Drama)", gender: "Female" },
+            { id: "thazin_nwe", name: "✨ သဇင်နွယ် (မြူးကြွသွက်လက် - TikTok/Ads)", gender: "Female" },
+            { id: "may_myat", name: "👑 မေမြတ် (တည်ငြိမ်ကျက်သရေရှိ - Documentary)", gender: "Female" },
+            { id: "su_myat", name: "🎀 ဆုမြတ် (ချစ်စဖွယ်ပေါ့ပါး - Casual Story)", gender: "Female" },
+            { id: "hnin_pwint", name: "🌧️ နှင်းပွင့် (ဝမ်းနည်းလွမ်းဆွေး - Emotional)", gender: "Female" },
+            { id: "khin_thandar", name: "📚 ခင်သန္တာ (ကြည်လင်ပြတ်သား - Explainer)", gender: "Female" },
             { id: "en-US-ChristopherNeural", name: "Christopher (English - US)", gender: "Male" },
             { id: "en-US-JennyNeural", name: "Jenny (English - US)", gender: "Female" },
             { id: "en-GB-RyanNeural", name: "Ryan (English - UK)", gender: "Male" },
@@ -668,7 +680,7 @@
             const [recapEngine, setRecapEngine] = useState('edge');
             const [cloneAudioFile, setCloneAudioFile] = useState(null);
             const [isRecording, setIsRecording] = useState(false);
-            const [recapVoice, setRecapVoice] = useState('my-MM-ThihaNeural');
+            const [recapVoice, setRecapVoice] = useState('aung_thu');
             const [voiceSpeed, setVoiceSpeed] = useState(1.0); 
             const [freezeInterval, setFreezeInterval] = useState(0); 
             const [zoomDuration, setZoomDuration] = useState(2);
@@ -710,7 +722,7 @@
             const [isGeneratingSocial, setIsGeneratingSocial] = useState(false);
 
             const [ttsEngine, setTtsEngine] = useState('edge');
-            const [ttsVoice, setTtsVoice] = useState('my-MM-ThihaNeural');
+            const [ttsVoice, setTtsVoice] = useState('aung_thu');
             const [ttsTextInput, setTtsTextInput] = useState('');
             const [ttsAudioUrl, setTtsAudioUrl] = useState('');
             const [ttsStyleObj, setTtsStyleObj] = useState(VOICE_STYLES[0]);
