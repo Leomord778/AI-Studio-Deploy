@@ -2449,7 +2449,7 @@ Format strictly as JSON ONLY:
                 return () => clearInterval(timer);
             }, [user, sessionToken]);
 
-            // Server 20-Slot Engine သို့ တင်ပို့မည့် Function (တင်ပြီးတာနဲ့ App ပိတ်ထားလို့ရပြီ)
+            // Server 20-Slot Engine သို့ 20MB x 3 Parallel Chunks ဖြင့် အမြန်ဆုံး တင်ပို့မည့် Function
             const handleSubmitMingalaServer = async () => {
                 if (!videoFile) return;
                 if (!user || !sessionToken) { alert("Google Account ဖြင့် Login အရင်ဝင်ပေးပါ။"); return; }
@@ -2457,7 +2457,7 @@ Format strictly as JSON ONLY:
                 setIsProcessing(true);
                 setErrorMsg('');
                 setUploadPercent(0);
-                setProgressStage('Server 20-Slot Engine သို့ Video ပေးပို့နေပါသည်');
+                setProgressStage('Server 20-Slot Engine သို့ ချိတ်ဆက်နေပါသည်');
 
                 const payloadSettings = {
                     tool: currentView,
@@ -2484,38 +2484,111 @@ Format strictly as JSON ONLY:
                     frame_enabled: frameEnabled
                 };
 
-                const fd = new FormData();
-                fd.append('video', videoFile);
-                fd.append('settings_json', JSON.stringify(payloadSettings));
+                try {
+                    // အဆင့် ၁: Upload Session စတင်ခြင်း
+                    const initRes = await apiFetch('/api/mingala/upload/init', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            filename: videoFile.name || 'video.mp4',
+                            total_size: videoFile.size,
+                            settings: payloadSettings
+                        })
+                    });
+                    const initData = await initRes.json();
+                    if (!initRes.ok) throw new Error(initData.detail || 'Upload စတင်၍ မရပါ');
+                    const uploadId = initData.upload_id;
 
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', '/api/mingala/jobs', true);
-                if (sessionToken) xhr.setRequestHeader('Authorization', `Bearer ${sessionToken}`);
+                    // အဆင့် ၂: 20MB စီ ခွဲပြီး ၃ ပိုင်းပြိုင်တူ (Parallel 3x) တင်ခြင်း
+                    const CHUNK_SIZE = 20 * 1024 * 1024; // 20MB per chunk
+                    const CONCURRENCY = 3;               // တစ်ပြိုင်နက် ၃ ပိုင်း ပို့မည်
+                    const totalSize = videoFile.size;
+                    const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
+                    const loadedPerChunk = new Array(totalChunks).fill(0);
+                    let nextChunkIdx = 0;
 
-                xhr.upload.onprogress = (ev) => {
-                    if (ev.lengthComputable) {
-                        setUploadPercent(Math.round((ev.loaded / ev.total) * 100));
-                    }
-                };
-                xhr.onload = () => {
+                    setProgressStage(`20MB Parallel (3x) ဖြင့် တင်နေသည် (${totalChunks} ပိုင်း)`);
+
+                    const updateTotalProgress = () => {
+                        const totalLoaded = loadedPerChunk.reduce((a, b) => a + b, 0);
+                        setUploadPercent(Math.min(99, Math.round((totalLoaded / totalSize) * 100)));
+                    };
+
+                    const sendOneChunkWithXHR = (chunkIdx, blobSlice, offset) => new Promise((resolve, reject) => {
+                        const xhr = new XMLHttpRequest();
+                        const url = `/api/mingala/upload/chunk?upload_id=${encodeURIComponent(uploadId)}&offset=${offset}`;
+                        xhr.open('POST', url, true);
+                        if (sessionToken) xhr.setRequestHeader('Authorization', `Bearer ${sessionToken}`);
+                        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+                        xhr.upload.onprogress = (ev) => {
+                            if (ev.lengthComputable) {
+                                loadedPerChunk[chunkIdx] = ev.loaded;
+                                updateTotalProgress();
+                            }
+                        };
+                        xhr.onload = () => {
+                            if (xhr.status >= 200 && xhr.status < 300) {
+                                loadedPerChunk[chunkIdx] = blobSlice.size;
+                                updateTotalProgress();
+                                resolve();
+                            } else {
+                                reject(new Error(`Chunk #${chunkIdx + 1} HTTP ${xhr.status}`));
+                            }
+                        };
+                        xhr.onerror = () => reject(new Error(`Chunk #${chunkIdx + 1} Network Error`));
+                        xhr.send(blobSlice);
+                    });
+
+                    const uploadWorker = async () => {
+                        while (true) {
+                            const idx = nextChunkIdx++;
+                            if (idx >= totalChunks) break;
+                            const start = idx * CHUNK_SIZE;
+                            const end = Math.min(start + CHUNK_SIZE, totalSize);
+                            const slice = videoFile.slice(start, end);
+
+                            let sent = false;
+                            let lastErr = null;
+                            for (let attempt = 1; attempt <= 3; attempt++) {
+                                try {
+                                    loadedPerChunk[idx] = 0;
+                                    await sendOneChunkWithXHR(idx, slice, start);
+                                    sent = true;
+                                    break;
+                                } catch (e) {
+                                    lastErr = e;
+                                    await new Promise(r => setTimeout(r, 1000 * attempt));
+                                }
+                            }
+                            if (!sent) throw lastErr || new Error(`Chunk #${idx + 1} Upload မအောင်မြင်ပါ`);
+                        }
+                    };
+
+                    await Promise.all(
+                        Array.from({ length: Math.min(CONCURRENCY, totalChunks) }, () => uploadWorker())
+                    );
+
+                    // အဆင့် ၃: Upload ပြီးဆုံးကြောင်း အတည်ပြုပြီး 20-Slot Engine စတင်ခြင်း
+                    setUploadPercent(100);
+                    setProgressStage('ဖိုင်ပေါင်းစည်းပြီး 20-Slot Engine စတင်နေပါသည်');
+                    const compRes = await apiFetch('/api/mingala/upload/complete', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ upload_id: uploadId })
+                    });
+                    const compData = await compRes.json();
+                    if (!compRes.ok) throw new Error(compData.detail || 'Upload အပြီးသတ် မအောင်မြင်ပါ');
+
+                    fetchServerJobs();
+                    fetchUserData(user.email);
+                    alert("✅ Server ပေါ်သို့ ရောက်ရှိပြီး 20-Slot Engine ဖြင့် စတင်လုပ်ဆောင်နေပါပြီ။ App ပိတ်ထားလည်း အလုပ်လုပ်နေပါမည် (ပြီးပါက Alarm ပေးပါမည်)။");
+                } catch (err) {
+                    setErrorMsg(err.message || "ကွန်ရက်ပြတ်တောက်သွားပါသည်။ ထပ်မံကြိုးစားပါ။");
+                } finally {
                     setIsProcessing(false);
                     setUploadPercent(0);
-                    if (xhr.status >= 200 && xhr.status < 300) {
-                        fetchServerJobs();
-                        fetchUserData(user.email);
-                        alert("✅ Server ပေါ်သို့ ရောက်ရှိပြီး 20-Slot Engine ဖြင့် စတင်လုပ်ဆောင်နေပါပြီ။ App ပိတ်ထားလည်း အလုပ်လုပ်နေပါမည် (ပြီးပါက Alarm ပေးပါမည်)။");
-                    } else {
-                        try {
-                            const err = JSON.parse(xhr.responseText);
-                            setErrorMsg(err.detail || "Upload failed");
-                        } catch { setErrorMsg("Server Upload Error"); }
-                    }
-                };
-                xhr.onerror = () => {
-                    setIsProcessing(false);
-                    setErrorMsg("ကွန်ရက်ပြတ်တောက်သွားပါသည်။ ထပ်မံကြိုးစားပါ။");
-                };
-                xhr.send(fd);
+                }
             };
             const handleOneClickRecap = async () => {
                 if (!videoFile) return;

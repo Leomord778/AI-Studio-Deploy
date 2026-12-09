@@ -2792,7 +2792,7 @@ async def serve_internal_font(secret: str = ""):
     if not font_path.exists():
         raise HTTPException(status_code=404, detail="Font not found")
     return FileResponse(str(font_path), media_type="font/ttf")
-    # --- 📦 MINGALA 8MB CHUNKED UPLOAD (FOR 1-2 HOUR VIDEOS OVER CLOUDFLARE / APK) ---
+    # --- 📦 MINGALA 20MB PARALLEL CHUNKED UPLOAD ENDPOINTS ---
 @app.post("/api/mingala/upload/init")
 async def init_mingala_upload(request: Request, data: dict):
     email = get_request_email(request)
@@ -2814,7 +2814,7 @@ async def init_mingala_upload(request: Request, data: dict):
     work_dir = (MEDIA_ROOT / "mingala_jobs" / upload_id).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     input_path = work_dir / f"source_{upload_id}.mp4"
-    input_path.touch()
+    input_path.write_bytes(b"")
 
     meta = {
         "upload_id": upload_id,
@@ -2868,8 +2868,11 @@ async def complete_mingala_upload(request: Request, data: dict):
         raise HTTPException(status_code=403, detail="ခွင့်ပြုချက် မရှိပါ")
 
     input_path = Path(meta["input_path"])
+    expected_size = int(meta.get("total_size", 0))
     if not input_path.exists() or input_path.stat().st_size == 0:
         raise HTTPException(status_code=400, detail="Upload ဖိုင် မပြည့်စုံပါ")
+    if expected_size > 0 and input_path.stat().st_size != expected_size:
+        raise HTTPException(status_code=400, detail=f"ဖိုင်အရွယ်အစား မကိုက်ညီပါ ({input_path.stat().st_size}/{expected_size})")
 
     parsed_settings = meta.get("settings") or {}
     dur_sec = float(parsed_settings.get("duration", 60))
