@@ -309,6 +309,43 @@ def refund_and_cleanup():
             "Credit သက်တမ်းကုန်ဆုံးပါပြီ", 
             "ဝယ်ယူထားသော Credit များ သက်တမ်းကုန်ဆုံးသွားပါပြီခင်ဗျာ။ ဆက်လက်အသုံးပြုလိုပါက ပြန်လည်ဖြည့်သွင်းပေးပါရန် မေတ္တာရပ်ခံအပ်ပါသည်။"
         )
+        # 🧹 ၁။ Upload ပြတ်တောက်/Restart ကျန်ခဲ့သော ၂ နာရီကျော် mingala_jobs ဖိုင်အဟောင်းများကို ဖျက်ခြင်း
+    jobs_root = (MEDIA_ROOT / "mingala_jobs").resolve()
+    if jobs_root.exists():
+        cutoff_jobs = time.time() - (2 * 3600)
+        for job_folder in jobs_root.iterdir():
+            try:
+                if job_folder.is_dir() and job_folder.stat().st_mtime < cutoff_jobs:
+                    active_doc = video_jobs_col.find_one({
+                        "job_id": job_folder.name,
+                        "status": {"$in": ["queued", "segmenting", "processing", "merging", "qa_checking", "uploading"]}
+                    })
+                    if not active_doc:
+                        shutil.rmtree(job_folder, ignore_errors=True)
+            except Exception:
+                pass
+
+    # 🧹 ၂။ ၂၄ နာရီကျော်သွားသော rendered_videos ထဲမှ ကျန်နေသည့် MP4 ဖိုင်အားလုံး ရှင်းလင်းခြင်း
+    rendered_root = (MEDIA_ROOT / "rendered_videos").resolve()
+    if rendered_root.exists():
+        cutoff_rendered = time.time() - (12 * 3600)
+        for old_file in rendered_root.rglob("*.mp4"):
+            try:
+                if old_file.is_file() and old_file.stat().st_mtime < cutoff_rendered:
+                    old_file.unlink()
+            except Exception:
+                pass
+
+    # 🧹 ၃။ ၃၀ မိနစ်ကျော်သွားသော downloads ဖိုင်အဟောင်းများ ရှင်းလင်းခြင်း
+    dl_root = (MEDIA_ROOT / "downloads").resolve()
+    if dl_root.exists():
+        cutoff_dl = time.time() - 1800
+        for f in dl_root.iterdir():
+            try:
+                if f.is_file() and f.stat().st_mtime < cutoff_dl:
+                    f.unlink()
+            except Exception:
+                pass
 import string
 
 # 🎲 ၁၀ လုံးပါ Random Invite Code Generator (အင်္ဂလိပ်စာလုံး + ဂဏန်း 1-9 + Symbol များ)
@@ -1075,7 +1112,7 @@ async def save_client_rendered(
         "media_key": final_key,
         "content_type": "video/mp4",
         "created_at": current_utc(),
-        "expires_at": current_utc() + timedelta(hours=48)
+        "expires_at": current_utc() + timedelta(hours= 24)
     }
     inserted = video_history_col.insert_one(video_doc)
     video_id_str = str(inserted.inserted_id)
