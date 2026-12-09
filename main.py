@@ -157,14 +157,21 @@ def init_db():
             "6727ef80-0b35-4e30-bc3d-a4fd3860fff3",
             "4c72e4b8-eed9-46dd-90fe-77f2668ec846",
             "2a1bfa65-c9f9-4de0-a21d-d5e82ed32412"
-        ]),"ffmpeg_worker_urls": json.dumps([
+        ]),
+        "ffmpeg_worker_urls": json.dumps([
             "https://8000-agre7ehpqvvsabofjlwou76mou.instabox.tech",
-            "https://8000-agre7hhyiow56u3cimxitwqqsy.instabox.tech"
+            "https://8000-agre7hhyiow56u3cimxitwqqsy.instabox.tech",
+            "https://8000-agq5tsnh3wxclzq56btgwmkjva.instabox.tech"
         ]),
         "ffmpeg_worker_secret": "recap-worker-secret-2026"
     }
-    for key, value in defaults.items(): 
+    for key, value in defaults.items():
         settings_col.update_one({"key": key}, {"$setOnInsert": {"value": value}}, upsert=True)
+    settings_col.update_one(
+        {"key": "ffmpeg_worker_urls"},
+        {"$set": {"value": defaults["ffmpeg_worker_urls"]}},
+        upsert=True
+    )
     
     if not users_col.find_one({"email": ADMIN_EMAIL}):
         users_col.insert_one({
@@ -2828,6 +2835,14 @@ def _get_worker_secret() -> str:
     return doc["value"] if (doc and doc.get("value")) else "recap-worker-secret-2026"
 
 def _get_worker_urls() -> list:
+    env_urls = os.getenv("FFMPEG_WORKER_URLS", "").strip()
+    if env_urls:
+        try:
+            parsed = json.loads(env_urls)
+            if isinstance(parsed, list):
+                return [u.strip().rstrip("/") for u in parsed if isinstance(u, str) and u.strip()]
+        except Exception:
+            return [u.strip().rstrip("/") for u in env_urls.split(",") if u.strip()]
     doc = settings_col.find_one({"key": "ffmpeg_worker_urls"})
     if doc and doc.get("value"):
         try:
