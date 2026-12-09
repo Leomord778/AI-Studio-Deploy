@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import re
@@ -12,9 +13,87 @@ import httpx
 APP_DIR = Path(__file__).resolve().parent
 
 # 20-Slot Sliding Window Limits
-MAX_TOTAL_SLOTS = 20          # တစ်ခါလုပ်ရင် အပိုင်း 20 တစ်ပြိုင်နက် Pipeline ထဲ run မည်
-MAX_GROQ_CONCURRENT = 10      # Groq API Rate Limit ကာကွယ်ရန်
-MAX_WAV_EXTRACT_CONCURRENT = 2  # Altare ပေါ်တွင် အသံဖိုင်ခွဲထုတ်ခြင်းအတွက် Low-RAM ထိန်းရန်
+MAX_TOTAL_SLOTS = 20
+MAX_WAV_EXTRACT_CONCURRENT = 2
+
+
+class SmartAudioKeyPool:
+    """User များရင်များသလို Key အားလုံးဆီ Round-Robin + Least-Loaded ဖြင့် မျှဝေသုံးစွဲပေးမည့် Global Pool"""
+    def __init__(self):
+        self._lock = asyncio.Lock()
+        self._rr_index = 0
+        self._active: Dict[str, int] = {}
+        self._cooldown_until: Dict[str, float] = {}
+        self._dead_keys: set = set()
+
+    async def acquire_key(self, raw_keys: List[str], exclude: set) -> Optional[str]:
+        clean_keys = []
+        seen = set()
+        for k in raw_keys:
+            ks = (k or "").strip()
+            if ks and ks not in seen:
+                seen.add(ks)
+                clean_keys.append(ks)
+
+        if not clean_keys:
+            return None
+
+        for _ in range(3):
+            async with self._lock:
+                now = time.time()
+                candidates = [
+                    k for k in clean_keys
+                    if k not in self._dead_keys and k not in exclude and now >= self._cooldown_until.get(k, 0.0)
+                ]
+                if candidates:
+                    n = len(candidates)
+                    ordered = [candidates[(self._rr_index + i) % n] for i in range(n)]
+                    self._rr_index = (self._rr_index + 1) % n
+                    # လက်ရှိ အလုပ်အနည်းဆုံး Key ကို ဦးစားပေးရွေးချယ်မည်
+                    chosen = min(ordered, key=lambda k: self._active.get(k, 0))
+                    self._active[chosen] = self._active.get(chosen, 0) + 1
+                    return chosen
+
+                # အားလုံး Cooldown ခဏဝင်နေပါက အမြန်ဆုံးပြန်ပွင့်မည့် Key ကို ခေတ္တစောင့်မည်
+                cooling = [
+                    k for k in clean_keys
+                    if k not in self._dead_keys and k not in exclude
+                ]
+                if not cooling:
+                    return None
+                soonest = min(self._cooldown_until.get(k, now) for k in cooling)
+                wait_sec = max(0.5, min(12.0, soonest - now))
+
+            await asyncio.sleep(wait_sec)
+        return None
+
+    async def release_key(self, key: str, status: str = "ok", retry_after: float = 25.0):
+        async with self._lock:
+            if key in self._active and self._active[key] > 0:
+                self._active[key] -= 1
+            if status == "dead":
+                self._dead_keys.add(key)
+            elif status == "cooldown":
+                self._cooldown_until[key] = time.time() + max(5.0, min(60.0, retry_after))
+
+
+AUDIO_KEY_POOL = SmartAudioKeyPool()
+
+
+def sanitize_public_error(raw_err: str) -> str:
+    """User ဘက်သို့ နည်းပညာအမည်များ လုံးဝမပေါက်ကြားစေရန် MINGALA Error Code ဖြင့်သာ ပြန်ပေးခြင်း"""
+    low = (raw_err or "").lower()
+    if "stt_auth" in low or "401" in low or "invalid api key" in low:
+        return "MINGALA Audio Engine Authentication Error (Code: AU-401) — Admin ထံ အကြောင်းကြားပြီးပါပြီ။"
+    if "stt_rate" in low or "429" in low:
+        return "MINGALA Audio Engine High Traffic (Code: AU-429) — ခေတ္တစောင့်ပြီး ပြန်စမ်းပါ။"
+    if "stt_" in low:
+        return "MINGALA Audio Transcription Error (Code: AU-502) — Credit ပြန်အမ်းပေးပြီးပါပြီ။"
+    if "node_connect" in low or "instabox" in low:
+        return "MINGALA Cloud Render Node ချိတ်ဆက်မှု ယာယီပြတ်တောက်နေပါသည် (Code: RN-503)။"
+    if "render_seg" in low or "ffmpeg" in low:
+        return "MINGALA Video Render Engine Error (Code: VE-500) — Credit ပြန်အမ်းပေးပြီးပါပြီ။"
+    return "MINGALA Processing Error (Code: SY-500) — Credit ပြန်အမ်းပေးပြီးပါပြီ။"
 
 
 async def run_cmd(cmd: List[str]) -> tuple[int, str, str]:
@@ -41,7 +120,7 @@ async def get_media_info(path: str) -> Dict[str, Any]:
 
 
 async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 10.0) -> List[Dict[str, Any]]:
-    """Video ထဲမှ စကားပြော/မပြော အပိုင်းများကို -vn ဖြင့် အမြန်ဆုံး ခွဲထုတ်ခြင်း (1-2 နာရီ Video များအတွက်)"""
+    """Video ထဲမှ စကားပြော/မပြော အပိုင်းများကို -vn ဖြင့် အမြန်ဆုံး ခွဲထုတ်ခြင်း"""
     info = await get_media_info(video_path)
     total_dur = float(info.get("format", {}).get("duration", 0))
     if total_dur <= 0:
@@ -100,7 +179,6 @@ async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 1
 
 
 def hex_to_ass_color(hex_color: str) -> str:
-    """#RRGGBB ကို ASS Subtitle format (&H00BBGGRR) သို့ ပြောင်းခြင်း"""
     c = (hex_color or "#eab308").lstrip("#")
     if len(c) != 6:
         return "&H0008B3EA"
@@ -109,7 +187,6 @@ def hex_to_ass_color(hex_color: str) -> str:
 
 
 def wrap_burmese_ass_text(text: str, max_chars: int = 34) -> str:
-    """မြန်မာစာတန်း ရှည်လွန်းပါက Screen ဘေးမပြတ်အောင် စာကြောင်းခွဲပေးခြင်း"""
     clean = re.sub(r"\s+", " ", text.strip())
     if len(clean) <= max_chars:
         return clean
@@ -129,7 +206,6 @@ def wrap_burmese_ass_text(text: str, max_chars: int = 34) -> str:
 
 
 def write_chunk_ass_subtitle(ass_path: Path, text: str, duration: float, tw: int, th: int, settings: Dict[str, Any]):
-    """Noto Sans Myanmar Font ဖြင့် လေးထောင့်တုံးမပေါ်ဘဲ အသံထွက်နှင့်ကွက်တိကိုက်သော .ass ဖိုင်ထုတ်ခြင်း"""
     primary_col = hex_to_ass_color(settings.get("caption_color", "#eab308"))
     stroke = settings.get("stroke_color", "#000000")
     outline_col = "&H00000000" if stroke == "none" else hex_to_ass_color(stroke)
@@ -187,7 +263,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[str, Any]:
-    """Final Video တွင် အသံပျောက်ခြင်း၊ A/V လွဲခြင်း၊ Video ရပ်နေခြင်း စစ်ဆေးခြင်း (Low-RAM)"""
     errors = []
     info = await get_media_info(video_path)
     streams = info.get("streams", [])
@@ -195,9 +270,9 @@ async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[st
     a_streams = [s for s in streams if s.get("codec_type") == "audio"]
 
     if not v_streams:
-        errors.append("Video stream လုံးဝမပါဝင်ပါ")
+        errors.append("Video stream မပါဝင်ပါ")
     if not a_streams:
-        errors.append("Audio stream လုံးဝမပါဝင်ပါ (အသံပျောက်နေသည်)")
+        errors.append("Audio stream မပါဝင်ပါ (အသံပျောက်နေသည်)")
 
     v_dur = 0.0
     if v_streams and a_streams:
@@ -213,9 +288,8 @@ async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[st
         ])
         m_max = re.search(r"max_volume:\s*(-?\d+(\.\d+)?)\s*dB", vol_err)
         if m_max and float(m_max.group(1)) < -58.0:
-            errors.append(f"အသံလုံးဝပျောက်နေ/တိုးလွန်းနေသည် (max_volume: {m_max.group(1)} dB)")
+            errors.append(f"အသံလုံးဝပျောက်နေ/တိုးလွန်းနေသည် ({m_max.group(1)} dB)")
 
-    # 10 မိနစ်အောက် Video များကိုသာ Altare CPU တွင် full freezedetect စစ်မည် (1-2 နာရီ Video မကြာစေရန်)
     if v_streams and v_dur <= 600:
         freeze_interval = float(settings.get("freeze_interval", 0))
         zoom_dur = float(settings.get("zoom_duration", 2.0))
@@ -226,35 +300,77 @@ async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[st
             "-f", "null", "-"
         ])
         if "freeze_start:" in frz_err:
-            errors.append(f"Video လုံးဝရပ်တန့်နေသော Error တွေ့ရှိသည် (> {max_freeze:.1f}s)")
+            errors.append(f"Video ရပ်တန့်နေသော Error တွေ့ရှိသည် (> {max_freeze:.1f}s)")
 
     return {"passed": len(errors) == 0, "errors": errors}
 
 
-async def groq_stt_chunk(wav_path: str, groq_keys: List[str]) -> str:
-    """Groq Whisper ဖြင့် 10s Chunk အသံဖိုင်အား စာသားဖတ်ခြင်း (Key Rotation ပါဝင်သည်)"""
-    if not groq_keys:
-        raise RuntimeError("Server တွင် Groq API Key မရှိပါ")
+async def groq_stt_chunk(wav_path: str, groq_keys: List[str], gemini_keys: Optional[List[str]] = None) -> str:
+    """Load-Balanced Key Pool ဖြင့် အသံဖိုင်အား စာသားဖတ်ခြင်း (Dead Key Auto-Skip + Cooldown + Backup Fallback)"""
     with open(wav_path, "rb") as f:
         wav_bytes = f.read()
 
-    last_err = ""
+    tried = set()
+    last_err = "No valid audio keys"
+    max_tries = max(1, len(groq_keys) * 2)
+
     async with httpx.AsyncClient(timeout=60.0) as client:
-        for key in groq_keys:
+        for _ in range(max_tries):
+            key = await AUDIO_KEY_POOL.acquire_key(groq_keys, tried)
+            if not key:
+                break
+            tried.add(key)
             try:
                 res = await client.post(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
-                    headers={"Authorization": f"Bearer {key.strip()}"},
+                    headers={"Authorization": f"Bearer {key}"},
                     files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
                     data={"model": "whisper-large-v3-turbo", "response_format": "json"}
                 )
                 if res.status_code == 200:
+                    await AUDIO_KEY_POOL.release_key(key, "ok")
                     return (res.json().get("text") or "").strip()
-                last_err = f"HTTP {res.status_code}: {res.text[:150]}"
+                if res.status_code in (401, 403):
+                    await AUDIO_KEY_POOL.release_key(key, "dead")
+                    last_err = f"STT_AUTH HTTP {res.status_code}: {res.text[:120]}"
+                elif res.status_code == 429:
+                    ra = float(res.headers.get("retry-after", "25") or 25)
+                    await AUDIO_KEY_POOL.release_key(key, "cooldown", ra)
+                    last_err = f"STT_RATE HTTP 429: {res.text[:120]}"
+                else:
+                    await AUDIO_KEY_POOL.release_key(key, "cooldown", 6.0)
+                    last_err = f"STT_HTTP {res.status_code}: {res.text[:120]}"
             except Exception as e:
-                last_err = str(e)
+                await AUDIO_KEY_POOL.release_key(key, "cooldown", 5.0)
+                last_err = f"STT_NET: {e}"
+
+        # Primary Pool အားလုံး Limit ပြည့်/ပျက်သွားပါက Backup Audio Engine သို့ အလိုအလျောက် ကူးပြောင်းမည်
+        for gk in (gemini_keys or []):
+            g_clean = (gk or "").strip()
+            if not g_clean:
                 continue
-    raise RuntimeError(f"Groq STT Error: {last_err}")
+            try:
+                b64_wav = base64.b64encode(wav_bytes).decode("ascii")
+                g_res = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={g_clean}",
+                    json={
+                        "contents": [{
+                            "parts": [
+                                {"text": "Transcribe the spoken speech in this audio accurately. Return ONLY the spoken transcript text, or empty string if silent."},
+                                {"inlineData": {"mimeType": "audio/wav", "data": b64_wav}}
+                            ]
+                        }],
+                        "generationConfig": {"temperature": 0.1}
+                    }
+                )
+                if g_res.status_code == 200:
+                    g_data = g_res.json()
+                    txt = g_data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                    return (txt or "").strip()
+            except Exception:
+                continue
+
+    raise RuntimeError(last_err)
 
 
 async def init_online_instabox_workers(
@@ -263,11 +379,10 @@ async def init_online_instabox_workers(
     secret: str,
     base_url: str
 ) -> tuple[List[str], List[str]]:
-    """Online Instabox Workers များကို စစ်ဆေးပြီး Source Video နှင့် Font ကြိုတင်ဆွဲခိုင်းခြင်း"""
     if not worker_urls:
-        return [], ["ffmpeg_worker_urls ဗလာဖြစ်နေသည်"]
+        return [], ["NODE_CONNECT: worker_urls empty"]
     if not base_url:
-        return [], ["public_base_url မပါရှိပါ"]
+        return [], ["NODE_CONNECT: public_base_url empty"]
 
     source_url = f"{base_url}/api/mingala/internal/source/{job_id}?secret={secret}"
     font_url = f"{base_url}/api/mingala/internal/font?secret={secret}"
@@ -278,7 +393,7 @@ async def init_online_instabox_workers(
             async with httpx.AsyncClient(timeout=240.0, verify=False) as client:
                 h = await client.get(f"{u}/health", timeout=8.0)
                 if h.status_code != 200:
-                    return None, f"{u} /health HTTP {h.status_code}"
+                    return None, f"NODE_CONNECT {u} /health HTTP {h.status_code}"
                 r = await client.post(
                     f"{u}/init-job",
                     headers=headers,
@@ -286,9 +401,9 @@ async def init_online_instabox_workers(
                 )
                 if r.status_code == 200:
                     return u, None
-                return None, f"{u} /init-job HTTP {r.status_code}: {r.text[:120]}"
+                return None, f"NODE_CONNECT {u} /init-job HTTP {r.status_code}: {r.text[:120]}"
         except Exception as e:
-            return None, f"{u} err: {e}"
+            return None, f"NODE_CONNECT {u} err: {e}"
 
     res = await asyncio.gather(*(prepare_one(u) for u in worker_urls))
     ok = [u for u, err in res if u]
@@ -312,7 +427,6 @@ async def render_chunk_on_instabox(
     ass_path: Optional[Path],
     out_mp4: Path
 ):
-    """Chunk တစ်ပိုင်းကို Instabox Worker Pool ဆီ ပို့၍ Render ပြီး .mp4 ပြန်ယူခြင်း (Auto-Failover ပါဝင်သည်)"""
     headers = {"x-worker-secret": secret}
     data = {
         "job_id": job_id,
@@ -346,11 +460,11 @@ async def render_chunk_on_instabox(
                 if resp.status_code == 200 and len(resp.content) > 1000:
                     out_mp4.write_bytes(resp.content)
                     return
-                last_err = f"{target_worker} HTTP {resp.status_code}: {resp.text[:200]}"
+                last_err = f"RENDER_SEG {target_worker} HTTP {resp.status_code}: {resp.text[:200]}"
         except Exception as e:
-            last_err = f"{target_worker} err: {e}"
+            last_err = f"RENDER_SEG {target_worker} err: {e}"
             await asyncio.sleep(1.5)
-    raise RuntimeError(f"Chunk #{idx} Instabox render failed: {last_err}")
+    raise RuntimeError(f"RENDER_SEG #{idx}: {last_err}")
 
 
 async def process_mingala_server_job(
@@ -380,27 +494,37 @@ async def process_mingala_server_job(
         chunks = await detect_speech_and_silent_chunks(str(input_path), target_len=10.0)
         total_chunks = len(chunks)
 
-        # Online Instabox Workers များအားလုံးသို့ Source Video ကြိုတင်ချိတ်ဆက်ခြင်း
-        update_job({"status": "processing", "total_chunks": total_chunks, "completed_chunks": 0, "active_slots": 0, "stage_text": "Instabox Workers များနှင့် ချိတ်ဆက်နေသည်..."})
+        update_job({
+            "status": "processing",
+            "total_chunks": total_chunks,
+            "completed_chunks": 0,
+            "active_slots": 0,
+            "stage_text": "MINGALA Cloud Cluster နှင့် ချိတ်ဆက်နေသည်..."
+        })
         worker_urls = deps["get_worker_urls"]() if "get_worker_urls" in deps else []
         public_base = deps.get("public_base_url", "")
 
         online_workers, init_errs = await init_online_instabox_workers(job_id, worker_urls, worker_secret, public_base)
         if not online_workers:
-            raise RuntimeError(f"Instabox Workers ချိတ်မရပါ: {' | '.join(init_errs)}")
+            raise RuntimeError(f"NODE_CONNECT: {' | '.join(init_errs)}")
+
+        groq_keys = deps["get_groq_keys"]()
+        gemini_keys = deps["get_gemini_keys"]() if "get_gemini_keys" in deps else []
+
+        # Key အရေအတွက်အလိုက် Concurrent STT ကို အလိုအလျောက် တိုး/လျှော့ ထိန်းညှိပေးမည်
+        dynamic_stt_limit = max(4, min(20, max(1, len(groq_keys)) * 3))
 
         update_job({
-            "stage_text": f"Instabox Workers ({len(online_workers)}) လုံးဖြင့် အပိုင်း ({total_chunks}) ပိုင်း စတင်နေသည်..."
+            "stage_text": f"MINGALA Cloud ({len(online_workers)} Nodes) ဖြင့် အပိုင်း ({total_chunks}) ပိုင်း စတင်နေသည်..."
         })
 
         slot_sem = asyncio.Semaphore(MAX_TOTAL_SLOTS)
-        groq_sem = asyncio.Semaphore(MAX_GROQ_CONCURRENT)
+        stt_sem = asyncio.Semaphore(dynamic_stt_limit)
         wav_sem = asyncio.Semaphore(MAX_WAV_EXTRACT_CONCURRENT)
         render_sem = asyncio.Semaphore(max(2, len(online_workers) * 4))
 
         chunks_dir = work_dir / "chunks"
         chunks_dir.mkdir(parents=True, exist_ok=True)
-        groq_keys = deps["get_groq_keys"]()
         completed_count = 0
         active_count = 0
         progress_lock = asyncio.Lock()
@@ -435,8 +559,8 @@ async def process_mingala_server_job(
                             ])
 
                         try:
-                            async with groq_sem:
-                                src_text = await groq_stt_chunk(str(wav_path), groq_keys)
+                            async with stt_sem:
+                                src_text = await groq_stt_chunk(str(wav_path), groq_keys, gemini_keys)
                         finally:
                             wav_path.unlink(missing_ok=True)
 
@@ -448,7 +572,7 @@ async def process_mingala_server_job(
                                 if mode == "own"
                                 else f"Translate this dialogue naturally into spoken {target_lang} for video dubbing. Return ONLY the translated text."
                             )
-                            async with groq_sem:
+                            async with stt_sem:
                                 translated_text = (await deps["call_universal_ai"](
                                     [{"role": "system", "content": sys_p}, {"role": "user", "content": src_text}],
                                     temperature=0.4
@@ -478,7 +602,6 @@ async def process_mingala_server_job(
                         write_chunk_ass_subtitle(ass_path, translated_text, target_dur, tw, th, settings)
                         active_ass = ass_path
 
-                    # 🚀 Instabox Worker Pool ပေါ်တွင် Parallel Render ခြင်း (Altare CPU/RAM လုံးဝမသုံး)
                     async with render_sem:
                         await render_chunk_on_instabox(
                             workers=online_workers,
@@ -504,7 +627,7 @@ async def process_mingala_server_job(
                         completed_count += 1
                         update_job({
                             "completed_chunks": completed_count,
-                            "stage_text": f"Instabox ({len(online_workers)}): {completed_count}/{total_chunks} chunks..."
+                            "stage_text": f"MINGALA Cloud ({len(online_workers)} Nodes): {completed_count}/{total_chunks} chunks..."
                         })
                     return {"index": idx, "path": str(out_mp4), "text": translated_text}
                 finally:
@@ -525,7 +648,7 @@ async def process_mingala_server_job(
 
         results.sort(key=lambda x: x["index"])
 
-        update_job({"status": "merging", "stage_text": "အပိုင်းအားလုံးကို -c copy ဖြင့် ပြန်ပေါင်းနေသည်..."})
+        update_job({"status": "merging", "stage_text": "အပိုင်းအားလုံးကို ပြန်လည်ပေါင်းစည်းနေသည်..."})
         concat_txt = work_dir / "concat.txt"
         with open(concat_txt, "w", encoding="utf-8") as f:
             for item in results:
@@ -538,9 +661,9 @@ async def process_mingala_server_job(
             "-i", str(concat_txt), "-c", "copy", "-movflags", "+faststart", str(final_mp4)
         ])
         if code != 0:
-            raise RuntimeError(f"Final Concat Error: {err[-250:]}")
+            raise RuntimeError(f"RENDER_SEG concat: {err[-250:]}")
 
-        update_job({"status": "qa_checking", "stage_text": "အသံနှင့် Video Error ရှိ/မရှိ စစ်ဆေးနေသည်..."})
+        update_job({"status": "qa_checking", "stage_text": "အသံနှင့် Video အရည်အသွေး စစ်ဆေးနေသည်..."})
         qa = await run_automated_qa(str(final_mp4), settings)
 
         if not qa["passed"]:
@@ -556,10 +679,10 @@ async def process_mingala_server_job(
                 f"❌ <b>Errors:</b>\n• " + "\n• ".join(qa["errors"])
             )
             deps["create_notification"](ADMIN_EMAIL, f"QA Error Alert (Job {job_id})", f"User: {email}\nErrors: {err_summary}")
-            deps["create_notification"](email, "ဗီဒီယို Error တွေ့ရှိ၍ Credit ပြန်အမ်းပြီးပါပြီ", f"Job {job_id} တွင် Error ({err_summary}) တွေ့ရှိသဖြင့် Admin ထံ အကြောင်းကြားပြီး Credit ပြန်အမ်းပေးလိုက်ပါသည်။")
+            deps["create_notification"](email, "ဗီဒီယို Error တွေ့ရှိ၍ Credit ပြန်အမ်းပြီးပါပြီ", f"Job {job_id} တွင် Error ({err_summary}) တွေ့ရှိသဖြင့် Credit ပြန်အမ်းပေးလိုက်ပါသည်။")
             return
 
-        update_job({"status": "uploading", "stage_text": "48h Direct Storage သို့ သိမ်းဆည်းနေသည်..."})
+        update_job({"status": "uploading", "stage_text": "MINGALA 48h Storage သို့ သိမ်းဆည်းနေသည်..."})
 
         dest_rel = f"rendered_videos/MINGALA_{job_id}.mp4"
         dest_abs = (deps["MEDIA_ROOT"] / dest_rel).resolve()
@@ -567,7 +690,6 @@ async def process_mingala_server_job(
         shutil.move(str(final_mp4), str(dest_abs))
         rel_key = dest_rel
 
-        # ၄၈ နာရီကျော်သွားသော ဗီဒီယိုအဟောင်းများကို အလိုအလျောက် ဖျက်ပေးခြင်း (Disk မပြည့်စေရန်)
         cutoff_ts = time.time() - (48 * 3600)
         for old_mp4 in dest_abs.parent.glob("*.mp4"):
             try:
@@ -610,16 +732,19 @@ async def process_mingala_server_job(
         deps["create_notification"](
             email,
             "🎬 MINGALA ဗီဒီယို ပြီးဆုံးပါပြီ!",
-            f"သင်တင်ထားသော ဗီဒီယို ({settings.get('filename', job_id)}) ပြီးဆုံးသွားပါပြီ။ ၄၈ နာရီအတွင်း App ထဲမှ Download ရယူထားပါ။"
+            f"သင်တင်ထားသော ဗီဒီယို ({settings.get('filename', job_id)}) ပြီးဆုံးသွားပါပြီ။ ၄၈ နာရီအတွင်း App ထဲမှ Preview ကြည့်ရှုပြီး Download ရယူထားပါ။"
         )
 
     except Exception as exc:
-        update_job({"status": "failed", "error": str(exc), "stage_text": f"Error: {exc}"})
+        raw_err = str(exc)
+        safe_err = sanitize_public_error(raw_err)
+        update_job({"status": "failed", "error": safe_err, "stage_text": safe_err})
         cost = int(settings.get("_deducted_cost", 0))
         if cost > 0 and email != ADMIN_EMAIL:
             users_col.update_one({"email": email}, {"$inc": {"credits": cost}})
+        # Admin Telegram ဆီသို့သာ Technical Error အပြည့်အစုံ ပို့ပေးမည်
         await deps["send_telegram_notification"](
-            f"🔥 <b>[MINGALA PIPELINE CRASH]</b>\nJob: <code>{job_id}</code>\nUser: <code>{email}</code>\nError: {exc}"
+            f"🔥 <b>[MINGALA PIPELINE CRASH]</b>\nJob: <code>{job_id}</code>\nUser: <code>{email}</code>\nRaw Error: <code>{raw_err[:600]}</code>"
         )
     finally:
         if online_workers:

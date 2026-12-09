@@ -381,9 +381,23 @@ async def lifespan(app: FastAPI):
     task.cancel()
     task_leaderboard.cancel()
 
-app = FastAPI(title="AI Studio Pro", lifespan=lifespan)
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 from fastapi.middleware.gzip import GZipMiddleware
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+class SafeGZipMiddleware:
+    def __init__(self, app, minimum_size: int = 1000):
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if path.startswith(("/media/", "/api/video/stream/", "/api/mingala/internal/")):
+                await self.app(scope, receive, send)
+                return
+        await self.gzip(scope, receive, send)
+
+app.add_middleware(SafeGZipMiddleware, minimum_size=1000)
 
 @app.middleware("http")
 async def add_cross_origin_isolation_headers(request: Request, call_next):
@@ -502,15 +516,64 @@ async def favicon():
     return Response(status_code=204)
 
 @app.get("/media/{media_path:path}")
-async def serve_media(media_path: str):
+async def serve_media(media_path: str, request: Request, download: int = 0):
     path = (MEDIA_ROOT / media_path).resolve()
-    if not path.exists() or not path.is_file(): 
+    if not path.exists() or not path.is_file():
         raise HTTPException(status_code=404, detail="Media ဖိုင် ရှာမတွေ့ပါ။")
-    response = FileResponse(path)
-    response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    return response
 
+    media_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+    file_size = path.stat().st_size
+
+    if download == 1:
+        resp = FileResponse(path, media_type=media_type, filename=path.name)
+        resp.headers["Accept-Ranges"] = "bytes"
+        resp.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        return resp
+
+    range_header = request.headers.get("range")
+    if range_header and range_header.startswith("bytes="):
+        try:
+            range_spec = range_header.replace("bytes=", "").split(",")[0].strip()
+            start_str, end_str = range_spec.split("-")
+            start = int(start_str) if start_str else 0
+            end = int(end_str) if end_str else min(start + (4 * 1024 * 1024) - 1, file_size - 1)
+            end = min(end, file_size - 1)
+            if start >= file_size or start > end:
+                raise HTTPException(status_code=416, detail="Requested Range Not Satisfiable")
+        except HTTPException:
+            raise
+        except Exception:
+            start, end = 0, min((4 * 1024 * 1024) - 1, file_size - 1)
+
+        content_length = (end - start) + 1
+
+        def iter_file(file_path: Path, s: int, length: int):
+            with open(file_path, "rb") as f:
+                f.seek(s)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+
+        headers = {
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(content_length),
+            "Cross-Origin-Resource-Policy": "cross-origin",
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "public, max-age=3600",
+        }
+        return StreamingResponse(iter_file(path, start, content_length), status_code=206, media_type=media_type, headers=headers)
+
+    resp = FileResponse(path, media_type=media_type)
+    resp.headers["Accept-Ranges"] = "bytes"
+    resp.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
 def normalize_chat_url(base_url: str) -> str:
     url = str(base_url).strip().rstrip("/")
     if "chat.b.ai" in url:
@@ -1379,7 +1442,6 @@ async def update_settings(request: Request, data: dict):
     for key, value in data.items():
         settings_col.update_one({"key": key}, {"$set": {"value": str(value)}}, upsert=True)
     return {"status": "success"}
-# မည်သည့် Device မဆို Announcement နှင့် Tool Switcher အခြေအနေများ ဆွဲယူနိုင်မည့် API
 @app.get("/api/public-settings")
 async def get_public_settings():
     try:
@@ -1881,7 +1943,7 @@ async def edge_tts_api(request: Request, background_tasks: BackgroundTasks):
         raise
     except Exception as e:
         print(f"[Edge TTS Error]: {e}")
-        return JSONResponse(status_code=500, content={"error": f"Edge TTS Error: {str(e)}"})
+        return JSONResponse(status_code=500, content={"error": "MINGALA Voice Engine Error"})
 
 # --- NEURAL COMPUTE ENGINE (MULTI-PROVIDER ORCHESTRATOR) ---
 
@@ -2115,7 +2177,7 @@ async def proxy_groq(request: Request):
                     last_error_detail = str(e)
                     continue
 
-        return JSONResponse(status_code=502, content={"error": f"Groq Error: {last_error_detail}"})
+        return JSONResponse(status_code=502, content={"error": "MINGALA Audio Engine Error"})
     except Exception as e: 
         return JSONResponse(status_code=500, content={"error": str(e)})
 
@@ -2679,7 +2741,8 @@ async def admin_adjust_user_credits(request: Request, data: dict):
     return {"status": "success", "message": f"{target_email} ၏ Credit အား {new_credits} သို့ ပြင်ဆင်ပြီးပါပြီ။"}
     # --- ⚡ MULTI-SERVER FFMPEG WORKER POOL LOAD BALANCER ---
 @app.get("/api/ffmpeg/pool-status")
-async def ffmpeg_pool_status():
+async def ffmpeg_pool_status(request: Request):
+    require_admin(request)
     doc = settings_col.find_one({"key": "ffmpeg_worker_urls"})
     urls = [u.strip().rstrip("/") for u in json.loads(doc["value"]) if u.strip()] if (doc and doc.get("value")) else []
 
@@ -2926,6 +2989,7 @@ async def complete_mingala_upload(request: Request, data: dict):
         "current_utc": current_utc,
         "timedelta": timedelta,
         "get_groq_keys": lambda: list(dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS)),
+        "get_gemini_keys": lambda: list(SERVER_GEMINI_KEYS),
         "call_universal_ai": call_universal_ai,
         "send_telegram_notification": send_telegram_notification,
         "create_notification": create_notification,

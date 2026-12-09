@@ -872,7 +872,7 @@
                         const ffmpeg = new FFmpeg();
                         ffmpegRef.current = ffmpeg;
 
-                        ffmpeg.on('log', ({ message }) => console.debug('[FFmpeg]', message));
+                        ffmpeg.on('log', () => {});
                         ffmpeg.on('progress', ({ progress }) => {
                             if (typeof progress === 'number' && !isNaN(progress) && isMounted) {
                                 setRenderProgress(Math.min(100, Math.max(0, Math.round(progress * 100))));
@@ -4344,7 +4344,7 @@ Format strictly as JSON ONLY:
                                                 { tag: "SCN", name: `Scene Markers ${freezeInterval > 0 ? `(Freeze every ${freezeInterval}s)` : '(Auto Cut)'}`, cls: "bg-[#D9AD55]/15 border-[#D9AD55]/50 text-[#F6DC93]" },
                                                 { tag: "VID", name: videoFile ? `Original Video: ${videoFile.name}` : "Original Video Track (Empty)", cls: "bg-blue-900/40 border-blue-400/40 text-blue-200" },
                                                 { tag: "AUD", name: preserveOriginalAudio ? "Original Audio (Smart Ducking ON)" : "Original Audio (Mute Non-Speech Recap)", cls: "bg-sky-500/15 border-sky-400/40 text-sky-300" },
-                                                { tag: "AI",  name: `AI Voiceover (${recapVoice} • ${voiceSpeed}x • Groq Sync)`, cls: "bg-amber-500/20 border-[#D9AD55]/60 text-[#F6DC93]" },
+                                                { tag: "AI",  name: `MINGALA AI Voice (${recapVoice} • ${voiceSpeed}x • Auto-Sync)`, cls: "bg-amber-500/20 border-[#D9AD55]/60 text-[#F6DC93]" },
                                                 { tag: "SUB", name: autoCaption ? `Subtitles Burn-In ON (${selectedLang})` : "Subtitles Track (Off)", cls: "bg-indigo-500/20 border-indigo-400/40 text-indigo-200" }
                                             ].map((tr, i) => (
                                                 <div key={i} className="flex items-center gap-2">
@@ -5565,54 +5565,97 @@ Format strictly as JSON ONLY:
                                     <div className={`p-6 rounded-3xl space-y-6 ${neoClass}`}>
                                         <h3 className="text-lg font-bold">Credit သတ်မှတ်ချက်၊ ငွေလက်ခံအကောင့်နှင့် ကြော်ငြာ (Ads) ဆက်တင်များ</h3>
                                         <div className={`p-4 rounded-2xl ${neoPressedClass} col-span-full space-y-3 border border-indigo-500/30`}>
-    <div className="flex justify-between items-center">
+    <div className="flex flex-wrap justify-between items-center gap-2">
         <div>
-            <h4 className="text-sm font-bold text-indigo-400">🛡️ Backend Groq Whisper API Key Pool</h4>
-            <p className="text-[11px] opacity-70">အသံမှ စာသားဖတ်ယူရန် Groq API Key များကို Multi-Key Rotation ဖြင့် အလှည့်ကျ သုံးပေးပါမည်။</p>
+            <h4 className="text-sm font-bold text-indigo-400">
+                🛡️ Audio STT API Key Pool ({(() => {
+                    try { return JSON.parse(globalSettings.groq_api_keys_pool || '[]').filter(Boolean).length; } catch(e){ return 0; }
+                })()} Keys Active)
+            </h4>
+            <p className="text-[11px] opacity-70">Key များကို တစ်ကြောင်းလျှင် တစ်ခုစီ (သို့) Comma ခြားပြီး ၁၀-၅၀ ခုအထိ တစ်ခါတည်း Paste ချထည့်နိုင်ပါသည်။ User များလာပါက Key အားလုံးဆီ Round-Robin ဖြင့် အညီအမျှ ခွဲသုံးပေးပါမည်။</p>
         </div>
-        <button 
-            type="button" 
+        <div className="flex gap-2">
+            <button
+                type="button"
+                onClick={() => {
+                    let keys = [];
+                    try { keys = JSON.parse(globalSettings.groq_api_keys_pool || '[]'); } catch(e){}
+                    setGlobalSettings({...globalSettings, groq_api_keys_pool: JSON.stringify([...keys, ''])});
+                }}
+                className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow"
+            >
+                + Add Single
+            </button>
+            <button
+                type="button"
+                onClick={() => {
+                    if (confirm("Key အဟောင်းအားလုံးကို ရှင်းထုတ်မှာ သေချာပါသလား?")) {
+                        setGlobalSettings({...globalSettings, groq_api_keys_pool: '[]'});
+                    }
+                }}
+                className="px-3 py-1.5 bg-red-500/20 text-red-400 hover:bg-red-500/30 rounded-xl text-xs font-bold"
+            >
+                Clear All
+            </button>
+        </div>
+    </div>
+
+    {/* Bulk Multi-Key Paste Box */}
+    <div className="space-y-2 pt-1">
+        <textarea
+            id="bulk_groq_keys_input"
+            rows="3"
+            placeholder="Key အများကြီး တစ်ခါတည်း Paste ချရန် (တစ်ကြောင်းလျှင် Key တစ်ခုစီ):&#10;gsk_xxxxxxxxxxxxxxxxxxxx&#10;gsk_yyyyyyyyyyyyyyyyyyyy"
+            className={`w-full p-3 rounded-xl text-xs font-mono outline-none ${neoClass}`}
+        />
+        <button
+            type="button"
             onClick={() => {
-                let keys = [];
-                try { keys = JSON.parse(globalSettings.groq_api_keys_pool || '[]'); } catch(e){}
-                setGlobalSettings({...globalSettings, groq_api_keys_pool: JSON.stringify([...keys, ''])});
-            }} 
-            className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow transition-all"
+                const el = document.getElementById('bulk_groq_keys_input');
+                if (!el || !el.value.trim()) return;
+                const incoming = el.value.split(/[\n,\s]+/).map(x => x.trim()).filter(Boolean);
+                let existing = [];
+                try { existing = JSON.parse(globalSettings.groq_api_keys_pool || '[]').filter(Boolean); } catch(e){}
+                const merged = Array.from(new Set([...existing, ...incoming]));
+                setGlobalSettings({...globalSettings, groq_api_keys_pool: JSON.stringify(merged)});
+                el.value = '';
+                alert(`✅ Key အသစ် (${incoming.length}) ခု ပေါင်းထည့်ပြီးပါပြီ (စုစုပေါင်း: ${merged.length} ခု) — အောက်ဆုံးက Save Settings ကို နှိပ်ပေးပါ။`);
+            }}
+            className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow"
         >
-            + Add Groq Key
+            📥 Import Bulk Keys into Pool
         </button>
     </div>
 
-    <div className="space-y-2 pt-2">
+    <div className="space-y-2 pt-2 max-h-60 overflow-y-auto pr-1">
         {(() => {
             let keys = [];
             try { keys = JSON.parse(globalSettings.groq_api_keys_pool || '[]'); } catch(e){}
             if (keys.length === 0) keys = [''];
             return keys.map((k, idx) => (
-                <div key={idx} className="flex gap-2">
-                    <input 
-                        type="password" 
-                        value={k} 
-                        placeholder={`Groq API Key ${idx + 1} (gsk_...)`} 
+                <div key={idx} className="flex gap-2 items-center">
+                    <span className="text-[10px] font-mono opacity-60 w-6">#{idx + 1}</span>
+                    <input
+                        type="password"
+                        value={k}
+                        placeholder={`API Key #${idx + 1}`}
                         onChange={e => {
                             const newKeys = [...keys];
                             newKeys[idx] = e.target.value.trim();
                             setGlobalSettings({...globalSettings, groq_api_keys_pool: JSON.stringify(newKeys)});
-                        }} 
-                        className={`flex-1 p-2.5 rounded-xl text-xs font-mono outline-none ${neoClass}`} 
+                        }}
+                        className={`flex-1 p-2.5 rounded-xl text-xs font-mono outline-none ${neoClass}`}
                     />
-                    {keys.length > 1 && (
-                        <button 
-                            type="button" 
-                            onClick={() => {
-                                const newKeys = keys.filter((_, i) => i !== idx);
-                                setGlobalSettings({...globalSettings, groq_api_keys_pool: JSON.stringify(newKeys)});
-                            }} 
-                            className="p-2 text-red-500 hover:bg-red-500/10 rounded-xl transition-all"
-                        >
-                            <Trash2 className="w-4 h-4"/>
-                        </button>
-                    )}
+                    <button
+                        type="button"
+                        onClick={() => {
+                            const newKeys = keys.filter((_, i) => i !== idx);
+                            setGlobalSettings({...globalSettings, groq_api_keys_pool: JSON.stringify(newKeys)});
+                        }}
+                        className="p-2 text-red-500 hover:bg-red-500/10 rounded-xl"
+                    >
+                        <Trash2 className="w-4 h-4"/>
+                    </button>
                 </div>
             ));
         })()}
