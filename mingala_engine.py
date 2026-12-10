@@ -643,10 +643,18 @@ async def render_chunk_on_instabox(
     }
 
     last_err = ""
-    for attempt in range(len(workers) * 2):
+    for attempt in range(len(workers) * 3):
         target_worker = workers[(idx + attempt) % len(workers)]
         files = {}
         try:
+            # Render ဖိုင်ကြီး မပို့ခင် စက်ပြန်အိပ် (Paused) နေရင် အရင်နှိုးစစ်မည်
+            async with httpx.AsyncClient(timeout=12.0, verify=False) as wake_c:
+                h_resp = await wake_c.get(f"{target_worker}/health")
+                if h_resp.status_code != 200:
+                    last_err = f"WAKE_CHECK {target_worker} HTTP {h_resp.status_code}"
+                    await asyncio.sleep(2.0)
+                    continue
+
             if audio_mode == "tts" and tts_path and tts_path.exists():
                 files["tts_audio"] = ("tts.mp3", tts_path.read_bytes(), "audio/mpeg")
             if ass_path and ass_path.exists():
@@ -656,7 +664,7 @@ async def render_chunk_on_instabox(
             if wm_path and wm_path.exists():
                 files["wm_file"] = ("wm.png", wm_path.read_bytes(), "image/png")
 
-            async with httpx.AsyncClient(timeout=300.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=90.0, verify=False) as client:
                 resp = await client.post(
                     f"{target_worker}/render-chunk",
                     headers=headers,
@@ -669,7 +677,7 @@ async def render_chunk_on_instabox(
                 last_err = f"RENDER_SEG {target_worker} HTTP {resp.status_code}: {resp.text[:200]}"
         except Exception as e:
             last_err = f"RENDER_SEG {target_worker} err: {e}"
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.0)
     raise RuntimeError(f"RENDER_SEG #{idx}: {last_err}")
 
 
@@ -691,6 +699,7 @@ async def process_mingala_server_job(
     worker_urls = deps["get_worker_urls"]() if "get_worker_urls" in deps else []
     public_base = deps.get("public_base_url", "")
     workers_init_task: Optional[asyncio.Task] = None
+    keepalive_task: Optional[asyncio.Task] = None
     render_tasks: List[asyncio.Task] = []
 
     def update_job(fields: Dict[str, Any]):
@@ -702,6 +711,21 @@ async def process_mingala_server_job(
         workers_init_task = asyncio.create_task(
             init_online_instabox_workers(job_id, worker_urls, worker_secret, public_base, wake_attempts=3, wake_delay=3.5)
         )
+        async def _keep_workers_awake_during_job():
+            while True:
+                await asyncio.sleep(25.0)
+                if not worker_urls:
+                    continue
+                try:
+                    async with httpx.AsyncClient(timeout=6.0, verify=False) as kc:
+                        await asyncio.gather(
+                            *(kc.get(f"{u}/health") for u in worker_urls),
+                            return_exceptions=True,
+                        )
+                except Exception:
+                    pass
+
+        keepalive_task = asyncio.create_task(_keep_workers_awake_during_job())
 
         src_info = await get_media_info(str(input_path))
         has_orig_audio = any(s.get("codec_type") == "audio" for s in src_info.get("streams", []))
@@ -1083,6 +1107,8 @@ async def process_mingala_server_job(
             f"🔥 <b>[MINGALA PIPELINE CRASH]</b>\nJob: <code>{job_id}</code>\nUser: <code>{email}</code>\nRaw Error: <code>{raw_err[:600]}</code>"
         )
     finally:
+        if keepalive_task is not None and not keepalive_task.done():
+            keepalive_task.cancel()
         if workers_init_task is not None and not workers_init_task.done():
             workers_init_task.cancel()
             try:
