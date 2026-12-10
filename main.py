@@ -629,16 +629,21 @@ def normalize_chat_url(base_url: str) -> str:
         return f"{url}/chat/completions"
     return f"{url}/v1/chat/completions"
 
+_primary_key_rr_idx = 0
+_secondary_key_rr_idx = 0
+_groq_key_rr_idx = 0
+
 async def call_universal_ai(messages: list, temperature: float = 0.7) -> str:
+    global _primary_key_rr_idx, _secondary_key_rr_idx, _groq_key_rr_idx
     settings = {doc["key"]: doc["value"] for doc in settings_col.find()}
-    
+
     p_base = str(settings.get("primary_base_url") or "").strip()
     p_model = str(settings.get("primary_model") or "").strip()
-    p_keys = parse_settings_keys(settings.get("primary_api_keys", "[]"))
+    p_keys = [k.strip() for k in parse_settings_keys(settings.get("primary_api_keys", "[]")) if k.strip()]
 
     s_base = str(settings.get("secondary_base_url") or "").strip()
     s_model = str(settings.get("secondary_model") or "").strip()
-    s_keys = parse_settings_keys(settings.get("secondary_api_keys", "[]"))
+    s_keys = [k.strip() for k in parse_settings_keys(settings.get("secondary_api_keys", "[]")) if k.strip()]
 
     async def execute_request(provider_tag: str, base_url: str, model: str, key: str):
         url = normalize_chat_url(base_url)
@@ -649,59 +654,78 @@ async def call_universal_ai(messages: list, temperature: float = 0.7) -> str:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
             "Connection": "close"
         }
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature
-        }
-        
+        payload = {"model": model, "messages": messages, "temperature": temperature}
         print(f"[{provider_tag}] ချိတ်ဆက်နေသည်: {url} | Model: {model}")
-        
-        async with httpx.AsyncClient(timeout=120.0, http1=True) as client:
-            resp = await client.post(url, json=payload, headers=headers)
+        async with httpx.AsyncClient(timeout=120.0, http1=True) as client_http:
+            resp = await client_http.post(url, json=payload, headers=headers)
             if resp.status_code == 200:
                 data = resp.json()
                 print(f"[{provider_tag} Success] အောင်မြင်စွာ အဖြေရရှိပါပြီ!")
                 return data["choices"][0]["message"]["content"]
-            raise Exception(f"HTTP {resp.status_code}: {resp.text}")
+            raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:220]}")
 
-    # ၁။ Primary API ကို အဓိက အရင်ဆုံး RUN မည်
+    # ၁။ Primary API — ထည့်ထားသော Keys အားလုံးကို တစ်ခေါက်ချင်း အလှည့်ကျ (Key#1 -> Key#2 -> Key#3...) သုံးမည်
     if p_base and p_model and p_keys:
-        for idx, key in enumerate(p_keys):
-            if not key.strip(): continue
-            try:
-                return await execute_request("Primary API (Main)", p_base, p_model, key.strip())
-            except Exception as e:
-                print(f"[Primary Key {idx+1} Error]: {str(e)} -> နောက် Key သို့ ကူးမည်")
-                continue
+        start_p = _primary_key_rr_idx % len(p_keys)
+        _primary_key_rr_idx += 1
+        ordered_p = [((start_p + i) % len(p_keys), p_keys[(start_p + i) % len(p_keys)]) for i in range(len(p_keys))]
 
-    # ၂။ Primary မရတော့မှ Secondary API သို့ ကူးမည်
+        for attempt in range(2):
+            if attempt > 0:
+                await asyncio.sleep(2.0)
+            for orig_idx, key in ordered_p:
+                try:
+                    return await execute_request(f"Primary Key#{orig_idx + 1}", p_base, p_model, key)
+                except Exception as e:
+                    print(f"[Primary Key#{orig_idx + 1} Try {attempt + 1} Error]: {str(e)[:160]} -> နောက် Key သို့ ကူးမည်")
+                    continue
+
+    # ၂။ Secondary API — Primary Keys အားလုံးမရမှသာ Secondary Keys များကို အလှည့်ကျ သုံးမည်
     if s_base and s_model and s_keys:
         print("[Universal AI Warning]: Primary API မရသဖြင့် Secondary API သို့ ကူးပြောင်းနေပါသည်...")
-        for idx, key in enumerate(s_keys):
-            if not key.strip(): continue
-            try:
-                return await execute_request("Secondary API", s_base, s_model, key.strip())
-            except Exception as e:
-                print(f"[Secondary Key {idx+1} Error]: {str(e)} -> နောက် Key သို့ ကူးမည်")
-                continue
+        start_s = _secondary_key_rr_idx % len(s_keys)
+        _secondary_key_rr_idx += 1
+        ordered_s = [((start_s + i) % len(s_keys), s_keys[(start_s + i) % len(s_keys)]) for i in range(len(s_keys))]
 
-    # ၃။ နှစ်ခုစလုံး Error တက်မှသာ အရန် Fallback API သုံးမည်
-    print("[Universal AI Alert]: Primary ရော Secondary ပါ မရတော့သဖြင့် အရန် Fallback API သို့ ကူးပြောင်းပါသည်...")
-    
-    # Fallback A: Groq Key များဖြင့် ကြိုးစားခြင်း
-    groq_keys = DEFAULT_GROQ_KEYS + get_groq_pool_keys()
+        for attempt in range(2):
+            if attempt > 0:
+                await asyncio.sleep(2.0)
+            for orig_idx, key in ordered_s:
+                try:
+                    return await execute_request(f"Secondary Key#{orig_idx + 1}", s_base, s_model, key)
+                except Exception as e:
+                    print(f"[Secondary Key#{orig_idx + 1} Try {attempt + 1} Error]: {str(e)[:160]} -> နောက် Key သို့ ကူးမည်")
+                    continue
+
+    # ၃။ Fallback A: Groq Keys အလှည့်ကျ + Active Models
+    print("[Universal AI Alert]: Primary ရော Secondary ပါ မရတော့သဖြင့် Fallback API သို့ ကူးပြောင်းပါသည်...")
+    groq_keys = [k.strip() for k in dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS) if k.strip()]
+    groq_models = [
+        "llama-3.1-8b-instant",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "qwen/qwen3-32b",
+        "llama-3.3-70b-versatile",
+    ]
     if groq_keys:
-        for g_key in groq_keys:
-            try:
-                return await execute_request("Fallback (Groq Llama)", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", g_key)
-            except Exception as e:
-                print(f"[Groq Fallback Error]: {str(e)}")
-                continue
+        start_g = _groq_key_rr_idx % len(groq_keys)
+        _groq_key_rr_idx += 1
+        ordered_g = [groq_keys[(start_g + i) % len(groq_keys)] for i in range(len(groq_keys))]
+        for g_key in ordered_g:
+            for g_model in groq_models:
+                try:
+                    return await execute_request("Fallback (Groq)", "https://api.groq.com/openai/v1", g_model, g_key)
+                except Exception as e:
+                    err_s = str(e)
+                    print(f"[Groq Fallback Error ({g_model})]: {err_s[:150]}")
+                    if "HTTP 401" in err_s or "HTTP 403" in err_s or "HTTP 429" in err_s:
+                        break
+                    continue
 
-    # Fallback B: Server Gemini Key ဖြင့် ကြိုးစားခြင်း
-    gemini_key = get_server_gemini_key()
-    if gemini_key:
+    # ၄။ Fallback B: Server Gemini Keys အလှည့်ကျ
+    for _ in range(len(SERVER_GEMINI_KEYS)):
+        gemini_key = get_server_gemini_key()
+        if not gemini_key:
+            continue
         try:
             combined_text = "\n\n".join([m.get("content", "") for m in messages if m.get("content")])
             gemini_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
@@ -714,8 +738,9 @@ async def call_universal_ai(messages: list, temperature: float = 0.7) -> str:
                 if resp.status_code == 200:
                     res_data = resp.json()
                     return res_data["candidates"][0]["content"]["parts"][0]["text"]
+                print(f"[Gemini Fallback HTTP {resp.status_code}]: {resp.text[:150]}")
         except Exception as e:
-            print(f"[Gemini Fallback Error]: {str(e)}")
+            print(f"[Gemini Fallback Error]: {str(e)[:150]}")
 
     raise HTTPException(status_code=500, detail="Primary၊ Secondary နှင့် Fallback API Keys များ အားလုံး အသုံးပြု၍ မရတော့ပါခင်ဗျာ။")
 # User ထံ မပေါက်ကြားသင့်သော လျှို့ဝှက်ချက်များနှင့် Provider အချက်အလက်များ အားလုံး
@@ -2032,26 +2057,34 @@ async def translate_recap_segments(request: Request):
         return {"status": "success", "data": []}
 
     # 🛡️ AI Prompts များကို Backend ထဲတွင်သာ လုံခြုံစွာ ဝှက်သိမ်းထားခြင်း
+    spoken_rules = (
+        f"STRICT SPOKEN-LANGUAGE RULES (APPLY TO {target_lang} ONLY):\n"
+        f"1. Write 100% like a real human speaking casually and naturally out loud in {target_lang} — NEVER like a textbook, essay, news report, or robotic literal translation.\n"
+        f"2. Use natural everyday colloquial phrasing, contractions, emotional tone, and smooth conversational rhythm suitable for voiceover dubbing.\n"
+        f"3. If {target_lang} is Myanmar/Burmese: STRICTLY FORBID literary/bookish written words (NEVER use သည်, ၏, ၌, ၍, သော, မှ, မည်, ဖြစ်သည်, လိမ့်မည်, သော်လည်း). ALWAYS use natural spoken Burmese endings and connectors (တယ်, နေတယ်, တာပါ, ပေါ့, လေ, ဗျာ, နော်, မယ်, သွားပြီ, လိုက်တယ်, က, မှာ, နဲ့, ဒါပေမဲ့, အဲ့ဒါကြောင့်).\n"
+        f"4. Never output explanations, notes, or English unless {target_lang} is English."
+    )
+
     if mode == "own":
         sys_prompt = (
-            "You are a professional Movie Recap Narrator and captivating storyteller.\n"
-            "DO NOT translate dialog directly word-for-word.\n"
-            "Instead, observe the events and describe the character actions, plot twists, emotional reactions, and unfolding drama as a third-person storyteller in natural, captivating Myanmar spoken language (ဥပမာ: 'ဒီလူကတော့ တောင်ထိပ်မှာ တွင်းကြီးတစ်ခုကို အချိန်ယူတူးနေတာပါ...', 'အဲ့ဒီအချိန်မှာပဲ နဂါးကြီးကို တွေ့လိုက်ရလို့ အလန့်တကြား ဖြစ်သွားခဲ့ပါတယ်').\n"
-            "Keep each segment's duration pacing natural. Keep 'id', 'start', and 'end' exactly identical.\n"
+            f"You are a captivating Movie Recap narrator telling a story out loud to a friend in {target_lang}.\n"
+            "DO NOT translate dialogue stiffly word-for-word. Describe character actions, twists, and reactions smoothly as a 3rd-person human storyteller.\n"
+            f"{spoken_rules}\n"
+            "Keep each segment's pacing concise and natural for spoken voiceover. Keep 'id', 'start', and 'end' identical.\n"
             "Return ONLY a valid JSON array of objects with keys: id, start, end, text."
         )
-        user_msg = f"Narrate each scene from a 3rd-person recap perspective in {target_lang}:\n" + json.dumps(batch, ensure_ascii=False)
+        user_msg = f"Narrate each scene out loud like a real human storyteller in spoken {target_lang}:\n" + json.dumps(batch, ensure_ascii=False)
         temperature = 0.6
     else:
         sys_prompt = (
-            "You are an expert film dialogue translator.\n"
-            f"CRITICAL REQUIREMENT: Translate all dialogue strictly into fluent, natural spoken {target_lang} line by line.\n"
-            "DO NOT output in English unless the selected target language is explicitly English.\n"
+            f"You are an expert film dubbing scriptwriter translating dialogue into natural spoken {target_lang}.\n"
+            f"{spoken_rules}\n"
+            "Make every line sound like an actual person talking in real life, NOT reading from a book.\n"
             "Keep 'id', 'start', and 'end' identical.\n"
             "Return ONLY a valid JSON array of objects with keys: id, start, end, text."
         )
-        user_msg = f"Translate this dialogue JSON array strictly into {target_lang}:\n" + json.dumps(batch, ensure_ascii=False)
-        temperature = 0.2
+        user_msg = f"Translate this dialogue strictly into natural everyday spoken {target_lang} (NOT bookish/formal):\n" + json.dumps(batch, ensure_ascii=False)
+        temperature = 0.3
 
     reply_text = ""
 
@@ -2887,7 +2920,55 @@ def _get_worker_urls() -> list:
         except Exception:
             pass
     return []
+    _last_bg_wake_ts = 0.0
 
+async def _wake_single_worker(client_http: httpx.AsyncClient, url: str, max_attempts: int = 3, delay: float = 3.5) -> Optional[str]:
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = await client_http.get(f"{url}/health")
+            if resp.status_code == 200:
+                print(f"[Instabox Wake OK] {url} (Attempt {attempt}/{max_attempts})")
+                return url
+            print(f"[Instabox Waking...] {url} -> HTTP {resp.status_code} (Attempt {attempt}/{max_attempts})")
+        except Exception as e:
+            print(f"[Instabox Waking...] {url} -> {str(e)[:80]} (Attempt {attempt}/{max_attempts})")
+        if attempt < max_attempts:
+            await asyncio.sleep(delay)
+    print(f"[Instabox Wake Timeout] {url} ({max_attempts} ကြိမ် နှိုးပြီးသော်လည်း မနိုးသေးပါ)")
+    return None
+
+
+async def wake_instabox_workers(urls: Optional[list] = None, max_attempts: int = 3, delay: float = 3.5) -> list[str]:
+    """Instabox စက်အားလုံးကို ပြိုင်တူ မနိုးမချင်း ၃ ကြိမ်အထိ နှိုးပြီး နိုးလာသော URL များကို ပြန်ပေးခြင်း"""
+    target_urls = urls if urls is not None else _get_worker_urls()
+    if not target_urls:
+        return []
+    async with httpx.AsyncClient(timeout=8.0) as client_http:
+        results = await asyncio.gather(*(
+            _wake_single_worker(client_http, u, max_attempts=max_attempts, delay=delay)
+            for u in target_urls
+        ))
+    awake = [u for u in results if u]
+    print(f"[Instabox Wake Summary] {len(awake)}/{len(target_urls)} Nodes Awake")
+    return awake
+
+
+def trigger_background_wake(force: bool = False):
+    """Website ဖွင့်ချိန်/Upload စချိန်တွင် User ကို မစောင့်စေဘဲ Background မှ စက်အားလုံး ကြိုနှိုးပေးခြင်း"""
+    global _last_bg_wake_ts
+    now = time.time()
+    if not force and (now - _last_bg_wake_ts) < 45.0:
+        return
+    _last_bg_wake_ts = now
+    asyncio.create_task(wake_instabox_workers(max_attempts=3, delay=3.5))
+
+
+@app.post("/api/ffmpeg/wake-all")
+async def api_wake_all_workers(request: Request):
+    get_request_email(request)
+    awake = await wake_instabox_workers(max_attempts=3, delay=3.5)
+    total = len(_get_worker_urls())
+    return {"status": "ok", "awake_count": len(awake), "total": total, "awake_urls": awake}
 def _get_public_base_url(request: Request) -> str:
     env_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
     if env_url:
