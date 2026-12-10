@@ -656,7 +656,7 @@ async def call_universal_ai(messages: list, temperature: float = 0.7) -> str:
         }
         payload = {"model": model, "messages": messages, "temperature": temperature}
         print(f"[{provider_tag}] ချိတ်ဆက်နေသည်: {url} | Model: {model}")
-        async with httpx.AsyncClient(timeout=120.0, http1=True) as client_http:
+        async with httpx.AsyncClient(timeout=45.0, http1=True) as client_http:
             resp = await client_http.post(url, json=payload, headers=headers)
             if resp.status_code == 200:
                 data = resp.json()
@@ -670,7 +670,7 @@ async def call_universal_ai(messages: list, temperature: float = 0.7) -> str:
         _primary_key_rr_idx += 1
         ordered_p = [((start_p + i) % len(p_keys), p_keys[(start_p + i) % len(p_keys)]) for i in range(len(p_keys))]
 
-        for attempt in range(2):
+        for attempt in range(3):
             if attempt > 0:
                 await asyncio.sleep(2.0)
             for orig_idx, key in ordered_p:

@@ -453,38 +453,47 @@ async def batch_translate_1min_group(
     settings: Dict[str, Any],
     call_universal_ai,
 ) -> Dict[int, str]:
-    """၁ မိနစ်စာ စာသားအတွဲတစ်ခုလုံးကို API တစ်ကြိမ်တည်းဖြင့် လူစကားပြောသလို ဘာသာပြန်ပြီး ID အလိုက် ပြန်ခွဲပေးခြင်း"""
+    """၁ မိနစ်စာ စာသားအတွဲတစ်ခုလုံးကို JSON Error လုံးဝမဖြစ်နိုင်သော [ID] Format ဖြင့် API တစ်ကြိမ်တည်း ဘာသာပြန်ခြင်း"""
     speech_items = [
-        {"id": c["index"], "text": c["src_text"].strip()}
+        {"id": int(c["index"]), "text": c["src_text"].strip()}
         for c in group
         if (c.get("src_text") or "").strip()
     ]
     if not speech_items:
         return {}
 
+    valid_ids = {it["id"] for it in speech_items}
     target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
     tool = settings.get("tool", "recap")
     mode = "original" if tool == "subtitle" else settings.get("recap_mode", "original")
     spoken_rules = _build_strict_spoken_rules(target_lang)
 
+    format_rules = (
+        "OUTPUT FORMAT (STRICT — DO NOT USE JSON OR MARKDOWN):\n"
+        "Output ONLY one line per item using the exact format:\n"
+        "[ID] translated spoken text\n"
+        "Example:\n"
+        "[0] ဒီလူကတော့ တောင်ထိပ်မှာ တစ်ယောက်တည်း တွင်းတူးနေတာပေါ့\n"
+        "[1] အဲ့ဒီအချိန်မှာပဲ အနောက်ကနေ အသံကြီးတစ်ခု ကြားလိုက်ရတယ်\n"
+        "Keep every [ID] number identical to the input. Do NOT skip any ID. No extra explanation."
+    )
+
     if mode == "own":
         sys_p = (
             f"You are a captivating Movie Recap storyteller talking out loud to a friend in {target_lang}.\n"
-            "Observe the full 1-minute sequence and narrate each segment smoothly in natural 3rd-person storytelling style.\n"
-            f"{spoken_rules}\n"
-            "Keep every 'id' exact and matching. Output ONLY a raw JSON array with no extra text: [{\"id\": 0, \"text\": \"...\"}]."
+            "Observe the full 1-minute sequence and narrate each line smoothly in natural 3rd-person storytelling style.\n"
+            f"{spoken_rules}\n{format_rules}"
         )
         temp = 0.55
     else:
         sys_p = (
             f"You are an expert film dubbing scriptwriter translating dialogue into natural everyday spoken {target_lang}.\n"
-            "Keep story context consistent across the 1-minute scene, and make every line sound like a real person talking in real life.\n"
-            f"{spoken_rules}\n"
-            "Keep every 'id' exact and matching. Output ONLY a raw JSON array with no extra text: [{\"id\": 0, \"text\": \"...\"}]."
+            "Keep story context consistent across the 1-minute scene, and make every line sound like a real person talking.\n"
+            f"{spoken_rules}\n{format_rules}"
         )
         temp = 0.3
 
-    user_msg = json.dumps(speech_items, ensure_ascii=False)
+    user_msg = "\n".join(f"[{it['id']}] {it['text']}" for it in speech_items)
     translated_map: Dict[int, str] = {}
 
     try:
@@ -492,31 +501,31 @@ async def batch_translate_1min_group(
             [{"role": "system", "content": sys_p}, {"role": "user", "content": user_msg}],
             temperature=temp,
         )
-        clean_json = raw_reply.strip()
-        m_arr = re.search(r"\[\s*\{.*\}\s*\]", clean_json, flags=re.DOTALL)
-        if m_arr:
-            clean_json = m_arr.group(0)
-        else:
-            clean_json = re.sub(r"^```(?:json)?\n?", "", clean_json, flags=re.IGNORECASE)
-            clean_json = re.sub(r"\n?```$", "", clean_json).strip()
-        parsed = json.loads(clean_json)
-        if isinstance(parsed, list):
-            for idx_pos, obj in enumerate(parsed):
-                if isinstance(obj, dict):
-                    txt = str(obj.get("text") or obj.get("translation") or "").strip()
-                    if not txt:
-                        continue
-                    if "id" in obj:
-                        translated_map[int(obj["id"])] = txt
-                    elif idx_pos < len(speech_items):
-                        translated_map[int(speech_items[idx_pos]["id"])] = txt
-    except Exception as parse_err:
-        print(f"[Batch Translate JSON Parse Warning]: {parse_err}")
+        clean_reply = re.sub(r"```[a-zA-Z]*\n?", "", raw_reply).replace("```", "").strip()
 
-    # ကျန်ခဲ့သော ID များရှိပါက API ဝန်မပိစေရန် ၂ ခုချင်းစီ ထိန်းချုပ်၍ ပြန်ဖြည့်မည်
+        # ၁။ [ID] Text ပုံစံဖြင့် တစ်ကြောင်းချင်း ဆွဲထုတ်ခြင်း (မျက်တောင်ကွင်း/စာသားရှည်လည်း လုံးဝမပျက်)
+        for line in clean_reply.splitlines():
+            m = re.match(r"^\s*(?:[-*•]\s*)?(?:\[\s*(\d+)\s*\]\s*[:\-|)]?|(\d+)\s*[:\-|)])\s*(.+)$", line)
+            if m:
+                cid = int(m.group(1) or m.group(2))
+                txt = m.group(3).strip().strip('"').strip("'").strip()
+                if cid in valid_ids and txt:
+                    translated_map[cid] = txt
+
+        # ၂။ အကယ်၍ Model က JSON ပုံစံထုတ်ပေးမိခဲ့ရင်လည်း Regex ဖြင့် အလိုအလျောက် ဆယ်ယူမည်
+        if not translated_map:
+            for jm in re.finditer(r'"id"\s*:\s*(\d+)[^}\n]{0,60}?"(?:text|translation)"\s*:\s*"([^"\n]+)', clean_reply):
+                cid = int(jm.group(1))
+                txt = jm.group(2).strip()
+                if cid in valid_ids and txt:
+                    translated_map[cid] = txt
+    except Exception as parse_err:
+        print(f"[Batch Translate Parse Warning]: {parse_err}")
+
+    # ကျန်ခဲ့သော ID အနည်းငယ်ရှိမှသာ API ဝန်မပိစေရန် ၁ ခုချင်းစီ ပြန်ဖြည့်မည်
     missing_items = [
         it for it in speech_items
-        if int(it["id"]) not in translated_map or not translated_map[int(it["id"])]
+        if it["id"] not in translated_map or not translated_map[it["id"]]
     ]
     if missing_items:
         single_sys = (
@@ -526,18 +535,14 @@ async def batch_translate_1min_group(
             else f"Translate this dialogue into natural everyday spoken {target_lang} for video dubbing.\n"
             f"{spoken_rules}\nReturn ONLY the spoken translated line."
         )
-        miss_sem = asyncio.Semaphore(2)
-
-        async def _translate_one(item: Dict[str, Any]):
-            async with miss_sem:
-                res_txt = await call_universal_ai(
-                    [{"role": "system", "content": single_sys}, {"role": "user", "content": item["text"]}],
-                    temperature=temp,
-                )
-                translated_map[int(item["id"])] = res_txt.strip()
-                await asyncio.sleep(0.35)
-
-        await asyncio.gather(*(_translate_one(it) for it in missing_items))
+        for item in missing_items:
+            res_txt = await call_universal_ai(
+                [{"role": "system", "content": single_sys}, {"role": "user", "content": item["text"]}],
+                temperature=temp,
+            )
+            cleaned_single = re.sub(r"^\s*\[\s*\d+\s*\]\s*[:\-|)]?\s*", "", res_txt.strip()).strip('"').strip()
+            translated_map[item["id"]] = cleaned_single
+            await asyncio.sleep(0.4)
 
     return translated_map
 
