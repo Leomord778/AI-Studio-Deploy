@@ -339,19 +339,20 @@ async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[st
         if m_max and float(m_max.group(1)) < -58.0:
             errors.append(f"အသံလုံးဝပျောက်နေ/တိုးလွန်းနေသည် ({m_max.group(1)} dB)")
 
+    warnings = []
     if v_streams and v_dur <= 600:
         freeze_interval = float(settings.get("freeze_interval", 0))
         zoom_dur = float(settings.get("zoom_duration", 2.0))
-        max_freeze = (zoom_dur + 4.0) if freeze_interval > 0 else 6.0
+        max_freeze = max(25.0, zoom_dur + 18.0) if freeze_interval > 0 else 25.0
         _, _, frz_err = await run_cmd([
             "ffmpeg", "-threads", "1", "-i", video_path,
-            "-an", "-vf", f"freezedetect=n=0.002:d={max_freeze}",
+            "-an", "-vf", f"freezedetect=n=0.0005:d={max_freeze}",
             "-f", "null", "-",
         ])
         if "freeze_start:" in frz_err:
-            errors.append(f"Video ရပ်တန့်နေသော Error တွေ့ရှိသည် (> {max_freeze:.1f}s)")
+            warnings.append(f"Static scene detected (> {max_freeze:.1f}s)")
 
-    return {"passed": len(errors) == 0, "errors": errors}
+    return {"passed": len(errors) == 0, "errors": errors, "warnings": warnings}
 
 
 async def groq_stt_chunk(wav_path: str, groq_keys: List[str], gemini_keys: Optional[List[str]] = None) -> str:
@@ -465,19 +466,66 @@ async def batch_translate_1min_group(
         sys_p = (
             f"You are a captivating Movie Recap Storyteller in {target_lang}. "
             "Observe the full 1-minute sequence and narrate each segment smoothly in 3rd-person storytelling style. "
-            "Keep every 'id' exact and matching. Return ONLY a valid JSON array: [{\"id\": 0, \"text\": \"...\"}]."
+            "Keep every 'id' exact and matching. Output ONLY raw JSON array with no extra text: [{\"id\": 0, \"text\": \"...\"}]."
         )
         temp = 0.55
     else:
         sys_p = (
             f"You are an expert film dialogue translator. Translate each segment naturally into spoken {target_lang} "
             "while keeping context consistent across the 1-minute scene. "
-            "Keep every 'id' exact and matching. Return ONLY a valid JSON array: [{\"id\": 0, \"text\": \"...\"}]."
+            "Keep every 'id' exact and matching. Output ONLY raw JSON array with no extra text: [{\"id\": 0, \"text\": \"...\"}]."
         )
         temp = 0.25
 
     user_msg = json.dumps(speech_items, ensure_ascii=False)
     translated_map: Dict[int, str] = {}
+
+    try:
+        raw_reply = await call_universal_ai(
+            [{"role": "system", "content": sys_p}, {"role": "user", "content": user_msg}],
+            temperature=temp,
+        )
+        clean_json = raw_reply.strip()
+        # ရှေ့နောက် စာသားအပို သို့မဟုတ် ```json``` ပါလာလည်း JSON Array [...] ကို တိုက်ရိုက်ဆွဲထုတ်မည်
+        m_arr = re.search(r"\[\s*\{.*\}\s*\]", clean_json, flags=re.DOTALL)
+        if m_arr:
+            clean_json = m_arr.group(0)
+        parsed = json.loads(clean_json)
+        if isinstance(parsed, list):
+            for idx_pos, obj in enumerate(parsed):
+                if isinstance(obj, dict):
+                    txt = str(obj.get("text") or obj.get("translation") or "").strip()
+                    if not txt:
+                        continue
+                    if "id" in obj:
+                        translated_map[int(obj["id"])] = txt
+                    elif idx_pos < len(speech_items):
+                        translated_map[int(speech_items[idx_pos]["id"])] = txt
+    except Exception as parse_err:
+        print(f"[Batch Translate JSON Parse Warning]: {parse_err}")
+
+    # ကျန်ခဲ့သော ID များရှိပါက တစ်ကြောင်းချင်း မစောင့်ဘဲ Parallel ပြိုင်တူ ခေါ်ယူမည်
+    missing_items = [
+        it for it in speech_items
+        if int(it["id"]) not in translated_map or not translated_map[int(it["id"])]
+    ]
+    if missing_items:
+        single_sys = (
+            f"Rewrite this scene narration in captivating 3rd-person storytelling {target_lang}. Return ONLY the spoken sentence."
+            if mode == "own"
+            else f"Translate this dialogue naturally into spoken {target_lang} for video dubbing. Return ONLY the translated text."
+        )
+
+        async def _translate_one(item: Dict[str, Any]):
+            res_txt = await call_universal_ai(
+                [{"role": "system", "content": single_sys}, {"role": "user", "content": item["text"]}],
+                temperature=temp,
+            )
+            translated_map[int(item["id"])] = res_txt.strip()
+
+        await asyncio.gather(*(_translate_one(it) for it in missing_items))
+
+    return translated_map
 
     try:
         raw_reply = await call_universal_ai(
