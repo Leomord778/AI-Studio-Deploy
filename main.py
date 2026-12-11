@@ -2900,9 +2900,22 @@ async def assign_ffmpeg_worker(request: Request):
         "online_workers": len(available)
     }
     # --- 🔗 INTERNAL ENDPOINTS FOR INSTABOX WORKERS (STREAM PULL) ---
+def _get_primary_ai_config() -> dict:
+    s = {
+        doc["key"]: doc["value"]
+        for doc in settings_col.find({"key": {"$in": ["primary_base_url", "primary_model", "primary_api_keys"]}})
+    }
+    return {
+        "base_url": str(s.get("primary_base_url") or "").strip(),
+        "model": str(s.get("primary_model") or "").strip(),
+        "keys": [k.strip() for k in parse_settings_keys(s.get("primary_api_keys", "[]")) if k.strip()],
+    }
+
+
 def _get_worker_secret() -> str:
     doc = settings_col.find_one({"key": "ffmpeg_worker_secret"})
     return doc["value"] if (doc and doc.get("value")) else "recap-worker-secret-2026"
+
 
 def _get_worker_urls() -> list:
     env_urls = os.getenv("FFMPEG_WORKER_URLS", "").strip()
@@ -2920,7 +2933,10 @@ def _get_worker_urls() -> list:
         except Exception:
             pass
     return []
-    _last_bg_wake_ts = 0.0
+
+
+_last_bg_wake_ts = 0.0
+
 
 async def _wake_single_worker(client_http: httpx.AsyncClient, url: str, max_attempts: int = 3, delay: float = 3.5) -> Optional[str]:
     for attempt in range(1, max_attempts + 1):
@@ -2969,6 +2985,8 @@ async def api_wake_all_workers(request: Request):
     awake = await wake_instabox_workers(max_attempts=3, delay=3.5)
     total = len(_get_worker_urls())
     return {"status": "ok", "awake_count": len(awake), "total": total, "awake_urls": awake}
+
+
 def _get_public_base_url(request: Request) -> str:
     env_url = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
     if env_url:
@@ -2977,6 +2995,7 @@ def _get_public_base_url(request: Request) -> str:
     if not host or host.startswith(("127.", "0.0.0.0", "localhost")):
         return "https://mingala.go.altare.global"
     return f"https://{host}".rstrip("/")
+
 
 @app.get("/api/mingala/internal/source/{job_id}")
 async def serve_internal_source(job_id: str, secret: str = ""):
@@ -2989,6 +3008,7 @@ async def serve_internal_source(job_id: str, secret: str = ""):
         raise HTTPException(status_code=404, detail="Source not found")
     return FileResponse(str(matches[0]), media_type="video/mp4")
 
+
 @app.get("/api/mingala/internal/font")
 async def serve_internal_font(secret: str = ""):
     if secret != _get_worker_secret():
@@ -2997,7 +3017,9 @@ async def serve_internal_font(secret: str = ""):
     if not font_path.exists():
         raise HTTPException(status_code=404, detail="Font not found")
     return FileResponse(str(font_path), media_type="font/ttf")
-    # --- 📦 MINGALA 20MB PARALLEL CHUNKED UPLOAD ENDPOINTS ---
+
+
+# --- 📦 MINGALA 20MB PARALLEL CHUNKED UPLOAD ENDPOINTS ---
 @app.post("/api/mingala/upload/init")
 async def init_mingala_upload(request: Request, data: dict):
     email = get_request_email(request)
@@ -3030,6 +3052,7 @@ async def init_mingala_upload(request: Request, data: dict):
         "input_path": str(input_path)
     }
     (work_dir / "upload_meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    trigger_background_wake()
     return {"upload_id": upload_id}
 
 
@@ -3133,6 +3156,7 @@ async def complete_mingala_upload(request: Request, data: dict):
         "get_groq_keys": lambda: list(dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS)),
         "get_gemini_keys": lambda: list(SERVER_GEMINI_KEYS),
         "call_universal_ai": call_universal_ai,
+        "get_primary_ai_config": _get_primary_ai_config,
         "send_telegram_notification": send_telegram_notification,
         "create_notification": create_notification,
         "public_base_url": _get_public_base_url(request),
@@ -3143,7 +3167,9 @@ async def complete_mingala_upload(request: Request, data: dict):
         process_mingala_server_job(safe_id, email, input_path, work_dir, parsed_settings, deps)
     )
     return {"status": "queued", "job_id": safe_id}
-    # --- 🚀 MINGALA 20-SLOT ASYNC SERVER VIDEO ENGINE ENDPOINTS ---
+
+
+# --- 🚀 MINGALA 20-SLOT ASYNC SERVER VIDEO ENGINE ENDPOINTS ---
 @app.post("/api/mingala/jobs")
 async def create_mingala_job(
     request: Request,
@@ -3160,7 +3186,6 @@ async def create_mingala_job(
     key_mode = str(parsed_settings.get("key_mode", "server")).lower()
     is_clone = parsed_settings.get("recap_engine") == "voice_clone"
 
-    # Credit ကြိုတင်စစ်ဆေးပြီး ဖြတ်တောက်ခြင်း (QA Error တက်ရင် အလိုအလျောက် ပြန်အမ်းပေးမည်)
     cost, is_free, free_consumed = calculate_video_cost(email, dur_sec, is_voice_clone=is_clone, key_mode=key_mode)
     user = users_col.find_one({"email": email})
     deducted = 0
@@ -3208,7 +3233,6 @@ async def create_mingala_job(
     }
     video_jobs_col.insert_one(job_doc)
 
-    # User ဖုန်းပိတ်/App ထွက်သွားလည်း Server တွင် ဆက်လုပ်မည့် Async Task
     deps = {
         "video_jobs_col": video_jobs_col,
         "video_history_col": video_history_col,
@@ -3218,7 +3242,9 @@ async def create_mingala_job(
         "current_utc": current_utc,
         "timedelta": timedelta,
         "get_groq_keys": lambda: list(dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS)),
+        "get_gemini_keys": lambda: list(SERVER_GEMINI_KEYS),
         "call_universal_ai": call_universal_ai,
+        "get_primary_ai_config": _get_primary_ai_config,
         "send_telegram_notification": send_telegram_notification,
         "create_notification": create_notification,
         "public_base_url": _get_public_base_url(request),
@@ -3240,6 +3266,8 @@ async def list_mingala_jobs(request: Request):
         if isinstance(d.get("created_at"), datetime):
             d["created_at"] = d["created_at"].strftime("%d/%m %H:%M")
     return {"jobs": docs}
+
+
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 10000))
