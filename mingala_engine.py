@@ -196,11 +196,11 @@ async def groq_stt_part_verbose(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {key}"},
                     files={"file": (f"part_{part_idx}.mp3", mp3_bytes, "audio/mpeg")},
-                    data=[
-                        ("model", "whisper-large-v3-turbo"),
-                        ("response_format", "verbose_json"),
-                        ("timestamp_granularities[]", "segment"),
-                    ],
+                    data={
+                        "model": "whisper-large-v3-turbo",
+                        "response_format": "verbose_json",
+                        "timestamp_granularities[]": "segment",
+                    },
                 )
                 if res.status_code == 200:
                     await AUDIO_KEY_POOL.release_key(key, "ok")
@@ -235,8 +235,8 @@ async def groq_stt_part_verbose(
                     print(f"[Groq HTTP {res.status_code}] Part {part_idx + 1}/3 Key {ktag} -> ကျန် Key အစားဝင်မည်")
             except Exception as e:
                 await AUDIO_KEY_POOL.release_key(key, "cooldown", 5.0)
-                last_err = f"STT_NET: {e}"
-                print(f"[Groq Net Err] Part {part_idx + 1}/3 Key {ktag} -> ကျန် Key အစားဝင်မည်")
+                last_err = f"STT_NET: {type(e).__name__}: {e}"
+                print(f"[Groq Net Err] Part {part_idx + 1}/3 Key {ktag} ({type(e).__name__}: {str(e)[:120]}) -> ကျန် Key အစားဝင်မည်")
 
         if len(mp3_bytes) <= 15 * 1024 * 1024:
             for gk in (gemini_keys or []):
@@ -400,7 +400,6 @@ def split_chunks_into_3_parts(chunks: List[Dict[str, Any]]) -> List[List[Dict[st
     if n <= 3:
         return [[c] for c in chunks]
 
-    # စကားပြော Chunk အရေအတွက်အလိုက် ၃ ပိုင်းညီမျှအောင် ခွဲမည်
     speech_indices = [i for i, c in enumerate(chunks) if (c.get("src_text") or "").strip()]
     if len(speech_indices) >= 3:
         m = len(speech_indices)
@@ -599,8 +598,14 @@ async def _call_single_key_openai_api(
     messages: List[Dict[str, str]],
     temperature: float = 0.35,
 ) -> str:
-    endpoint = _normalize_chat_endpoint(base_url)
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    endpoint = _normalize_chat_endpoint(base_url).replace("chat.b.ai", "api.b.ai")
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+        "Connection": "close",
+    }
     payload = {"model": model, "messages": messages, "temperature": temperature}
     async with httpx.AsyncClient(timeout=95.0, http1=True) as client:
         resp = await client.post(endpoint, headers=headers, json=payload)
@@ -678,7 +683,6 @@ async def translate_items_batch(
     if not parsed:
         raise RuntimeError(f"PARSE_EMPTY: [ID] lines missing ({raw_reply[:80]})")
 
-    # အချို့ ID ကျန်ခဲ့ပါက တစ်ခေါက်တည်း Batch ပြန်တောင်းမည်
     missing = [it for it in todo if it["id"] not in parsed]
     if missing:
         retry_msg = "\n".join(f"[{it['id']}] {it['text']}" for it in missing)
@@ -726,7 +730,6 @@ async def run_3part_cooperative_translator(
             for it in speech_items:
                 all_items_by_id[it["id"]] = (p_idx, it)
                 remaining_all_ids.add(it["id"])
-            # တစ်ပိုင်းလုံးကို Task (၁) ခုအဖြစ် Queue ထဲ ထည့်မည် (စုစုပေါင်း ၃ ပိုင်းတိတိ)
             await work_queue.put((p_idx, speech_items, 0))
 
     if not remaining_all_ids:
@@ -781,9 +784,12 @@ async def run_3part_cooperative_translator(
                     continue
 
                 if attempts >= 4:
-                    # ၄ ကြိမ်စမ်းမရပါက Universal Fallback သို့ တိုက်ရိုက်လွှဲမည်
+                    # ၄ ကြိမ်စမ်းမရပါက Universal Fallback သို့ လွှဲပြီး ကျန် ID ရှိပါက မူရင်းစာသားဖြင့် ဖြည့်ပိတ်မည်
                     try:
                         res = await translate_items_batch(todo_items, settings, fallback_ai, translated_map)
+                        for it in todo_items:
+                            if it["id"] not in res and it["id"] not in translated_map:
+                                res[it["id"]] = it["text"]
                         await _record_results(p_idx, res)
                     finally:
                         work_queue.task_done()
@@ -828,7 +834,6 @@ async def run_3part_cooperative_translator(
 
         await asyncio.gather(*(_key_worker(i, k) for i, k in enumerate(active_keys)))
     else:
-        # get_primary_ai_config မချိတ်ရသေးရင်လည်း Worker ၃ ခုဖြင့် call_universal_ai ကို ပြိုင်တူလွှတ်မည်
         print(f"[3-Part Translation] {num_parts} ပိုင်းကို Worker 3 ခုဖြင့် ပြိုင်တူ ဘာသာပြန်မည်")
 
         async def _univ_worker(w_idx: int):
@@ -847,11 +852,14 @@ async def run_3part_cooperative_translator(
                     res = await translate_items_batch(todo_items, settings, fallback_ai, translated_map)
                     await _record_results(p_idx, res)
                     leftover = [it for it in todo_items if it["id"] in remaining_all_ids]
-                    if leftover and attempts < 3:
-                        mid = max(1, len(leftover) // 2)
-                        await work_queue.put((p_idx, leftover[:mid], attempts + 1))
-                        if leftover[mid:]:
-                            await work_queue.put((p_idx, leftover[mid:], attempts + 1))
+                    if leftover:
+                        if attempts < 3:
+                            mid = max(1, len(leftover) // 2)
+                            await work_queue.put((p_idx, leftover[:mid], attempts + 1))
+                            if leftover[mid:]:
+                                await work_queue.put((p_idx, leftover[mid:], attempts + 1))
+                        else:
+                            await _record_results(p_idx, {it["id"]: it["text"] for it in leftover})
                     work_queue.task_done()
                 except Exception:
                     work_queue.task_done()
@@ -877,6 +885,9 @@ async def run_3part_cooperative_translator(
             by_part.setdefault(p_idx, []).append(it)
         for p_idx, rem_items in by_part.items():
             res = await translate_items_batch(rem_items, settings, fallback_ai, translated_map)
+            for it in rem_items:
+                if it["id"] not in res and it["id"] not in translated_map:
+                    res[it["id"]] = it["text"]
             await _record_results(p_idx, res)
             if not part_events[p_idx].is_set():
                 part_events[p_idx].set()
