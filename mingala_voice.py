@@ -1,12 +1,70 @@
 import asyncio
-import base64
-import importlib
-import json
-import re
+import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import edge_tts
 import httpx
+
+# Nara Mini v1 Server များ (Altare Env Var `NARA_TTS_URLS` တွင် ကော်မာခံ၍ ၂ လုံး/၃ လုံး ထည့်သုံးနိုင်သည်)
+# ဥပမာ: https://8765-server1.instabox.tech,https://8765-server2.instabox.tech
+DEFAULT_NARA_TTS_URLS: List[str] = [
+    "https://8765-agraiuiwlmcyorqacc75m6wtha.instabox.tech",
+    # ဒုတိယ Nara Server URL ကို Altare Env Var `NARA_TTS_URLS` တွင် ကော်မာခံထည့်နိုင်သလို ဤနေရာတွင်လည်း ထည့်နိုင်သည်
+]
+NARA_BASE_VOICES = ("shoon", "thazin", "ko-banyar", "htet-myat")
+MAX_CONCURRENT_PER_NARA_NODE = 3  # Server ၁ လုံးလျှင် ၃ ခုပြိုင် (၂ လုံးဖွင့်ထားလျှင် ၆ ခုပြိုင် ဖြစ်သွားမည်)
+
+
+class SmartNaraNodePool:
+    """Nara Mini Server များကို အားသည့်စက်အလိုက် မျှဝေသုံးပြီး ပိတ်/Error ဖြစ်နေသည့်စက်ကို အလိုအလျောက် ကျော်ပေးမည့် Pool"""
+
+    def __init__(self, max_per_node: int = MAX_CONCURRENT_PER_NARA_NODE):
+        self._lock = asyncio.Lock()
+        self._max_per_node = max(1, max_per_node)
+        self._active: Dict[str, int] = {}
+        self._cooldown_until: Dict[str, float] = {}
+
+    def get_urls(self) -> List[str]:
+        raw = (os.getenv("NARA_TTS_URLS") or os.getenv("NARA_TTS_URL") or "").strip()
+        urls = [u.strip().rstrip("/") for u in raw.split(",") if u.strip()]
+        if not urls:
+            urls = [u.strip().rstrip("/") for u in DEFAULT_NARA_TTS_URLS if u.strip()]
+        return list(dict.fromkeys(urls))
+
+    async def acquire(self, exclude: set) -> Optional[str]:
+        urls = self.get_urls()
+        if not urls:
+            return None
+
+        deadline = time.time() + 45.0
+        while time.time() < deadline:
+            async with self._lock:
+                now = time.time()
+                healthy = [
+                    u for u in urls
+                    if u not in exclude and now >= self._cooldown_until.get(u, 0.0)
+                ]
+                if not healthy:
+                    return None
+
+                under_cap = [u for u in healthy if self._active.get(u, 0) < self._max_per_node]
+                if under_cap:
+                    chosen = min(under_cap, key=lambda u: self._active.get(u, 0))
+                    self._active[chosen] = self._active.get(chosen, 0) + 1
+                    return chosen
+            await asyncio.sleep(0.15)
+        return None
+
+    async def release(self, url: str, healthy: bool = True, cooldown_sec: float = 60.0):
+        async with self._lock:
+            if self._active.get(url, 0) > 0:
+                self._active[url] -= 1
+            if not healthy:
+                self._cooldown_until[url] = time.time() + max(10.0, cooldown_sec)
+
+
+NARA_NODE_POOL = SmartNaraNodePool()
 
 # မူရင်း သီဟ/နီလာ (၂) မျိုး + Nara Mini v1 Base (၄) မျိုးမှ
 # လူသားသဘာဝအတိုင်း Formant-Safe Pitch & Studio EQ Timbre ဖြင့် ပွားထားသော အသံမော်ဒယ် (၁၂) မျိုး
@@ -155,12 +213,17 @@ MINGALA_VOICE_MODELS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-LEGACY_VOICE_MAP: Dict[str, str] = {}
+LEGACY_VOICE_MAP: Dict[str, str] = {
+    "shoon": "shoon_lai",
+    "thazin": "khin_thandar",
+    "ko-banyar": "nay_lin",
+    "htet-myat": "thiha_zaw",
+}
 _HAS_RUBBERBAND: Optional[bool] = None
 
 
 def get_public_voice_list() -> List[Dict[str, str]]:
-    """User UI တွင် ပြသရန် နည်းပညာအမည် လုံးဝမပါသော Voice Model (၁၄) မျိုး စာရင်း"""
+    """User UI တွင် ပြသရန် Voice Model (၁၄) မျိုး စာရင်း (Edge 2 + Nara Mini 12)"""
     return [
         {"id": v["id"], "name": v["name"], "gender": v["gender"]}
         for v in MINGALA_VOICE_MODELS.values()
@@ -173,7 +236,6 @@ def resolve_voice_preset(voice_id: str) -> Dict[str, Any]:
         return MINGALA_VOICE_MODELS[vid]
     if vid in LEGACY_VOICE_MAP:
         return MINGALA_VOICE_MODELS[LEGACY_VOICE_MAP[vid]]
-    # English / Chinese / Thai Neural Voices (ဥပမာ en-US-ChristopherNeural) ဖြစ်ပါက မူရင်းအတိုင်း တိုက်ရိုက်သုံးမည်
     if vid.endswith("Neural") and "-" in vid:
         is_fem = any(n in vid.lower() for n in ("jenny", "nilar", "aria", "sara", "xiaoxiao", "premwadee"))
         return {
@@ -209,38 +271,82 @@ async def _check_rubberband() -> bool:
     return _HAS_RUBBERBAND
 
 
-async def _synthesize_base_audio(text: str, preset: Dict[str, Any], raw_out_path: Path, direct_speed: float = 1.0):
-    """Base Voice (Nara Mini v1 ONNX သို့မဟုတ် Neural Voice) မှ အခြေခံအသံ ထုတ်ယူခြင်း"""
-    base_voice = preset.get("base_voice", "")
-    nara_onnx_dir = Path(__file__).resolve().parent / "models" / "nara_mini_v1"
+async def _call_nara_mini_remote_api(text: str, base_voice: str, out_wav: Path) -> bool:
+    """Nara Mini Server Pool မှ အားနေသည့် Server ကို ရွေးခေါ်ပြီး Auto-Wake စောင့်နှိုး / Failover လုပ်ပေးခြင်း"""
+    tried: set = set()
+    timeout_cfg = httpx.Timeout(60.0, connect=20.0)
 
-    # Nara Mini v1 Local ONNX Model ဖိုင်များ ရှိနေပြီး base_voice ကိုက်ညီပါက တိုက်ရိုက် Run မည်
-    if (
-        base_voice in ("shoon", "thazin", "ko-banyar", "htet-myat")
-        and nara_onnx_dir.exists()
-        and (nara_onnx_dir / "model_quantized.onnx").exists()
-    ):
-        try:
-            sf_mod = importlib.import_module("soundfile")
-            runner_mod = importlib.import_module("nara_onnx_runner")
-            wav_arr, sr = await asyncio.to_thread(
-                runner_mod.synthesize_nara_base, text, base_voice, str(nara_onnx_dir)
-            )
-            sf_mod.write(str(raw_out_path), wav_arr, sr)
-            if raw_out_path.exists() and raw_out_path.stat().st_size > 100:
-                return
-        except Exception:
-            pass
+    async with httpx.AsyncClient(timeout=timeout_cfg, verify=False) as client:
+        while True:
+            node_url = await NARA_NODE_POOL.acquire(tried)
+            if not node_url:
+                return False
+            tried.add(node_url)
+            node_tag = node_url.replace("https://", "").replace("http://", "").split(".")[0]
+
+            node_healthy = True
+            try:
+                for wake_try in range(1, 4):
+                    resp = await client.post(
+                        f"{node_url}/tts",
+                        json={"text": text, "voice": base_voice},
+                        headers={"Content-Type": "application/json"},
+                    )
+                    if resp.status_code == 200 and len(resp.content) > 500:
+                        out_wav.write_bytes(resp.content)
+                        print(f"[Nara Mini OK] node={node_tag} base={base_voice} bytes={len(resp.content)}")
+                        return True
+
+                    if resp.status_code == 500:
+                        print(f"[Nara Mini Text Err 500] node={node_tag}: {resp.text[:100]}")
+                        return False
+
+                    body_low = (resp.text or "").lower()
+                    # Auto-paused စက် ပြန်နိုးနေဆဲ (waking up) ဖြစ်ပါက Retry-After စောင့်ပြီး ထပ်ခေါ်မည်
+                    if resp.status_code == 503 and "waking up" in body_low and wake_try < 3:
+                        wait_s = float(resp.headers.get("retry-after", "4") or 4)
+                        wait_s = max(2.0, min(12.0, wait_s))
+                        print(f"[Nara Mini Waking Up] node={node_tag} ({wake_try}/3) -> {wait_s:.0f}s စောင့်မည်")
+                        await asyncio.sleep(wait_s)
+                        continue
+
+                    # Manual pause (offline) သို့မဟုတ် Cooldown (409) ဆိုလျှင် ကျန် Server ဆီ ချက်ချင်းလွှဲမည်
+                    print(f"[Nara Mini Node Unavailable HTTP {resp.status_code}] node={node_tag} -> ကျန် Server ဆီ လွှဲမည်")
+                    node_healthy = False
+                    break
+            except Exception as exc:
+                print(f"[Nara Mini Node Err] node={node_tag} ({type(exc).__name__}) -> ကျန် Server ဆီ လွှဲမည်")
+                node_healthy = False
+            finally:
+                await NARA_NODE_POOL.release(node_url, healthy=node_healthy, cooldown_sec=60.0)
+
+
+async def _synthesize_base_audio(
+    text: str,
+    preset: Dict[str, Any],
+    raw_out_path: Path,
+    direct_speed: float = 1.0,
+) -> Path:
+    """Base Voice (Nara Mini Server Pool သို့မဟုတ် Edge Neural) မှ အခြေခံအသံ ထုတ်ယူခြင်း"""
+    base_voice = preset.get("base_voice", "")
+
+    if base_voice in NARA_BASE_VOICES and not preset.get("raw_passthrough"):
+        wav_path = raw_out_path.with_suffix(".wav")
+        ok = await _call_nara_mini_remote_api(text, base_voice, wav_path)
+        if ok and wav_path.exists() and wav_path.stat().st_size > 500:
+            return wav_path
+        print(f"[Nara Mini Fallback -> Edge] voice={preset.get('id')} text={text[:40]}...")
 
     neural_voice = preset.get("fallback_neural", "my-MM-ThihaNeural")
     if preset.get("raw_passthrough"):
-        rate_pct = int(round((max(0.7, min(1.5, float(direct_speed or 1.0))) - 1.0) * 100))
+        rate_pct = int(round((max(0.7, min(1.6, float(direct_speed or 1.0))) - 1.0) * 100))
         rate_str = f"{'+' if rate_pct >= 0 else ''}{rate_pct}%"
     else:
         rate_str = "+0%"
 
     comm = edge_tts.Communicate(text, neural_voice, rate=rate_str, pitch="+0Hz")
     await comm.save(str(raw_out_path))
+    return raw_out_path
 
 
 async def apply_human_voice_sculpting(
@@ -249,10 +355,10 @@ async def apply_human_voice_sculpting(
     preset: Dict[str, Any],
     user_speed: float = 1.0,
 ):
-    """Formant-Preserved Pitch + Voice Color EQ + Broadcast Compressor ဖြင့် သဘာဝကျကျ အသံပုံဖော်ခြင်း"""
+    """Formant-Preserved Pitch + Voice Color EQ + Broadcast Compressor ဖြင့် အသံ ၁၂ မျိုး ပုံဖော်ခြင်း"""
     semitones = float(preset.get("semitones", 0.0))
     base_tempo = float(preset.get("tempo", 1.0))
-    total_tempo = max(0.75, min(1.45, base_tempo * float(user_speed or 1.0)))
+    total_tempo = max(0.75, min(1.65, base_tempo * float(user_speed or 1.0)))
     pitch_ratio = 2.0 ** (semitones / 12.0)
     eq_filter = (preset.get("eq") or "").strip()
 
@@ -265,9 +371,8 @@ async def apply_human_voice_sculpting(
                 f"rubberband=pitch={pitch_ratio:.5f}:formant=preserved:tempo={total_tempo:.4f}"
             )
         else:
-            # Formant-Safe Micro-Pitch + Compensation EQ (ကြွက်သံ/ကြောင်သံ လုံးဝမထွက်စေရန်)
             safe_ratio = max(0.915, min(1.060, pitch_ratio))
-            atempo_val = max(0.65, min(1.60, total_tempo / safe_ratio))
+            atempo_val = max(0.65, min(1.75, total_tempo / safe_ratio))
             filters.append(f"asetrate=24000*{safe_ratio:.5f}")
             filters.append("aresample=24000")
             filters.append(f"atempo={atempo_val:.4f}")
@@ -281,7 +386,6 @@ async def apply_human_voice_sculpting(
     if eq_filter:
         filters.append(eq_filter)
 
-    # Studio Broadcast Polish (အသံအတိုးအကျယ် ညီညာကြည်လင်စေရန်)
     filters.append("acompressor=threshold=-18dB:ratio=2.5:attack=15:release=120")
     filters.append("alimiter=limit=0.95")
 
@@ -303,56 +407,25 @@ async def synthesize_mingala_voice(
     out_mp3: Path,
     speed_mult: float = 1.0,
 ):
-    """မူရင်း သီဟ/နီလာ နှင့် အသံမော်ဒယ် ၁၂ မျိုးထဲမှ ရွေးချယ်ထားသော အသံဖြင့် အသံဖိုင်ထုတ်ပေးခြင်း"""
+    """Nara Mini v1 (၁၂) မျိုး နှင့် Edge Neural (သီဟ/နီလာ) ဖြင့် အသံဖိုင်ထုတ်ပေးခြင်း"""
     clean_text = (text or "").strip()
     if not clean_text:
         return
     preset = resolve_voice_preset(voice_id)
 
-    # မူရင်း သီဟ/နီလာ နှင့် အခြား Native Neural အသံများကို မူရင်းအသံအစစ်အတိုင်း တိုက်ရိုက်ထုတ်ပေးမည်
     if preset.get("raw_passthrough"):
         await _synthesize_base_audio(clean_text, preset, out_mp3, direct_speed=speed_mult)
         return
 
     tmp_raw = out_mp3.with_suffix(".raw.mp3")
+    actual_raw: Optional[Path] = None
     try:
-        await _synthesize_base_audio(clean_text, preset, tmp_raw)
-        await apply_human_voice_sculpting(tmp_raw, out_mp3, preset, user_speed=speed_mult)
+        actual_raw = await _synthesize_base_audio(clean_text, preset, tmp_raw)
+        await apply_human_voice_sculpting(actual_raw, out_mp3, preset, user_speed=speed_mult)
     finally:
         tmp_raw.unlink(missing_ok=True)
-
-
-async def _get_audio_duration(path: Path) -> float:
-    code, out, _ = await _run_ffmpeg([
-        "ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", str(path)
-    ])
-    if code != 0 or not out:
-        return 0.0
-    try:
-        return float(json.loads(out).get("format", {}).get("duration", 0.0))
-    except Exception:
-        return 0.0
-
-
-async def _detect_silence_midpoints(audio_path: Path) -> List[float]:
-    """၁ မိနစ်စာ အသံဖိုင်ထဲမှ စကားရပ် (Silence Pause) အလယ်မှတ်များကို ရှာဖွေခြင်း"""
-    _, _, err = await _run_ffmpeg([
-        "ffmpeg", "-threads", "1", "-i", str(audio_path),
-        "-af", "silencedetect=noise=-34dB:d=0.18",
-        "-f", "null", "-",
-    ])
-    midpoints = []
-    cur_s = None
-    for line in err.splitlines():
-        ms = re.search(r"silence_start:\s*([\d\.]+)", line)
-        me = re.search(r"silence_end:\s*([\d\.]+)", line)
-        if ms:
-            cur_s = float(ms.group(1))
-        elif me and cur_s is not None:
-            e_val = float(me.group(1))
-            midpoints.append(round((cur_s + e_val) / 2.0, 3))
-            cur_s = None
-    return midpoints
+        if actual_raw is not None and actual_raw != out_mp3:
+            actual_raw.unlink(missing_ok=True)
 
 
 async def synthesize_1min_batch_studio_tts(
@@ -362,124 +435,21 @@ async def synthesize_1min_batch_studio_tts(
     chunks_dir: Path,
     speed_mult: float = 1.0,
 ) -> Dict[int, Path]:
-    """
-    ၁ မိနစ်စာ စာသားအတွဲ (Batch) ကို API တစ်ကြိမ်တည်းဖြင့် အသံထုတ်ပြီး
-    စကားလုံး တစ်ဝက်တစ်ပျက် မပြတ်စေရန် Silence Pause နေရာများမှ တိကျစွာ ပြန်ဖြတ်ထုတ်ပေးခြင်း
-    """
+    """Nara Mini Pool / Edge TTS Parallel ဖြင့် ထုတ်ပေးမည်"""
     valid_items = [it for it in batch_items if (it.get("translated_text") or "").strip()]
     if not valid_items:
         return {}
 
-    if len(valid_items) == 1:
-        idx = valid_items[0]["index"]
+    out_map: Dict[int, Path] = {}
+    sem = asyncio.Semaphore(6)
+
+    async def _one(it: Dict[str, Any]):
+        idx = it["index"]
         out_p = chunks_dir / f"tts_{idx:04d}.mp3"
-        await synthesize_mingala_voice(valid_items[0]["translated_text"], voice_id, out_p, speed_mult=speed_mult)
-        return {idx: out_p} if out_p.exists() else {}
-
-    preset = resolve_voice_preset(voice_id)
-    studio_speaker = (
-        voice_id
-        if voice_id not in MINGALA_VOICE_MODELS and not voice_id.endswith("Neural")
-        else ("Puck" if preset["gender"] == "male" else "Aoede")
-    )
-
-    combined_script = "\n\n".join(it["translated_text"].strip() for it in valid_items)
-    batch_tag = f"batch_{valid_items[0]['index']:04d}"
-    raw_batch_wav = chunks_dir / f"{batch_tag}_raw.wav"
-    sculpted_batch_mp3 = chunks_dir / f"{batch_tag}_full.mp3"
-
-    batch_audio_ok = False
-    async with httpx.AsyncClient(timeout=90.0) as client:
-        for gk in (gemini_keys or []):
-            clean_k = (gk or "").strip()
-            if not clean_k:
-                continue
-            try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key={clean_k}"
-                payload = {
-                    "contents": [{
-                        "parts": [{
-                            "text": f"Read this narration naturally with brief pauses between paragraphs:\n\n{combined_script}"
-                        }]
-                    }],
-                    "generationConfig": {
-                        "responseModalities": ["AUDIO"],
-                        "speechConfig": {
-                            "voiceConfig": {
-                                "prebuiltVoiceConfig": {"voiceName": studio_speaker}
-                            }
-                        },
-                    },
-                }
-                res = await client.post(url, json=payload)
-                if res.status_code == 200:
-                    data = res.json()
-                    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                    for p in parts:
-                        inline = p.get("inlineData") or {}
-                        if inline.get("data"):
-                            pcm_bytes = base64.b64decode(inline["data"])
-                            pcm_tmp = chunks_dir / f"{batch_tag}.pcm"
-                            pcm_tmp.write_bytes(pcm_bytes)
-                            code, _, _ = await _run_ffmpeg([
-                                "ffmpeg", "-y", "-f", "s16le", "-ar", "24000", "-ac", "1",
-                                "-i", str(pcm_tmp), str(raw_batch_wav),
-                            ])
-                            pcm_tmp.unlink(missing_ok=True)
-                            if code == 0 and raw_batch_wav.exists():
-                                batch_audio_ok = True
-                                break
-                if batch_audio_ok:
-                    break
-            except Exception:
-                continue
-
-    # Studio API မအောင်မြင်ပါက MINGALA Voice Engine ဖြင့် အလိုအလျောက် တစ်ပိုင်းချင်း ထုတ်ပေးမည်
-    if not batch_audio_ok:
-        out_map: Dict[int, Path] = {}
-        for it in valid_items:
-            idx = it["index"]
-            out_p = chunks_dir / f"tts_{idx:04d}.mp3"
+        async with sem:
             await synthesize_mingala_voice(it["translated_text"], voice_id, out_p, speed_mult=speed_mult)
-            if out_p.exists():
-                out_map[idx] = out_p
-        return out_map
+        if out_p.exists() and out_p.stat().st_size > 100:
+            out_map[idx] = out_p
 
-    try:
-        await apply_human_voice_sculpting(raw_batch_wav, sculpted_batch_mp3, preset, user_speed=speed_mult)
-        total_dur = await _get_audio_duration(sculpted_batch_mp3)
-        silences = await _detect_silence_midpoints(sculpted_batch_mp3)
-
-        char_lengths = [max(1, len(it["translated_text"].strip())) for it in valid_items]
-        total_chars = sum(char_lengths)
-
-        cut_points = [0.0]
-        cum_chars = 0
-        for c_len in char_lengths[:-1]:
-            cum_chars += c_len
-            est_t = total_dur * (cum_chars / total_chars)
-            prev_cut = cut_points[-1]
-            nearby = [s for s in silences if (prev_cut + 0.35) < s < (total_dur - 0.35) and abs(s - est_t) <= 1.6]
-            chosen_cut = min(nearby, key=lambda s: abs(s - est_t)) if nearby else round(est_t, 3)
-            cut_points.append(max(prev_cut + 0.3, min(total_dur - 0.3, chosen_cut)))
-        cut_points.append(total_dur)
-
-        out_map = {}
-        for i, it in enumerate(valid_items):
-            idx = it["index"]
-            s_t = cut_points[i]
-            e_t = cut_points[i + 1]
-            seg_mp3 = chunks_dir / f"tts_{idx:04d}.mp3"
-            code, _, _ = await _run_ffmpeg([
-                "ffmpeg", "-y", "-threads", "1",
-                "-ss", f"{s_t:.3f}", "-to", f"{e_t:.3f}",
-                "-i", str(sculpted_batch_mp3),
-                "-c:a", "libmp3lame", "-b:a", "128k",
-                str(seg_mp3),
-            ])
-            if code == 0 and seg_mp3.exists() and seg_mp3.stat().st_size > 100:
-                out_map[idx] = seg_mp3
-        return out_map
-    finally:
-        raw_batch_wav.unlink(missing_ok=True)
-        sculpted_batch_mp3.unlink(missing_ok=True)
+    await asyncio.gather(*(_one(it) for it in valid_items))
+    return out_map
