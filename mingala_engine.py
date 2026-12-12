@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import math
 import random
 import re
 import shutil
@@ -72,6 +73,7 @@ class SmartAudioKeyPool:
 
 
 AUDIO_KEY_POOL = SmartAudioKeyPool()
+_GEMINI_BACKUP_RR = 0
 
 
 def sanitize_public_error(raw_err: str) -> str:
@@ -174,7 +176,7 @@ async def groq_stt_part_verbose(
     groq_keys: List[str],
     gemini_keys: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """တစ်ပုဒ်လုံး၏ ၁/၃ အပိုင်းကို Random Groq Key ဖြင့် Transcribe လုပ်ပြီး မရပါက ကျန် Key များ အစားဝင်ခြင်း"""
+    """တစ်ပုဒ်လုံး၏ ၁/၃ အပိုင်းကို Random Groq Key ဖြင့် Transcribe လုပ်ပြီး မရပါက ကျန် Key / Gemini အစားဝင်ခြင်း"""
     mp3_bytes = Path(mp3_path).read_bytes()
     tried_round = set()
     last_err = "No valid Groq audio keys"
@@ -238,6 +240,7 @@ async def groq_stt_part_verbose(
                 last_err = f"STT_NET: {type(e).__name__}: {e}"
                 print(f"[Groq Net Err] Part {part_idx + 1}/3 Key {ktag} ({type(e).__name__}: {str(e)[:120]}) -> ကျန် Key အစားဝင်မည်")
 
+        # Groq Key အားလုံးမရမှသာ Direct Gemini Audio Backup ဖြင့် အစားဝင်မည်
         if len(mp3_bytes) <= 15 * 1024 * 1024:
             for gk in (gemini_keys or []):
                 g_clean = (gk or "").strip()
@@ -355,7 +358,7 @@ async def transcribe_video_3parts_groq(
     groq_keys: List[str],
     gemini_keys: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """ဗီဒီယိုဘယ်လောက်ရှည်ရှည် တစ်ပုဒ်လုံးကို ၃ ပိုင်းတိတိခွဲပြီး Groq Key ၃ ခုဖြင့် Random + Failover ပြိုင်တူ Transcribe လုပ်ခြင်း"""
+    """ဗီဒီယိုတစ်ပုဒ်လုံးကို ၃ ပိုင်းခွဲပြီး Groq Keys ဖြင့် Random + Failover ပြိုင်တူ Transcribe လုပ်ခြင်း"""
     num_parts = 3 if total_dur >= 1.5 else 1
     part_len = total_dur / num_parts
     parts = [
@@ -392,30 +395,41 @@ async def transcribe_video_3parts_groq(
     return build_chunks_from_transcript_segments(all_segments, total_dur, target_len=10.0)
 
 
-def split_chunks_into_3_parts(chunks: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
-    """Chunk အားလုံးကို ဗီဒီယိုအစဉ်အတိုင်း (၃) ပိုင်းတိတိ မျှတစွာ ခွဲပေးခြင်း"""
+def split_chunks_into_fast_batches(chunks: List[Dict[str, Any]], max_speech_per_batch: int = 15) -> List[List[Dict[str, Any]]]:
+    """
+    မြန်ဆန် + Anti-Loop ဖြစ်စေရန် Adaptive Mini-Batch ခွဲခြင်း-
+    - ဗီဒီယိုတိုဆို Key ၃ ခုပြိုင်လုပ်နိုင်အောင် ၃ ပိုင်းခွဲမည်။
+    - ဗီဒီယိုရှည်ဆို တစ်ခါပို့ ၁၅ ကြောင်းထက်မကျော်စေဘဲ Mini-Batch ခွဲပြီး Key ၃ ခု ပြိုင်တူဆွဲပြန်မည်။
+    """
     if not chunks:
         return []
-    n = len(chunks)
-    if n <= 3:
-        return [[c] for c in chunks]
+    speech_total = sum(1 for c in chunks if (c.get("src_text") or "").strip())
+    if speech_total <= 3:
+        return [chunks]
 
-    speech_indices = [i for i, c in enumerate(chunks) if (c.get("src_text") or "").strip()]
-    if len(speech_indices) >= 3:
-        m = len(speech_indices)
-        cut1 = speech_indices[m // 3]
-        cut2 = speech_indices[(2 * m) // 3]
-        parts = [chunks[:cut1], chunks[cut1:cut2], chunks[cut2:]]
-    else:
-        cut1 = n // 3
-        cut2 = (2 * n) // 3
-        parts = [chunks[:cut1], chunks[cut1:cut2], chunks[cut2:]]
+    target_speech = min(max_speech_per_batch, max(4, math.ceil(speech_total / 3)))
+    batches: List[List[Dict[str, Any]]] = []
+    cur: List[Dict[str, Any]] = []
+    cur_speech = 0
 
-    return [p for p in parts if p]
+    for c in chunks:
+        has_sp = bool((c.get("src_text") or "").strip())
+        if cur and has_sp and cur_speech >= target_speech:
+            batches.append(cur)
+            cur = [c]
+            cur_speech = 1
+        else:
+            cur.append(c)
+            if has_sp:
+                cur_speech += 1
+
+    if cur:
+        batches.append(cur)
+    return batches
 
 
 def group_chunks_by_window(chunks: List[Dict[str, Any]], window_sec: float = 60.0) -> List[List[Dict[str, Any]]]:
-    """Gemini Studio TTS အတွက်သာ ၆၀ စက္ကန့်အတွင်း စုပေးခြင်း"""
+    """Gemini Studio TTS အတွက် ၆၀ စက္ကန့်အတွင်း စုပေးခြင်း"""
     groups: List[List[Dict[str, Any]]] = []
     cur: List[Dict[str, Any]] = []
     cur_dur = 0.0
@@ -571,14 +585,133 @@ async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[st
     return {"passed": len(errors) == 0, "errors": errors, "warnings": warnings}
 
 
-def _build_strict_spoken_rules(target_lang: str) -> str:
-    return (
-        f"STRICT SPOKEN-LANGUAGE RULES (APPLY TO {target_lang} ONLY):\n"
-        f"1. Sound 100% like a real human talking naturally out loud in {target_lang} — NEVER like a textbook, news script, or literal translation.\n"
-        f"2. Use authentic everyday colloquial phrasing, conversational connectors, and smooth spoken rhythm for voiceover dubbing.\n"
-        f"3. If {target_lang} is Myanmar/Burmese: STRICTLY FORBID bookish/literary forms (NEVER use သည်, ၏, ၌, ၍, သော, မှ, မည်, ဖြစ်သည်, လိမ့်မည်, သော်လည်း, ကြောင့်ဖြစ်သည်). ALWAYS use natural spoken Burmese (တယ်, နေတယ်, တာပါ, ပေါ့, လေ, မယ်, သွားပြီ, လိုက်တယ်, က, မှာ, နဲ့, ဒါပေမဲ့, အဲ့ဒါကြောင့်).\n"
-        f"4. Keep pacing concise to match video timing. Do NOT output explanations or English unless {target_lang} is English."
+def _is_burmese_target(target_lang: str) -> bool:
+    tl = (target_lang or "").lower()
+    return ("မြန်မာ" in (target_lang or "")) or ("myanmar" in tl) or ("burmese" in tl)
+
+
+def _build_translation_prompts(
+    items: List[Dict[str, Any]],
+    prev_context: List[str],
+    settings: Dict[str, Any],
+    for_structured_json: bool = False,
+) -> tuple[str, str, float]:
+    """Duration-Aware + Few-Shot Natural Spoken Prompt တည်ဆောက်ခြင်း"""
+    target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
+    tool = settings.get("tool", "recap")
+    mode = "original" if tool == "subtitle" else settings.get("recap_mode", "original")
+    is_mm = _is_burmese_target(target_lang)
+
+    if is_mm:
+        style_block = (
+            "STRICT SPOKEN MYANMAR RULES:\n"
+            "- Write 100% natural, vivid spoken Burmese like a real Myanmar YouTuber / voice actor talking out loud.\n"
+            "- NEVER use literary/bookish Burmese words (NO သည်, ၏, ၌, ၍, သော, မှ, မည်, ဖြစ်သည်, လိမ့်မည်, သော်လည်း).\n"
+            "- ALWAYS use natural colloquial endings/connectors (တယ်, နေတယ်, တာပါ, ပေါ့, လေ, မယ်, သွားပြီ, လိုက်တယ်, က, မှာ, နဲ့, ဒါပေမဲ့, အဲ့ဒါကြောင့်).\n"
+            "- Keep every line concise so it can be spoken comfortably within its given seconds (e.g., 4s = short natural sentence).\n"
+            "- NEVER repeat phrases, NEVER leave untranslated English sentences, and NEVER output broken gibberish.\n\n"
+            "GOOD EXAMPLES:\n"
+            + (
+                "[0 | 4.5s] Input: He realized the door was locked from the outside and panicked.\n"
+                "Output: တံခါးက အပြင်ကနေ သော့ခတ်ထားမှန်း သိသွားတော့ သူ တော်တော်လေး ခြေမကိုင်မိလက်မကိုင်မိ ဖြစ်သွားတယ်\n"
+                "[1 | 3.0s] Input: Nobody believed him at first.\n"
+                "Output: အစတုန်းကတော့ သူ့စကားကို ဘယ်သူမှ မယုံကြဘူးပေါ့\n"
+                if mode == "own"
+                else
+                "[0 | 4.0s] Input: Wait a second, why didn't you tell me earlier?\n"
+                "Output: ခဏနေဦး၊ ဒီအကြောင်း ဘာလို့ စောစောက မပြောတာလဲ\n"
+                "[1 | 3.5s] Input: Because I knew you wouldn't listen to me.\n"
+                "Output: ပြောလည်း မင်းက နားထောင်မှာမှ မဟုတ်တာလေ\n"
+            )
+        )
+    else:
+        style_block = (
+            f"STRICT SPOKEN {target_lang} RULES:\n"
+            f"- Sound 100% like a real human speaking naturally out loud in {target_lang} for video dubbing.\n"
+            "- Keep each line concise to fit the given duration in seconds. NEVER repeat phrases or add explanations.\n"
+        )
+
+    role_line = (
+        f"You are a captivating Movie Recap storyteller narrating smoothly in natural 3rd-person spoken {target_lang}."
+        if mode == "own"
+        else f"You are an expert film dubbing scriptwriter translating dialogue into natural everyday spoken {target_lang}."
     )
+
+    if for_structured_json:
+        fmt_block = (
+            "Return ONLY a JSON array of objects with exact keys 'id' (integer) and 'text' (string). "
+            "Include EVERY input ID exactly once. Do NOT translate the PREVIOUS CONTEXT lines."
+        )
+    else:
+        fmt_block = (
+            "OUTPUT FORMAT (STRICT — NO JSON, NO MARKDOWN, NO EXPLANATION):\n"
+            "Output ONLY one line per item in this exact format:\n"
+            "[ID] translated spoken text\n"
+            "Keep EVERY [ID] number identical to input. Do NOT translate the PREVIOUS CONTEXT lines."
+        )
+
+    sys_p = f"{role_line}\n\n{style_block}\n{fmt_block}"
+
+    lines = []
+    if prev_context:
+        lines.append("PREVIOUS CONTEXT (FOR STORY CONTINUITY ONLY — DO NOT TRANSLATE):")
+        for pc in prev_context[-2:]:
+            lines.append(f"- {pc}")
+        lines.append("")
+    lines.append("LINES TO TRANSLATE:")
+    for it in items:
+        dur_s = round(float(it.get("dur", 5.0)), 1)
+        lines.append(f"[{it['id']} | {dur_s}s] {it['text']}")
+
+    temp = 0.45 if mode == "own" else 0.25
+    return sys_p, "\n".join(lines), temp
+
+
+def _is_corrupted_translation(src_text: str, trans_text: str, target_lang: str = "မြန်မာ (Myanmar)", dur_sec: float = 10.0) -> bool:
+    """Loop ပတ်ခြင်း၊ အဆမတန်ရှည်ထွက်ခြင်း နှင့် မြန်မာစာပျက်/အင်္ဂလိပ်စာရောထွေးခြင်းကို စစ်ဆေးပယ်ချခြင်း"""
+    t = re.sub(r"\s+", " ", (trans_text or "").strip())
+    if not t:
+        return True
+
+    src_len = max(12, len((src_text or "").strip()))
+    max_allowed = max(240, int(src_len * 4.2), int(max(3.0, dur_sec) * 24))
+    if len(t) > max_allowed:
+        return True
+
+    compact = re.sub(r"\s+", "", t)
+    # စာစုတစ်ခုတည်း ဆက်တိုက်ထပ်နေပါက Loop အဖြစ် ပယ်ချမည်
+    if re.search(r"(.{4,30}?)\1{3,}", compact) or re.search(r"(.{2,30}?)\1{4,}", compact):
+        return True
+    if re.search(r"(.{4,35}?)\s+(?:\1\s+){2,}\1", t):
+        return True
+
+    if len(compact) >= 100:
+        counts: Dict[str, int] = {}
+        for i in range(0, len(compact) - 7, 4):
+            gram = compact[i:i + 8]
+            counts[gram] = counts.get(gram, 0) + 1
+            if counts[gram] >= 5:
+                return True
+
+    # မြန်မာဘာသာရွေးထားချိန် မြန်မာစာလုံးအချိုး ၃၅% အောက် ကျနေပါက (ဘာသာမပြန်ဘဲ English ပြန်ထုတ်ခြင်း) ပယ်ချမည်
+    if _is_burmese_target(target_lang) and len(compact) >= 12:
+        mm_chars = len(re.findall(r"[\u1000-\u109F]", compact))
+        if (mm_chars / len(compact)) < 0.35:
+            return True
+
+    return False
+
+
+def _sanitize_tts_text(src_text: str, trans_text: str, dur_sec: float = 10.0) -> str:
+    """TTS မသွင်းမီ နောက်ဆုံးအဆင့် Loop နှင့် အရှည်ထိန်းချုပ်ခြင်း"""
+    t = re.sub(r"\s+", " ", (trans_text or "").strip())
+    if not t:
+        return ""
+    t = re.sub(r"(.{4,30}?)\s*(?:\1\s*){2,}", r"\1 ", t).strip()
+    max_len = max(240, int(max(12, len((src_text or "").strip())) * 4.2), int(max(3.0, dur_sec) * 24))
+    if len(t) > max_len:
+        t = t[:max_len].strip()
+    return t
 
 
 def _normalize_chat_endpoint(base_url: str) -> str:
@@ -596,7 +729,7 @@ async def _call_single_key_openai_api(
     model: str,
     api_key: str,
     messages: List[Dict[str, str]],
-    temperature: float = 0.35,
+    temperature: float = 0.3,
 ) -> str:
     endpoint = _normalize_chat_endpoint(base_url).replace("chat.b.ai", "api.b.ai")
     headers = {
@@ -606,22 +739,115 @@ async def _call_single_key_openai_api(
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
         "Connection": "close",
     }
-    payload = {"model": model, "messages": messages, "temperature": temperature}
-    async with httpx.AsyncClient(timeout=95.0, http1=True) as client:
+    payload = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": 3072}
+    # Proxy 502 / Hang ဖြစ်နေရင် အချိန်မကုန်စေရန် Timeout 28s ထားပြီး Gemini Backup သို့ မြန်မြန်လွှဲမည်
+    async with httpx.AsyncClient(timeout=28.0, http1=True) as client:
         resp = await client.post(endpoint, headers=headers, json=payload)
         if resp.status_code != 200:
-            raise RuntimeError(f"{worker_label} HTTP {resp.status_code}: {resp.text[:180]}")
+            raise RuntimeError(f"{worker_label} HTTP {resp.status_code}: {resp.text[:160]}")
         content = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "")
         if not content or not str(content).strip():
             raise RuntimeError(f"{worker_label} empty response")
         return str(content).strip()
 
 
+async def _call_direct_gemini_structured_batch(
+    items: List[Dict[str, Any]],
+    prev_context: List[str],
+    settings: Dict[str, Any],
+    gemini_keys: List[str],
+) -> Dict[int, str]:
+    """
+    Direct Google Gemini API (Backup Engine) — Strict JSON Schema ဖြင့် မြန်မြန်နှင့် အမှန်ကန်ဆုံး ဘာသာပြန်ခြင်း
+    """
+    global _GEMINI_BACKUP_RR
+    clean_keys = [k.strip() for k in (gemini_keys or []) if (k or "").strip()]
+    if not clean_keys:
+        raise RuntimeError("GEMINI_BACKUP_NO_KEYS")
+
+    start_idx = _GEMINI_BACKUP_RR % len(clean_keys)
+    _GEMINI_BACKUP_RR += 1
+    ordered_keys = [clean_keys[(start_idx + i) % len(clean_keys)] for i in range(len(clean_keys))]
+
+    sys_p, user_msg, temp = _build_translation_prompts(items, prev_context, settings, for_structured_json=True)
+    valid_ids = {it["id"] for it in items}
+    src_by_id = {it["id"]: it["text"] for it in items}
+    dur_by_id = {it["id"]: float(it.get("dur", 10.0)) for it in items}
+    target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
+
+    payload = {
+        "systemInstruction": {"parts": [{"text": sys_p}]},
+        "contents": [{"parts": [{"text": user_msg}]}],
+        "generationConfig": {
+            "temperature": temp,
+            "maxOutputTokens": 4096,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "id": {"type": "INTEGER"},
+                        "text": {"type": "STRING"},
+                    },
+                    "required": ["id", "text"],
+                },
+            },
+        },
+    }
+
+    models_order = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    last_err = "Gemini Backup failed"
+
+    async with httpx.AsyncClient(timeout=35.0) as client:
+        for g_key in ordered_keys:
+            ktag = f"...{g_key[-6:]}" if len(g_key) >= 6 else g_key
+            for model_name in models_order:
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={g_key}"
+                    resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
+                    if resp.status_code != 200:
+                        last_err = f"Gemini({model_name}) HTTP {resp.status_code}: {resp.text[:140]}"
+                        if resp.status_code in (401, 403):
+                            break
+                        continue
+
+                    raw_txt = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
+                    if not raw_txt:
+                        last_err = f"Gemini({model_name}) empty text"
+                        continue
+
+                    arr = json.loads(raw_txt)
+                    out: Dict[int, str] = {}
+                    bad_cnt = 0
+                    if isinstance(arr, list):
+                        for obj in arr:
+                            if not isinstance(obj, dict) or "id" not in obj:
+                                continue
+                            cid = int(obj["id"])
+                            txt = str(obj.get("text") or "").strip()
+                            if cid in valid_ids:
+                                if _is_corrupted_translation(src_by_id.get(cid, ""), txt, target_lang, dur_by_id.get(cid, 10.0)):
+                                    bad_cnt += 1
+                                else:
+                                    out[cid] = txt
+                    if out:
+                        print(f"[Gemini Backup OK] {model_name} Key {ktag} -> {len(out)}/{len(items)} lines (rejected={bad_cnt})")
+                        return out
+                    last_err = f"Gemini({model_name}) valid=0, rejected={bad_cnt}"
+                except Exception as e:
+                    last_err = f"Gemini({model_name}) err: {str(e)[:120]}"
+                    continue
+
+    raise RuntimeError(last_err)
+
+
 def _parse_id_line_reply(raw_reply: str, valid_ids: set) -> Dict[int, str]:
-    clean_reply = re.sub(r"```[a-zA-Z]*\n?", "", raw_reply or "").replace("```", "").strip()
+    no_think = re.sub(r"<think>.*?</think>", "", raw_reply or "", flags=re.DOTALL | re.IGNORECASE)
+    clean_reply = re.sub(r"```[a-zA-Z]*\n?", "", no_think).replace("```", "").strip()
     out: Dict[int, str] = {}
     for line in clean_reply.splitlines():
-        m = re.match(r"^\s*(?:[-*•]\s*)?(?:\[\s*(\d+)\s*\]\s*[:\-|)]?|(\d+)\s*[:\-|)])\s*(.+)$", line)
+        m = re.match(r"^\s*(?:[-*•]\s*)?(?:\[\s*(\d+)(?:\s*\|[^\]]*)?\s*\]\s*[:\-|)]?|(\d+)\s*[:\-|)])\s*(.+)$", line)
         if m:
             cid = int(m.group(1) or m.group(2))
             txt = m.group(3).strip().strip('"').strip("'").strip()
@@ -635,146 +861,148 @@ def _parse_id_line_reply(raw_reply: str, valid_ids: set) -> Dict[int, str]:
     return out
 
 
-async def translate_items_batch(
+async def translate_items_with_openai_caller(
     items: List[Dict[str, Any]],
+    prev_context: List[str],
     settings: Dict[str, Any],
     ai_caller: Callable,
     existing_map: Dict[int, str],
 ) -> Dict[int, str]:
-    """စာသားအပိုင်းတစ်ခုလုံးကို [ID] Line Format ဖြင့် တစ်ခေါက်တည်း ဘာသာပြန်ခြင်း"""
+    """Primary Key / Universal AI ဖြင့် Mini-Batch ဘာသာပြန်ပြီး Quality/Loop စစ်ဆေးခြင်း"""
     todo = [it for it in items if it["id"] not in existing_map]
     if not todo:
         return {}
 
     valid_ids = {it["id"] for it in todo}
+    src_by_id = {it["id"]: it["text"] for it in todo}
+    dur_by_id = {it["id"]: float(it.get("dur", 10.0)) for it in todo}
     target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
-    tool = settings.get("tool", "recap")
-    mode = "original" if tool == "subtitle" else settings.get("recap_mode", "original")
-    spoken_rules = _build_strict_spoken_rules(target_lang)
 
-    format_rules = (
-        "OUTPUT FORMAT (STRICT — NO JSON, NO MARKDOWN):\n"
-        "Output ONLY one line per item using the exact format:\n"
-        "[ID] translated spoken text\n"
-        "Keep EVERY [ID] number identical to input. Do NOT skip any ID. No extra text."
-    )
-
-    if mode == "own":
-        sys_p = (
-            f"You are a captivating Movie Recap storyteller talking out loud to a friend in {target_lang}.\n"
-            "Narrate every line in this section smoothly in natural 3rd-person storytelling style.\n"
-            f"{spoken_rules}\n{format_rules}"
-        )
-        temp = 0.55
-    else:
-        sys_p = (
-            f"You are an expert film dubbing scriptwriter translating dialogue into natural everyday spoken {target_lang}.\n"
-            "Keep context consistent across the entire section so every line sounds like real human speech.\n"
-            f"{spoken_rules}\n{format_rules}"
-        )
-        temp = 0.3
-
-    user_msg = "\n".join(f"[{it['id']}] {it['text']}" for it in todo)
+    sys_p, user_msg, temp = _build_translation_prompts(todo, prev_context, settings, for_structured_json=False)
     raw_reply = await ai_caller(
         [{"role": "system", "content": sys_p}, {"role": "user", "content": user_msg}],
         temperature=temp,
     )
-    parsed = _parse_id_line_reply(raw_reply, valid_ids)
-    if not parsed:
-        raise RuntimeError(f"PARSE_EMPTY: [ID] lines missing ({raw_reply[:80]})")
+    raw_parsed = _parse_id_line_reply(raw_reply, valid_ids)
+    parsed: Dict[int, str] = {}
+    bad_count = 0
+    for cid, txt in raw_parsed.items():
+        if _is_corrupted_translation(src_by_id.get(cid, ""), txt, target_lang, dur_by_id.get(cid, 10.0)):
+            bad_count += 1
+            print(f"[Quality Guard Rejected] ID [{cid}]: {txt[:70]}...")
+        else:
+            parsed[cid] = txt
 
-    missing = [it for it in todo if it["id"] not in parsed]
-    if missing:
-        retry_msg = "\n".join(f"[{it['id']}] {it['text']}" for it in missing)
-        retry_reply = await ai_caller(
-            [{"role": "system", "content": sys_p}, {"role": "user", "content": retry_msg}],
-            temperature=temp,
-        )
-        parsed.update(_parse_id_line_reply(retry_reply, {it["id"] for it in missing}))
+    # ထက်ဝက်ကျော် ပျက်နေလျှင် သို့မဟုတ် ၁ ကြောင်းမှမရလျှင် Backup ဆီ လွှဲနိုင်ရန် Error တက်မည်
+    if not parsed or (bad_count >= 2 and bad_count >= max(2, len(todo) // 2)):
+        raise RuntimeError(f"QUALITY_REJECTED: valid={len(parsed)}, bad={bad_count}")
 
     return parsed
 
 
-async def run_3part_cooperative_translator(
-    video_parts: List[List[Dict[str, Any]]],
+async def run_fast_parallel_translator(
+    batches: List[List[Dict[str, Any]]],
     settings: Dict[str, Any],
     deps: Dict[str, Any],
+    gemini_keys: List[str],
     translated_map: Dict[int, str],
-    part_events: List[asyncio.Event],
+    batch_events: List[asyncio.Event],
     on_progress: Optional[Callable[[int, int], None]] = None,
 ):
     """
-    တစ်ပုဒ်လုံးကို (၃) ပိုင်းတိတိခွဲပြီး API Key ၃ ခုဖြင့် ပြိုင်တူ ဘာသာပြန်ခြင်း-
-    - Part 1 -> Key#1, Part 2 -> Key#2, Part 3 -> Key#3
-    - Key တစ်ခု Error တက်ပါက သူ့အပိုင်းမှ ကျန်နေသော စာသားများကို ၂ ပိုင်းထပ်ခွဲ၍ Queue ထဲ ပြန်ထည့်ပေးပြီး
-      ကျန် Key ၂ ခုလုံးက ဝင်ကူညီ ခွဲဝေ ဘာသာပြန်ပေးမည်။
+    Fast Parallel Translation Engine:
+    - Tier 1 (Primary): Admin Panel Primary API Keys ၃ ခုဖြင့် Mini-Batch များကို ပြိုင်တူ ခွဲဝေဘာသာပြန်မည်။
+    - Tier 2 (Direct Gemini Backup): Primary Key များ 502/Timeout/Quality-Fail ဖြစ်တာနဲ့
+      Direct Google Gemini 2.5 Flash (Structured JSON) က ချက်ချင်း အစားဝင် ဘာသာပြန်ပေးမည်။
+    - Tier 3 (Emergency): Secondary / Universal AI Fallback
     """
-    num_parts = len(video_parts)
+    num_batches = len(batches)
     work_queue: asyncio.Queue = asyncio.Queue()
-    remaining_per_part: Dict[int, set] = {}
+    remaining_per_batch: Dict[int, set] = {}
+    batch_context_map: Dict[int, List[str]] = {}
     all_items_by_id: Dict[int, tuple[int, Dict[str, Any]]] = {}
     remaining_all_ids: set = set()
-    done_parts = 0
+    done_batches = 0
 
-    for p_idx, p_chunks in enumerate(video_parts):
+    prev_speech_history: List[str] = []
+    for b_idx, b_chunks in enumerate(batches):
         speech_items = [
-            {"id": int(c["index"]), "text": c["src_text"].strip()}
-            for c in p_chunks
+            {
+                "id": int(c["index"]),
+                "text": c["src_text"].strip(),
+                "dur": max(0.5, round(float(c["end"]) - float(c["start"]), 2)),
+            }
+            for c in b_chunks
             if (c.get("src_text") or "").strip()
         ]
-        remaining_per_part[p_idx] = {it["id"] for it in speech_items}
+        batch_context_map[b_idx] = list(prev_speech_history[-2:])
+        for it in speech_items:
+            prev_speech_history.append(it["text"])
+
+        remaining_per_batch[b_idx] = {it["id"] for it in speech_items}
         if not speech_items:
-            part_events[p_idx].set()
-            done_parts += 1
+            batch_events[b_idx].set()
+            done_batches += 1
         else:
             for it in speech_items:
-                all_items_by_id[it["id"]] = (p_idx, it)
+                all_items_by_id[it["id"]] = (b_idx, it)
                 remaining_all_ids.add(it["id"])
-            await work_queue.put((p_idx, speech_items, 0))
+            await work_queue.put((b_idx, speech_items, 0))
 
     if not remaining_all_ids:
         return
 
     lock = asyncio.Lock()
 
-    async def _record_results(p_idx: int, new_res: Dict[int, str]):
-        nonlocal done_parts
+    async def _record_results(b_idx: int, new_res: Dict[int, str]):
+        nonlocal done_batches
         async with lock:
             for cid, txt in new_res.items():
                 if txt:
                     translated_map[cid] = txt
                     remaining_all_ids.discard(cid)
-                    remaining_per_part[p_idx].discard(cid)
-            if not remaining_per_part[p_idx] and not part_events[p_idx].is_set():
-                part_events[p_idx].set()
-                done_parts += 1
+                    remaining_per_batch[b_idx].discard(cid)
+            if not remaining_per_batch[b_idx] and not batch_events[b_idx].is_set():
+                batch_events[b_idx].set()
+                done_batches += 1
                 if on_progress:
-                    on_progress(done_parts, num_parts)
+                    on_progress(done_batches, num_batches)
 
     primary_cfg = deps["get_primary_ai_config"]() if "get_primary_ai_config" in deps else None
     p_base = (primary_cfg or {}).get("base_url", "").strip()
     p_model = (primary_cfg or {}).get("model", "").strip()
     p_keys = [k.strip() for k in ((primary_cfg or {}).get("keys") or []) if (k or "").strip()]
+    clean_gemini = [k.strip() for k in (gemini_keys or []) if (k or "").strip()]
     fallback_ai = deps["call_universal_ai"]
+
+    async def _translate_via_backup(b_idx: int, todo_items: List[Dict[str, Any]]) -> Dict[int, str]:
+        """Direct Gemini 2.5 Flash Structured JSON ကို Backup အဖြစ် အရင်ခေါ်ပြီး မရမှသာ Universal AI ဆင်းမည်"""
+        prev_ctx = batch_context_map.get(b_idx, [])
+        if clean_gemini:
+            try:
+                return await _call_direct_gemini_structured_batch(todo_items, prev_ctx, settings, clean_gemini)
+            except Exception as ge:
+                print(f"[Gemini Backup Retry Warn] Batch {b_idx + 1}: {str(ge)[:130]} -> Universal AI Fallback")
+        return await translate_items_with_openai_caller(todo_items, prev_ctx, settings, fallback_ai, translated_map)
 
     if p_base and p_model and p_keys:
         active_keys = p_keys[:3] if len(p_keys) >= 3 else p_keys
         alive_workers = len(active_keys)
-        print(f"[3-Part Cooperative Translation] {num_parts} ပိုင်းကို Key {len(active_keys)} ခုဖြင့် ပြိုင်တူ ဘာသာပြန်မည်")
+        print(f"[Fast Parallel Translation] {num_batches} Mini-Batches -> Primary Keys {len(active_keys)} ခု (Backup: Direct Gemini {len(clean_gemini)} Keys)")
 
-        async def _key_worker(w_idx: int, api_key: str):
+        async def _primary_worker(w_idx: int, api_key: str):
             nonlocal alive_workers
-            label = f"TransKey#{w_idx + 1}"
+            label = f"PrimaryKey#{w_idx + 1}"
             consec_fails = 0
             if w_idx > 0:
-                await asyncio.sleep(w_idx * 0.5)
+                await asyncio.sleep(w_idx * 0.4)
 
-            async def _pinned_caller(messages: List[Dict[str, str]], temperature: float = 0.35) -> str:
+            async def _pinned_caller(messages: List[Dict[str, str]], temperature: float = 0.3) -> str:
                 return await _call_single_key_openai_api(label, p_base, p_model, api_key, messages, temperature)
 
             while remaining_all_ids:
                 try:
-                    p_idx, items, attempts = await asyncio.wait_for(work_queue.get(), timeout=0.8)
+                    b_idx, items, attempts = await asyncio.wait_for(work_queue.get(), timeout=0.6)
                 except asyncio.TimeoutError:
                     continue
 
@@ -783,114 +1011,97 @@ async def run_3part_cooperative_translator(
                     work_queue.task_done()
                     continue
 
-                if attempts >= 4:
-                    # ၄ ကြိမ်စမ်းမရပါက Universal Fallback သို့ လွှဲပြီး ကျန် ID ရှိပါက မူရင်းစာသားဖြင့် ဖြည့်ပိတ်မည်
+                # Primary ၂ ကြိမ် မရတာနဲ့ အချိန်မဖြုန်းဘဲ Direct Gemini Backup ဆီ ချက်ချင်းလွှဲမည်
+                if attempts >= 2:
                     try:
-                        res = await translate_items_batch(todo_items, settings, fallback_ai, translated_map)
-                        for it in todo_items:
-                            if it["id"] not in res and it["id"] not in translated_map:
-                                res[it["id"]] = it["text"]
-                        await _record_results(p_idx, res)
+                        res = await _translate_via_backup(b_idx, todo_items)
+                        await _record_results(b_idx, res)
+                        leftover = [it for it in todo_items if it["id"] in remaining_all_ids]
+                        if leftover:
+                            # Backup မှာ ID အချို့ကျန်ခဲ့ပါက တစ်ခေါက်ထပ်ဖြည့်ပြီး နောက်ဆုံးကျန်ပါက မူရင်းစာဖြင့် ပိတ်မည်
+                            try:
+                                res2 = await _translate_via_backup(b_idx, leftover)
+                                await _record_results(b_idx, res2)
+                            except Exception:
+                                pass
+                            still_left = [it for it in leftover if it["id"] in remaining_all_ids]
+                            if still_left:
+                                await _record_results(b_idx, {it["id"]: it["text"] for it in still_left})
                     finally:
                         work_queue.task_done()
                     continue
 
                 try:
-                    res = await translate_items_batch(todo_items, settings, _pinned_caller, translated_map)
+                    res = await translate_items_with_openai_caller(
+                        todo_items, batch_context_map.get(b_idx, []), settings, _pinned_caller, translated_map
+                    )
                     consec_fails = 0
-                    await _record_results(p_idx, res)
+                    await _record_results(b_idx, res)
                     leftover = [it for it in todo_items if it["id"] in remaining_all_ids]
                     if leftover:
-                        await work_queue.put((p_idx, leftover, attempts + 1))
+                        await work_queue.put((b_idx, leftover, attempts + 1))
                     else:
-                        print(f"[{label} OK] Part {p_idx + 1}/{num_parts} ({len(todo_items)} lines) ပြီး")
+                        print(f"[{label} OK] Batch {b_idx + 1}/{num_batches} ({len(todo_items)} lines)")
                     work_queue.task_done()
                 except Exception as exc:
                     consec_fails += 1
                     err_s = str(exc)
                     low_e = err_s.lower()
                     leftover = [it for it in todo_items if it["id"] in remaining_all_ids]
-
-                    # Error တက်သွားသောအပိုင်းကို ကျန် Key ၂ ခုလုံး ဝိုင်းကူခွဲဝေပြန်နိုင်အောင် ၂ ပိုင်းထပ်ခွဲထည့်မည်
                     if leftover:
-                        if len(leftover) >= 4 and alive_workers >= 2:
-                            mid = len(leftover) // 2
-                            await work_queue.put((p_idx, leftover[:mid], attempts + 1))
-                            await work_queue.put((p_idx, leftover[mid:], attempts + 1))
-                            print(f"[{label} Error -> ကျန် Key များ ၂ ပိုင်းခွဲဝေကူပြန်မည်] Part {p_idx + 1}: {err_s[:100]}")
-                        else:
-                            await work_queue.put((p_idx, leftover, attempts + 1))
-                            print(f"[{label} Error -> ကျန် Key ထံ လွှဲပေးသည်] Part {p_idx + 1}: {err_s[:100]}")
+                        await work_queue.put((b_idx, leftover, attempts + 1))
+                        print(f"[{label} Fail -> Backup/Other Key] Batch {b_idx + 1}: {err_s[:100]}")
                     work_queue.task_done()
 
-                    if "http 401" in low_e or "http 403" in low_e or consec_fails >= 3:
+                    if "http 401" in low_e or "http 403" in low_e or consec_fails >= 2:
                         alive_workers = max(0, alive_workers - 1)
-                        print(f"[{label} Disabled] ကျန် {alive_workers} Keys က ဆက်လုပ်မည်")
+                        print(f"[{label} Disabled] ကျန် Primary Workers: {alive_workers} (ကျန်အပိုင်းများ Direct Gemini Backup ဆီ ဆင်းမည်)")
                         break
                     elif "http 429" in low_e:
-                        await asyncio.sleep(10.0)
+                        await asyncio.sleep(6.0)
                     else:
-                        await asyncio.sleep(3.0)
+                        await asyncio.sleep(1.5)
 
-        await asyncio.gather(*(_key_worker(i, k) for i, k in enumerate(active_keys)))
-    else:
-        print(f"[3-Part Translation] {num_parts} ပိုင်းကို Worker 3 ခုဖြင့် ပြိုင်တူ ဘာသာပြန်မည်")
+        await asyncio.gather(*(_primary_worker(i, k) for i, k in enumerate(active_keys)))
 
-        async def _univ_worker(w_idx: int):
-            if w_idx > 0:
-                await asyncio.sleep(w_idx * 0.5)
-            while remaining_all_ids:
-                try:
-                    p_idx, items, attempts = await asyncio.wait_for(work_queue.get(), timeout=0.8)
-                except asyncio.TimeoutError:
-                    continue
-                todo_items = [it for it in items if it["id"] in remaining_all_ids]
-                if not todo_items:
-                    work_queue.task_done()
-                    continue
-                try:
-                    res = await translate_items_batch(todo_items, settings, fallback_ai, translated_map)
-                    await _record_results(p_idx, res)
-                    leftover = [it for it in todo_items if it["id"] in remaining_all_ids]
-                    if leftover:
-                        if attempts < 3:
-                            mid = max(1, len(leftover) // 2)
-                            await work_queue.put((p_idx, leftover[:mid], attempts + 1))
-                            if leftover[mid:]:
-                                await work_queue.put((p_idx, leftover[mid:], attempts + 1))
-                        else:
-                            await _record_results(p_idx, {it["id"]: it["text"] for it in leftover})
-                    work_queue.task_done()
-                except Exception:
-                    work_queue.task_done()
-                    if attempts < 2 and len(todo_items) >= 4:
-                        mid = len(todo_items) // 2
-                        await work_queue.put((p_idx, todo_items[:mid], attempts + 1))
-                        await work_queue.put((p_idx, todo_items[mid:], attempts + 1))
-                        await asyncio.sleep(2.5)
-                    elif attempts < 2:
-                        await work_queue.put((p_idx, todo_items, attempts + 1))
-                        await asyncio.sleep(2.5)
-                    else:
-                        raise
-
-        await asyncio.gather(*(_univ_worker(i) for i in range(min(3, num_parts))))
-
-    # Key ၃ ခုလုံး Disable ဖြစ်ပြီး ကျန်နေသော ID များရှိပါက Universal Fallback ဖြင့် အပြီးသတ်မည်
+    # Primary Key အားလုံး Disable ဖြစ်သွားလျှင် သို့မဟုတ် မထည့်ထားလျှင် Direct Gemini Backup Workers ၃ ခု ပြိုင်တူ အပြီးသတ်ပေးမည်
     if remaining_all_ids:
-        print(f"[3-Part Fallback] ကျန် {len(remaining_all_ids)} lines ကို Secondary/Fallback ဖြင့် ဆက်လုပ်မည်")
-        by_part: Dict[int, List[Dict[str, Any]]] = {}
+        backup_workers = min(3, max(1, len(clean_gemini) or 1), num_batches)
+        print(f"[Direct Gemini Backup Pool] ကျန် {len(remaining_all_ids)} lines ကို Worker {backup_workers} ခုဖြင့် ပြိုင်တူ ဘာသာပြန်မည်")
+
+        backup_queue: asyncio.Queue = asyncio.Queue()
+        by_batch: Dict[int, List[Dict[str, Any]]] = {}
         for cid in sorted(list(remaining_all_ids)):
-            p_idx, it = all_items_by_id[cid]
-            by_part.setdefault(p_idx, []).append(it)
-        for p_idx, rem_items in by_part.items():
-            res = await translate_items_batch(rem_items, settings, fallback_ai, translated_map)
-            for it in rem_items:
-                if it["id"] not in res and it["id"] not in translated_map:
-                    res[it["id"]] = it["text"]
-            await _record_results(p_idx, res)
-            if not part_events[p_idx].is_set():
-                part_events[p_idx].set()
+            b_idx, it = all_items_by_id[cid]
+            by_batch.setdefault(b_idx, []).append(it)
+        for b_idx in sorted(by_batch.keys()):
+            await backup_queue.put((b_idx, by_batch[b_idx]))
+
+        async def _backup_worker(w_idx: int):
+            if w_idx > 0:
+                await asyncio.sleep(w_idx * 0.3)
+            while not backup_queue.empty():
+                try:
+                    b_idx, rem_items = backup_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                try:
+                    res = await _translate_via_backup(b_idx, rem_items)
+                    await _record_results(b_idx, res)
+                    still_left = [it for it in rem_items if it["id"] in remaining_all_ids]
+                    if still_left:
+                        try:
+                            res2 = await _translate_via_backup(b_idx, still_left)
+                            await _record_results(b_idx, res2)
+                        except Exception:
+                            pass
+                        final_left = [it for it in still_left if it["id"] in remaining_all_ids]
+                        if final_left:
+                            await _record_results(b_idx, {it["id"]: it["text"] for it in final_left})
+                finally:
+                    backup_queue.task_done()
+
+        await asyncio.gather(*(_backup_worker(i) for i in range(backup_workers)))
 
 
 async def init_online_instabox_workers(
@@ -1078,7 +1289,7 @@ async def process_mingala_server_job(
         groq_keys = deps["get_groq_keys"]()
         gemini_keys = deps["get_gemini_keys"]() if "get_gemini_keys" in deps else []
 
-        # ၂။ တစ်ပုဒ်လုံး ၃ ပိုင်းတိတိခွဲ၍ Groq Random + Failover Transcribe
+        # ၂။ တစ်ပုဒ်လုံး ၃ ပိုင်းခွဲ၍ Groq Random + Failover Transcribe
         if needs_transcript:
             update_job({"stage_text": "တစ်ပုဒ်လုံး ၃ ပိုင်းခွဲပြီး Groq Keys ၃ ခုဖြင့် Transcribe ထုတ်နေသည်..."})
             chunks = await transcribe_video_3parts_groq(input_path, total_dur, chunks_dir, groq_keys, gemini_keys)
@@ -1086,15 +1297,15 @@ async def process_mingala_server_job(
             chunks = await detect_speech_and_silent_chunks(str(input_path), target_len=10.0)
 
         total_chunks = len(chunks)
-        video_parts = split_chunks_into_3_parts(chunks)
-        num_parts = len(video_parts)
+        trans_batches = split_chunks_into_fast_batches(chunks, max_speech_per_batch=15)
+        num_batches = len(trans_batches)
 
         update_job({
             "status": "processing",
             "total_chunks": total_chunks,
             "completed_chunks": 0,
             "active_slots": 0,
-            "stage_text": f"Script ကို {num_parts} ပိုင်းခွဲ၍ API Key ၃ ခုဖြင့် ပြိုင်တူဘာသာပြန်နေသည်...",
+            "stage_text": f"Mini-Batch {num_batches} တွဲကို ပြိုင်တူဘာသာပြန်နေသည် (Direct Gemini Backup Ready)...",
         })
 
         voice_id = settings.get("recap_voice", "aung_thu")
@@ -1197,37 +1408,37 @@ async def process_mingala_server_job(
                         active_count -= 1
                         update_job({"active_slots": active_count})
 
-        # ၃။ တစ်ပုဒ်လုံး ၃ ပိုင်းခွဲ Cooperative Translation စတင်လွှတ်မည်
+        # ၃။ Fast Parallel Translation (Primary 3 Keys -> Direct Gemini 2.5 Flash Structured Backup)
         translated_map: Dict[int, str] = {}
-        part_events: List[asyncio.Event] = [asyncio.Event() for _ in range(num_parts)]
+        batch_events: List[asyncio.Event] = [asyncio.Event() for _ in range(num_batches)]
         translator_error: Optional[Exception] = None
 
         if needs_transcript:
-            def _on_trans_progress(done_p: int, tot_p: int):
+            def _on_trans_progress(done_b: int, tot_b: int):
                 nonlocal producer_note
-                producer_note = f"3-Part ဘာသာပြန် {done_p}/{tot_p} ပိုင်း ပြီး"
+                producer_note = f"ဘာသာပြန် {done_b}/{tot_b} အတွဲ ပြီး"
                 update_job({"stage_text": build_stage_text()})
 
             async def _translator_supervisor():
                 nonlocal translator_error
                 try:
-                    await run_3part_cooperative_translator(
-                        video_parts, settings, deps, translated_map, part_events, on_progress=_on_trans_progress
+                    await run_fast_parallel_translator(
+                        trans_batches, settings, deps, gemini_keys, translated_map, batch_events, on_progress=_on_trans_progress
                     )
                 except Exception as exc:
                     translator_error = exc
                 finally:
-                    for ev in part_events:
+                    for ev in batch_events:
                         ev.set()
 
             translator_task = asyncio.create_task(_translator_supervisor())
         else:
-            for ev in part_events:
+            for ev in batch_events:
                 ev.set()
 
-        # ၄။ Part 1 -> Part 2 -> Part 3 အစဉ်အတိုင်း TTS + wm_t0 တွက်ပြီး Instabox တန်း Render
+        # ၄။ Rolling Consumer: Batch 1 ပြီးတာနဲ့ စက္ကန့်ပိုင်းအတွင်း TTS + wm_t0 တွက်ပြီး Instabox တန်း Render
         cum_t = 0.0
-        for p_idx, p_chunks in enumerate(video_parts):
+        for b_idx, b_chunks in enumerate(trans_batches):
             for rt in render_tasks:
                 if rt.done() and not rt.cancelled():
                     exc_early = rt.exception()
@@ -1235,19 +1446,21 @@ async def process_mingala_server_job(
                         raise exc_early
 
             if needs_transcript:
-                await part_events[p_idx].wait()
+                await batch_events[b_idx].wait()
                 if translator_error is not None:
                     raise translator_error
-                for item in p_chunks:
-                    item["translated_text"] = translated_map.get(int(item["index"]), "")
+                for item in b_chunks:
+                    dur_i = max(0.5, float(item["end"]) - float(item["start"]))
+                    raw_t = translated_map.get(int(item["index"]), "")
+                    item["translated_text"] = _sanitize_tts_text(item.get("src_text", ""), raw_t, dur_sec=dur_i)
 
                 if tool == "recap":
                     async with progress_lock:
-                        producer_note = f"Part {p_idx + 1}/{num_parts} အသံသွင်းနေသည်..."
+                        producer_note = f"Batch {b_idx + 1}/{num_batches} အသံသွင်းနေသည်..."
                         update_job({"stage_text": build_stage_text()})
 
                     if recap_engine == "gemini" and gemini_keys:
-                        for sub_g in group_chunks_by_window(p_chunks, window_sec=60.0):
+                        for sub_g in group_chunks_by_window(b_chunks, window_sec=60.0):
                             part_tts = await synthesize_1min_batch_studio_tts(
                                 sub_g, voice_id, gemini_keys, chunks_dir, speed_mult=voice_speed
                             )
@@ -1264,7 +1477,7 @@ async def process_mingala_server_job(
                             if out_p.exists() and out_p.stat().st_size > 100:
                                 tts_paths_map[c_idx] = out_p
 
-                        await asyncio.gather(*(single_voice_task(c) for c in p_chunks))
+                        await asyncio.gather(*(single_voice_task(c) for c in b_chunks))
 
             async def _precalc_dur(c: Dict[str, Any]):
                 dur_c = max(0.35, round(c["end"] - c["start"], 3))
@@ -1276,8 +1489,8 @@ async def process_mingala_server_job(
                 else:
                     c["_target_dur"] = dur_c
 
-            await asyncio.gather(*(_precalc_dur(c) for c in p_chunks))
-            for c in p_chunks:
+            await asyncio.gather(*(_precalc_dur(c) for c in b_chunks))
+            for c in b_chunks:
                 c["_wm_t0"] = round(cum_t, 3)
                 cum_t += c["_target_dur"]
 
@@ -1293,11 +1506,11 @@ async def process_mingala_server_job(
                 render_sem = asyncio.Semaphore(node_capacity)
                 workers_ready = True
 
-            for c in p_chunks:
+            for c in b_chunks:
                 render_tasks.append(asyncio.create_task(handle_one_chunk(c)))
 
             async with progress_lock:
-                producer_note = f"Part {p_idx + 1}/{num_parts} Render လွှတ်ပြီး" if p_idx < num_parts - 1 else ""
+                producer_note = f"Batch {b_idx + 1}/{num_batches} Render လွှတ်ပြီး" if b_idx < num_batches - 1 else ""
                 update_job({"stage_text": build_stage_text()})
 
         try:
