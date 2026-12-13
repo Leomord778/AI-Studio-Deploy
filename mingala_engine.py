@@ -22,12 +22,28 @@ MAX_TOTAL_SLOTS = 6
 MAX_AUDIO_EXTRACT_CONCURRENT = 3
 MAX_DYNAMIC_KEY_WORKERS = 12      # Admin Panel Key အရေအတွက်အတိုင်း ၁၂ ခုအထိ Parallel ချဲ့မည်
 MAX_PARALLEL_TTS = 8              # စကားတစ်ကြောင်းချင်းစီအတွက် Streaming Parallel TTS (x8)
-TRANSLATION_PAGE_SIZE = 12        # တစ်ခါပို့ ၁၂ ကြောင်း (LLM Loop & Attention Drift ကာကွယ်ရန်)
+TRANSLATION_PAGE_SIZE = 12        # တစ်ခါပို့ ~၁၂ ကြောင်း (Balanced Split ဖြင့် အဆုံးပိုင်းမပြတ်စေရန်)
+PRIMARY_PAGE_MAX_TRIES = 3        # Error/Loop တက်သော Page ကို Primary Model ဖြင့် ၃ ကြိမ် အရင်ပြန် Try ပြီး မရမှ Gemini API သွားမည်
 NORMAL_VOICE_SPEED_MULT = 1.06    # Dubbing အတွက် သဘာဝကျသော Base Speed (အရမ်းစောပြီး တိတ်မသွားစေရန်)
 MIN_DUB_AUDIO_SPEED = 0.90        # မြန်မာအသံတိုနေပါက ပါးစပ်လှုပ်ချိန်နှင့်ညီအောင် 0.90x အထိ နည်းနည်းဆွဲဖြည့်မည်
 MAX_DUB_AUDIO_SPEED = 1.20        # မြန်မာအသံရှည်ပါက Video မနှေးခင် အသံကို 1.20x အထိ အရင်ညှိမည်
 MAX_VIDEO_SLOWDOWN = 1.28         # 1.20x ထက်ရှည်မှသာ ထိုစကားအပိုင်းလေးကို 0.78x အထိ ချောချောမွေ့မွေ့ နှေးမည်
 MAX_OVERFLOW_ATEMPO = 1.38        # အလွန်ရှည်သော စာကြောင်းရှားရှားပါးပါးအတွက် အသံအမြန်နှုန်းအမြင့်ဆုံး
+
+# မူရင်း English စာသားတွင် မပါဘဲ AI က မကြာခဏ မှားယွင်းထည့်တတ်သော မြို့/နေရာ Hallucination များ
+_HALLUCINATED_MM_PLACES = (
+    ("ရန်ကုန်", ("yangon", "rangoon", "myanmar", "burma")),
+    ("မန္တလေး", ("mandalay",)),
+    ("နေပြည်တော်", ("naypyidaw", "naypyitaw")),
+)
+
+# ပုံမှန်မြန်မာစကားပြောတွင် စာကြောင်းတိုင်းပါလေ့ရှိသော Grammar အဆုံးသတ်များ (Loop ဟု မှားမဖမ်းစေရန်)
+_COMMON_MM_GRAMMAR_STEMS = (
+    "သွားတယ်", "လိုက်တယ်", "နေတယ်", "ဖြစ်သွား", "ဖြစ်နေ", "ကြတယ်", "ပါတယ်",
+    "မဟုတ်ဘူး", "အဲ့ဒါကြောင့်", "ဒါပေမဲ့", "ပြောလိုက်", "လုပ်လိုက်", "တစ်ယောက်",
+    "အတွက်", "ကြောင့်", "ပြီးတော့", "တော့တယ်", "လို့ရတယ်", "နိုင်သွား", "ဖြစ်လာ",
+    "မရှိတော့", "ပေးလိုက်", "တယ်ပေါ့", "သွားပြီ", "လာတယ်", "နေတာ", "တော့ဘူး",
+)
 
 
 def compute_smart_5min_block_count(total_dur: float) -> int:
@@ -41,6 +57,25 @@ def compute_smart_5min_block_count(total_dur: float) -> int:
     if total_dur <= (BLOCK_DURATION_SEC + BLOCK_GRACE_SEC):
         return 1
     return max(1, math.ceil((total_dur - BLOCK_GRACE_SEC) / BLOCK_DURATION_SEC))
+
+
+def _split_balanced_pages(items: List[Dict[str, Any]], max_size: int = TRANSLATION_PAGE_SIZE) -> List[List[Dict[str, Any]]]:
+    """အဆုံးပိုင်းတွင် ၃-၄ ကြောင်းတည်း ပြတ်မကျန်စေရန် Page များကို ညီတူမျှတူ ခွဲပေးခြင်း (ဥပမာ 16 -> 8+8)"""
+    n = len(items)
+    if n == 0:
+        return []
+    if n <= max_size + 2:
+        return [items]
+    num_pages = math.ceil(n / max_size)
+    base = n // num_pages
+    rem = n % num_pages
+    pages: List[List[Dict[str, Any]]] = []
+    idx = 0
+    for p in range(num_pages):
+        sz = base + (1 if p < rem else 0)
+        pages.append(items[idx:idx + sz])
+        idx += sz
+    return pages
 
 
 class SmartAudioKeyPool:
@@ -203,11 +238,7 @@ def extract_word_timed_utterances(
     block_start: float,
     block_end: float,
 ) -> List[Dict[str, Any]]:
-    """
-    True-Dubbing Word-Level Utterance Splitter:
-    - ပထမစကားလုံးထဲ SFX/Silence (ဥပမာ 00:00 ရေသံ) ဝင်ပူးပါက Leading Silence Clamp ဖြင့် ဖြတ်ထုတ်မည်။
-    - 0.22s အထက် Pause တိုင်းနှင့် ပုဒ်ဖြတ်တိုင်းတွင် ခွဲထုတ်ပြီး Max 3.8s ကန့်သတ်ထား၍ လူ ၂ ယောက်စကား လုံးဝမပူးစေရ။
-    """
+    """True-Dubbing Word-Level Utterance Splitter"""
     raw_words = payload.get("words") or []
     if isinstance(raw_words, list) and raw_words:
         cleaned_words = []
@@ -217,7 +248,6 @@ def extract_word_timed_utterances(
                 continue
             s = max(block_start, min(block_end, block_start + float(w.get("start", 0.0))))
             e = max(s + 0.04, min(block_end, block_start + float(w.get("end", s))))
-            # စကားလုံးတစ်လုံးတည်း 0.85s ထက်ရှည်နေပါက Whisper က ရှေ့က Silence/SFX ကို ဆွဲထည့်မိခြင်းဖြစ်၍ ဖြတ်ချမည်
             if (e - s) > 0.85 and len(txt) <= 12:
                 s = max(block_start, round(e - 0.45, 3))
             cleaned_words.append({"start": s, "end": e, "word": txt})
@@ -260,7 +290,6 @@ def extract_word_timed_utterances(
             if utterances:
                 return _filter_stt_hallucinations(utterances)
 
-    # Word timestamps မပါလာပါက Segment timestamps ကို စာကြောင်းခွဲ၍ Proportional Split လုပ်မည်
     out_segs: List[Dict[str, Any]] = []
     for seg in (payload.get("segments") or []):
         if float(seg.get("no_speech_prob", 0.0)) > 0.80:
@@ -272,7 +301,6 @@ def extract_word_timed_utterances(
         e_abs = max(s_abs + 0.16, min(block_end, block_start + float(seg.get("end", s_abs))))
         seg_dur = e_abs - s_abs
 
-        # 4s ထက်ရှည်သော Segment များကို ပုဒ်ဖြတ်အလိုက် အချိုးကျခွဲပေးမည်
         if seg_dur > 4.0:
             clauses = [c.strip() for c in re.split(r"(?<=[.!?။。！？,，、])\s*", txt) if c.strip()]
             if len(clauses) >= 2:
@@ -407,10 +435,7 @@ def pack_block_into_render_chunks(
     block_end: float,
     target_chunk_sec: float = 10.0,
 ) -> List[Dict[str, Any]]:
-    """
-    စကားတစ်ကြောင်းချင်းစီ (Speech) နှင့် 0.10s အထက် Pause များ (Silent) ကို
-    မူရင်း Timestamp အတိအကျအတိုင်း ~၁၀ စက္ကန့် Render Chunks များထဲ စုထည့်ခြင်း
-    """
+    """စကားတစ်ကြောင်းချင်းစီ (Speech) နှင့် 0.10s အထက် Pause များ (Silent) ကို ~၁၀ စက္ကန့် Render Chunks များထဲ စုထည့်ခြင်း"""
     clean_utts = []
     for u in utterances:
         txt = re.sub(r"\s+", " ", (u.get("text") or "").strip())
@@ -534,10 +559,7 @@ async def transcribe_video_5min_blocks_groq(
     groq_keys: List[str],
     gemini_keys: Optional[List[str]] = None,
 ) -> tuple[List[List[Dict[str, Any]]], List[List[Dict[str, Any]]], int]:
-    """
-    Smart 5-Minute Parallel Groq Word-Level STT Pool:
-    - <=6m -> 1 Block | 7-11m -> 2 Blocks | 12-16m -> 3 Blocks (အညီအမျှ ခွဲ၍ Parallel လုပ်မည်)
-    """
+    """Smart 5-Minute Parallel Groq Word-Level STT Pool"""
     num_blocks = compute_smart_5min_block_count(total_dur)
     block_span = total_dur / num_blocks
 
@@ -839,6 +861,7 @@ def _build_translation_prompts(
     settings: Dict[str, Any],
     for_structured_json: bool = False,
     glossary_text: str = "",
+    retry_hint: str = "",
 ) -> tuple[str, str, float]:
     target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
     tool = settings.get("tool", "recap")
@@ -848,11 +871,11 @@ def _build_translation_prompts(
     if is_mm:
         style_block = (
             "STRICT SPOKEN MYANMAR DUBBING RULES:\n"
-            "- Write 100% natural, vivid spoken Burmese in Myanmar Unicode script (က-အ) like a real Myanmar voice actor dubbing a drama/movie.\n"
-            "- LIP-SYNC DURATION MATCH: Match the exact duration in seconds shown on each line (~5 to 6 Burmese syllables per second). Keep short lines punchy and concise so the dubbed voice matches the actor's mouth movement.\n"
+            "- Write 100% natural, accurate, vivid spoken Burmese in Myanmar Unicode script (က-အ) like a real Myanmar voice actor dubbing a video.\n"
+            "- ACCURATE MEANING FIRST: Translate everyday verbs and idioms faithfully (e.g., 'laughed at' -> လှောင်ရယ်ကြတယ်, 'banned' -> တားမြစ်လိုက်တယ်, 'rules' -> စည်းမျဉ်းတွေ, 'smaller engine' -> ပိုသေးတဲ့ အင်ဂျင်). NEVER invent unrelated words or places like ရန်ကုန် or လက်ယာ.\n"
+            "- LIP-SYNC DURATION MATCH: Match the exact duration in seconds shown on each line (~5 to 6 Burmese syllables per second). Keep short lines punchy and concise.\n"
             "- Translate EVERY single line faithfully to its OWN input meaning. NEVER copy or repeat a previous line's translation onto another ID.\n"
-            "- Keep character names consistent across all lines (NEVER mistranslate names into random words).\n"
-            "- NEVER use Romanized Burmese and NEVER leave lines in English.\n"
+            "- NEVER use Romanized Burmese and NEVER leave lines in English (except proper acronyms like NASCAR, FBI, AI).\n"
             "- NEVER use literary/bookish Burmese words (NO သည်, ၏, ၌, ၍, သော, မှ, မည်, ဖြစ်သည်, လိမ့်မည်, သော်လည်း).\n"
             "- ALWAYS use natural colloquial endings/connectors (တယ်, နေတယ်, တာပါ, ပေါ့, လေ, မယ်, သွားပြီ, လိုက်တယ်, က, မှာ, နဲ့, ဒါပေမဲ့, အဲ့ဒါကြောင့်).\n"
             "- NEVER repeat the same phrase twice inside a line or across multiple lines.\n\n"
@@ -890,6 +913,13 @@ def _build_translation_prompts(
         else ""
     )
 
+    retry_block = (
+        f"\nCRITICAL CORRECTION FOR THIS RETRY:\n{retry_hint}\n"
+        "Re-translate every listed line fresh from scratch, strictly matching its exact input meaning with ZERO repetition or hallucinated words.\n"
+        if retry_hint
+        else ""
+    )
+
     if for_structured_json:
         fmt_block = (
             "Return ONLY a JSON array of objects with exact keys 'id' (integer) and 'text' (string). "
@@ -903,7 +933,7 @@ def _build_translation_prompts(
             "Keep EVERY [ID] number identical to input. Do NOT translate the PREVIOUS CONTEXT lines."
         )
 
-    sys_p = f"{role_line}\n\n{style_block}{glossary_block}\n{fmt_block}"
+    sys_p = f"{role_line}\n\n{style_block}{glossary_block}{retry_block}\n{fmt_block}"
 
     lines = []
     if prev_context:
@@ -916,12 +946,22 @@ def _build_translation_prompts(
         dur_s = round(float(it.get("dur", 2.5)), 1)
         lines.append(f"[{it['id']} | {dur_s}s] {it['text']}")
 
-    temp = 0.30 if mode == "own" else 0.18
+    temp = 0.25 if mode == "own" else 0.15
     return sys_p, "\n".join(lines), temp
 
 
 def _normalize_for_dup(text: str) -> str:
     return re.sub(r"[\s။၊,.!?\"'()\[\]—–-]+", "", (text or "").strip().lower())
+
+
+def _has_unprompted_mm_hallucination(src_text: str, trans_text: str) -> Optional[str]:
+    """English မူရင်းတွင် မပါဘဲ မြန်မာစာထဲ ရန်ကုန်/မန္တလေး စသဖြင့် မှားယွင်းထည့်မိခြင်း စစ်ဆေးခြင်း"""
+    low_src = (src_text or "").lower()
+    for bad_mm, allowed_src_words in _HALLUCINATED_MM_PLACES:
+        if bad_mm in (trans_text or ""):
+            if not any(w in low_src for w in allowed_src_words):
+                return bad_mm
+    return None
 
 
 def _is_corrupted_translation(
@@ -937,6 +977,9 @@ def _is_corrupted_translation(
     src_len = max(12, len((src_text or "").strip()))
     max_allowed = max(200, int(src_len * 4.2), int(max(3.0, dur_sec) * 26))
     if len(t) > max_allowed:
+        return True
+
+    if _is_burmese_target(target_lang) and _has_unprompted_mm_hallucination(src_text, t):
         return True
 
     compact = _normalize_for_dup(t)
@@ -964,10 +1007,19 @@ def _validate_translation_batch(
     raw_parsed: Dict[int, str],
     todo: List[Dict[str, Any]],
     target_lang: str,
+    glossary_text: str = "",
 ) -> tuple[Dict[int, str], int, str]:
-    """Single-Line Guard + Cross-Line Batch Loop Guard"""
+    """Single-Line Guard + Poisoned Page Hallucination Guard + Short/Medium Stem Cross-Line Loop Guard"""
     src_by_id = {it["id"]: it["text"] for it in todo}
     dur_by_id = {it["id"]: float(it.get("dur", 10.0)) for it in todo}
+    is_mm = _is_burmese_target(target_lang)
+
+    if is_mm:
+        for cid, txt in raw_parsed.items():
+            bad_place = _has_unprompted_mm_hallucination(src_by_id.get(cid, ""), txt)
+            if bad_place:
+                print(f"[Poisoned Page Guard Rejected] ID [{cid}] hallucinated '{bad_place}'")
+                return {}, len(todo), f"POISONED_HALLUCINATION({bad_place})"
 
     line_valid: Dict[int, str] = {}
     bad_count = 0
@@ -995,23 +1047,47 @@ def _validate_translation_batch(
             if len(distinct_srcs) >= 2:
                 dup_bad_ids.update(cids)
 
-    if len(line_valid) >= 4:
-        gram_line_hits: Counter = Counter()
-        for cid, txt in line_valid.items():
-            nv = _normalize_for_dup(txt)
-            if len(nv) < 12:
-                continue
-            seen_in_line = set()
-            for i in range(0, len(nv) - 11, 4):
-                seen_in_line.add(nv[i:i + 12])
-            for g in seen_in_line:
-                gram_line_hits[g] += 1
+    if is_mm and len(line_valid) >= 3:
+        glossary_mm = "".join(re.findall(r"[\u1000-\u109F]+", glossary_text or ""))
 
-        max_shared = gram_line_hits.most_common(1)[0][1] if gram_line_hits else 0
-        if max_shared >= 3 and max_shared >= max(3, int(len(line_valid) * 0.35)):
-            top_g = gram_line_hits.most_common(1)[0][0]
-            print(f"[Batch Loop Guard Rejected] Shared phrase '{top_g}' appeared in {max_shared}/{len(line_valid)} lines!")
-            return {}, len(todo), f"BATCH_LOOP_SHARED_PHRASE({max_shared}/{len(line_valid)})"
+        def _is_exempt_stem(stem: str) -> bool:
+            if glossary_mm and stem in glossary_mm:
+                return True
+            return any((g in stem) or (stem in g) for g in _COMMON_MM_GRAMMAR_STEMS)
+
+        gram8_line_hits: Counter = Counter()
+        gram5_line_hits: Counter = Counter()
+        gram5_total_hits: Counter = Counter()
+
+        for cid, txt in line_valid.items():
+            mm_only = "".join(re.findall(r"[\u1000-\u109F]+", txt))
+            if len(mm_only) >= 8:
+                seen8 = {mm_only[i:i + 8] for i in range(0, len(mm_only) - 7)}
+                for g in seen8:
+                    if not _is_exempt_stem(g):
+                        gram8_line_hits[g] += 1
+            if len(mm_only) >= 5:
+                seen5 = set()
+                for i in range(0, len(mm_only) - 4):
+                    g5 = mm_only[i:i + 5]
+                    if not _is_exempt_stem(g5):
+                        seen5.add(g5)
+                        gram5_total_hits[g5] += 1
+                for g5 in seen5:
+                    gram5_line_hits[g5] += 1
+
+        if gram8_line_hits:
+            top8, cnt8 = gram8_line_hits.most_common(1)[0]
+            if cnt8 >= 3 and cnt8 >= max(3, math.ceil(len(line_valid) * 0.45)):
+                print(f"[Batch Stem-8 Loop Rejected] '{top8}' appeared in {cnt8}/{len(line_valid)} lines")
+                return {}, len(todo), f"BATCH_STEM8_LOOP({top8}:{cnt8}/{len(line_valid)})"
+
+        if gram5_line_hits:
+            for g5, cnt5 in gram5_line_hits.most_common(5):
+                tot5 = gram5_total_hits[g5]
+                if cnt5 >= 3 and tot5 >= 4 and cnt5 >= max(3, math.ceil(len(line_valid) * 0.65)):
+                    print(f"[Batch Stem-5 Loop Rejected] '{g5}' appeared {tot5}x across {cnt5}/{len(line_valid)} lines")
+                    return {}, len(todo), f"BATCH_STEM5_LOOP({g5}:{tot5}x/{cnt5}/{len(line_valid)})"
 
     if dup_bad_ids:
         print(f"[Cross-Line Dup Guard Rejected] {len(dup_bad_ids)} duplicate lines across different source inputs")
@@ -1054,8 +1130,9 @@ async def _call_single_key_openai_api(
     model: str,
     api_key: str,
     messages: List[Dict[str, str]],
-    temperature: float = 0.22,
+    temperature: float = 0.20,
 ) -> str:
+    """မြန်မာ Unicode Token များ မပျက်စီးစေရန် frequency_penalty/presence_penalty လုံးဝမထည့်ဘဲ ခေါ်ဆိုခြင်း"""
     endpoint = _normalize_chat_endpoint(base_url).replace("chat.b.ai", "api.b.ai")
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -1064,19 +1141,14 @@ async def _call_single_key_openai_api(
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
         "Connection": "close",
     }
-    payload_with_penalties = {
+    payload = {
         "model": model,
         "messages": messages,
         "temperature": temperature,
-        "frequency_penalty": 0.35,
-        "presence_penalty": 0.20,
         "max_tokens": 2048,
     }
     async with httpx.AsyncClient(timeout=28.0, http1=True) as client:
-        resp = await client.post(endpoint, headers=headers, json=payload_with_penalties)
-        if resp.status_code == 400 and ("penalty" in (resp.text or "").lower()):
-            payload_plain = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": 2048}
-            resp = await client.post(endpoint, headers=headers, json=payload_plain)
+        resp = await client.post(endpoint, headers=headers, json=payload)
         if resp.status_code != 200:
             raise RuntimeError(f"{worker_label} HTTP {resp.status_code}: {resp.text[:160]}")
         content = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "")
@@ -1111,7 +1183,7 @@ async def _call_direct_gemini_structured_batch(
         "systemInstruction": {"parts": [{"text": sys_p}]},
         "contents": [{"parts": [{"text": user_msg}]}],
         "generationConfig": {
-            "temperature": min(0.22, temp),
+            "temperature": min(0.20, temp),
             "maxOutputTokens": 4096,
             "responseMimeType": "application/json",
             "responseSchema": {
@@ -1160,7 +1232,7 @@ async def _call_direct_gemini_structured_batch(
                             if cid in valid_ids and txt:
                                 raw_parsed[cid] = txt
 
-                    out, bad_cnt, reason = _validate_translation_batch(raw_parsed, items, target_lang)
+                    out, bad_cnt, reason = _validate_translation_batch(raw_parsed, items, target_lang, glossary_text=glossary_text)
                     if out:
                         print(f"[Gemini Backup OK] {model_name} Key {ktag} -> {len(out)}/{len(items)} lines (rejected={bad_cnt})")
                         return out
@@ -1198,6 +1270,8 @@ async def translate_items_with_openai_caller(
     ai_caller: Callable,
     existing_map: Dict[int, str],
     glossary_text: str = "",
+    retry_hint: str = "",
+    temp_override: Optional[float] = None,
 ) -> Dict[int, str]:
     todo = [it for it in items if it["id"] not in existing_map]
     if not todo:
@@ -1207,14 +1281,20 @@ async def translate_items_with_openai_caller(
     target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
 
     sys_p, user_msg, temp = _build_translation_prompts(
-        todo, prev_context, settings, for_structured_json=False, glossary_text=glossary_text
+        todo,
+        prev_context,
+        settings,
+        for_structured_json=False,
+        glossary_text=glossary_text,
+        retry_hint=retry_hint,
     )
+    use_temp = temp_override if temp_override is not None else temp
     raw_reply = await ai_caller(
         [{"role": "system", "content": sys_p}, {"role": "user", "content": user_msg}],
-        temperature=temp,
+        temperature=use_temp,
     )
     raw_parsed = _parse_id_line_reply(raw_reply, valid_ids)
-    parsed, bad_count, reason = _validate_translation_batch(raw_parsed, todo, target_lang)
+    parsed, bad_count, reason = _validate_translation_batch(raw_parsed, todo, target_lang, glossary_text=glossary_text)
     if not parsed:
         raise RuntimeError(f"QUALITY_REJECTED: {reason} (bad={bad_count})")
     return parsed
@@ -1232,9 +1312,8 @@ async def run_5min_block_parallel_translator(
 ):
     """
     Smart 5-Minute Parallel Translation Pool:
-    - <=6m -> 1 Key | 7-11m -> 2 Keys Parallel | 12-16m -> 3 Keys Parallel ...
-    - Key တစ်ခု Error တက်လျှင် ထို Block ကို Queue ထဲ ချက်ချင်းပြန်ထည့်ပြီး အရင်ဆုံးပြီးသည့် ကျန် Key က အစားဝင် ဘာသာပြန်ပေးမည်။
-    - ၁၂ ကြောင်း Page တစ်ခု ဘာသာပြန်ပြီးတိုင်း on_lines_translated ခေါ်၍ Parallel TTS ကို တန်းစတင်ပေးမည်။
+    - Error/Loop တက်သော အပိုင်းကို Primary Model ဖြင့် ၃ ကြိမ် အရင်ပြန် Try (Corrective Hint + 3rd-try Half-Split)
+    - ၃ ကြိမ်လုံး မရမှသာ Direct Gemini API Key ဆီ Fallback လွှဲပေးမည်
     """
     num_blocks = len(block_utterances)
     primary_cfg = deps["get_primary_ai_config"]() if "get_primary_ai_config" in deps else None
@@ -1328,7 +1407,7 @@ async def run_5min_block_parallel_translator(
                         pass
                 print(f"[Gemini Backup Warn] Block {b_idx + 1}: {type(ge).__name__}: {str(ge)[:120]} -> Universal Fallback")
 
-        async def _safe_univ(msgs: List[Dict[str, str]], temperature: float = 0.22) -> str:
+        async def _safe_univ(msgs: List[Dict[str, str]], temperature: float = 0.20) -> str:
             if fallback_supports_skip:
                 return await fallback_ai(msgs, temperature=temperature, skip_primary=True)
             return await fallback_ai(msgs, temperature=temperature)
@@ -1361,10 +1440,9 @@ async def run_5min_block_parallel_translator(
             await _commit_lines({it["id"]: it["text"] for it in final_left})
 
     async def _finish_block_via_backup(b_idx: int):
-        speech_items = block_speech_items[b_idx]
+        pages = _split_balanced_pages(block_speech_items[b_idx], TRANSLATION_PAGE_SIZE)
         prev_ctx = list(block_initial_ctx[b_idx])
-        for start_i in range(0, len(speech_items), TRANSLATION_PAGE_SIZE):
-            page = speech_items[start_i:start_i + TRANSLATION_PAGE_SIZE]
+        for page in pages:
             todo = [it for it in page if it["id"] not in translated_map]
             if todo:
                 try:
@@ -1384,7 +1462,7 @@ async def run_5min_block_parallel_translator(
         print(
             f"[Admin API Smart-5m Pool] {len(pending_blocks)} Blocks (~5m each) | "
             f"Model={p_model} | Primary Keys {len(unique_p_keys)} ခု -> Worker {num_primary_workers} ခု Parallel "
-            f"(Spare Keys: {len(spare_keys)}, Backup Gemini Keys: {len(clean_gemini)})"
+            f"(Page Retry={PRIMARY_PAGE_MAX_TRIES}x -> Fallback Gemini Keys: {len(clean_gemini)})"
         )
 
         async def _primary_key_worker(w_idx: int, initial_key: str):
@@ -1404,7 +1482,6 @@ async def run_5min_block_parallel_translator(
                     block_queue.task_done()
                     continue
 
-                # Primary Key များဖြင့် ၃ ကြိမ်စမ်းပြီး မအောင်မြင်မှသာ Backup ဆီ လွှဲမည်
                 if block_attempts.get(b_idx, 0) >= 3:
                     try:
                         await _finish_block_via_backup(b_idx)
@@ -1414,39 +1491,134 @@ async def run_5min_block_parallel_translator(
 
                 label = f"AdminKey#{key_num}"
 
-                async def _pinned_caller(messages: List[Dict[str, str]], temperature: float = 0.22) -> str:
+                async def _pinned_caller(messages: List[Dict[str, str]], temperature: float = 0.20) -> str:
                     return await _call_single_key_openai_api(label, p_base, p_model, cur_key, messages, temperature)
 
                 try:
-                    speech_items = block_speech_items[b_idx]
+                    pages = _split_balanced_pages(block_speech_items[b_idx], TRANSLATION_PAGE_SIZE)
                     prev_ctx = list(block_initial_ctx[b_idx])
-                    page_quality_rejects = 0
+                    consec_page_hard_fails = 0
 
-                    for start_i in range(0, len(speech_items), TRANSLATION_PAGE_SIZE):
-                        page = speech_items[start_i:start_i + TRANSLATION_PAGE_SIZE]
-                        todo = [it for it in page if it["id"] not in translated_map]
-                        if todo:
-                            try:
-                                res = await translate_items_with_openai_caller(
-                                    todo, prev_ctx, settings, _pinned_caller, translated_map, glossary_text=glossary_text
+                    for p_num, page in enumerate(pages, start=1):
+                        rem_todo = [it for it in page if it["id"] not in translated_map]
+                        if not rem_todo:
+                            prev_ctx = [it["text"] for it in page[-2:]]
+                            continue
+
+                        last_reason = ""
+                        hard_api_fail_tries = 0
+
+                        # Primary Model ဖြင့် အများဆုံး ၃ ကြိမ် အရင်ပြန် Try ပေးမည်
+                        for attempt in range(1, PRIMARY_PAGE_MAX_TRIES + 1):
+                            rem_todo = [it for it in page if it["id"] not in translated_map]
+                            if not rem_todo:
+                                break
+
+                            if attempt == 1:
+                                retry_hint = ""
+                                temp_ov = None
+                                sub_batches = [rem_todo]
+                            elif attempt == 2:
+                                retry_hint = (
+                                    f"Previous attempt failed ({last_reason or 'missing/corrupted lines'}). "
+                                    "Translate ONLY the listed IDs accurately with zero repetition or unrelated places."
                                 )
-                                await _commit_lines(res)
-                            except RuntimeError as q_err:
-                                if "QUALITY_REJECTED" in str(q_err):
-                                    page_quality_rejects += 1
-                                    print(
-                                        f"[{label} Loop/Quality Reject on Block {b_idx + 1} Page {start_i // TRANSLATION_PAGE_SIZE + 1}] "
-                                        f"{q_err} -> Direct Gemini Backup ဖြင့် ပြန်ပြန်မည်"
-                                    )
-                                    await _rescue_missing_lines(b_idx, todo, prev_ctx)
-                                    if page_quality_rejects >= 3:
-                                        raise
+                                temp_ov = 0.12
+                                sub_batches = [rem_todo]
+                            else:
+                                retry_hint = (
+                                    f"Final retry ({last_reason or 'quality issue'}). "
+                                    "Keep every single line concise, literal, natural spoken Burmese, and completely distinct."
+                                )
+                                temp_ov = 0.08
+                                # ၃ ကြိမ်မြောက်တွင် ကျန်စာကြောင်း ၄ ကြောင်းထက်များပါက ထက်ဝက်ခွဲပြီး Try ၍ Loop ဖြတ်မည်
+                                if len(rem_todo) > 4:
+                                    mid = len(rem_todo) // 2
+                                    sub_batches = [rem_todo[:mid], rem_todo[mid:]]
                                 else:
-                                    raise
+                                    sub_batches = [rem_todo]
 
-                            missing = [it for it in todo if it["id"] not in translated_map]
-                            if missing:
-                                await _rescue_missing_lines(b_idx, missing, prev_ctx)
+                            last_reason = ""
+                            for sub_idx, sb in enumerate(sub_batches):
+                                sb_todo = [it for it in sb if it["id"] not in translated_map]
+                                if not sb_todo:
+                                    continue
+                                sb_ctx = prev_ctx if sub_idx == 0 else [it["text"] for it in sub_batches[0][-2:]]
+                                try:
+                                    res = await translate_items_with_openai_caller(
+                                        sb_todo,
+                                        sb_ctx,
+                                        settings,
+                                        _pinned_caller,
+                                        translated_map,
+                                        glossary_text=glossary_text,
+                                        retry_hint=retry_hint,
+                                        temp_override=temp_ov,
+                                    )
+                                    await _commit_lines(res)
+                                    consec_page_hard_fails = 0
+                                except RuntimeError as q_err:
+                                    err_s = str(q_err)
+                                    low_q = err_s.lower()
+                                    if "http 401" in low_q or "http 403" in low_q:
+                                        raise
+                                    last_reason = err_s[:100]
+                                    if "quality_rejected" in low_q:
+                                        print(
+                                            f"[{label} Quality Retry {attempt}/{PRIMARY_PAGE_MAX_TRIES}] "
+                                            f"Block {b_idx + 1} Page {p_num}/{len(pages)}: {last_reason}"
+                                        )
+                                        if attempt < PRIMARY_PAGE_MAX_TRIES:
+                                            await asyncio.sleep(0.6)
+                                    else:
+                                        hard_api_fail_tries += 1
+                                        print(
+                                            f"[{label} API Retry {attempt}/{PRIMARY_PAGE_MAX_TRIES}] "
+                                            f"Block {b_idx + 1} Page {p_num}/{len(pages)}: {last_reason}"
+                                        )
+                                        if attempt < PRIMARY_PAGE_MAX_TRIES:
+                                            await asyncio.sleep(3.0 if "http 429" in low_q else 1.2)
+                                        break
+                                except Exception as net_err:
+                                    hard_api_fail_tries += 1
+                                    last_reason = f"{type(net_err).__name__}: {str(net_err)[:80]}"
+                                    print(
+                                        f"[{label} Net Retry {attempt}/{PRIMARY_PAGE_MAX_TRIES}] "
+                                        f"Block {b_idx + 1} Page {p_num}/{len(pages)}: {last_reason}"
+                                    )
+                                    if attempt < PRIMARY_PAGE_MAX_TRIES:
+                                        await asyncio.sleep(1.2)
+                                    break
+
+                            still_missing = [it for it in page if it["id"] not in translated_map]
+                            if not still_missing:
+                                if attempt > 1:
+                                    print(
+                                        f"[{label} Fixed on Retry {attempt}/{PRIMARY_PAGE_MAX_TRIES}] "
+                                        f"Block {b_idx + 1} Page {p_num}/{len(pages)} OK"
+                                    )
+                                break
+                            if not last_reason:
+                                last_reason = f"missing {len(still_missing)} lines"
+                                if attempt < PRIMARY_PAGE_MAX_TRIES:
+                                    print(
+                                        f"[{label} Missing-Line Retry {attempt}/{PRIMARY_PAGE_MAX_TRIES}] "
+                                        f"Block {b_idx + 1} Page {p_num}/{len(pages)} -> ကျန် {len(still_missing)} lines ကို Primary ဖြင့် ပြန် Try မည်"
+                                    )
+
+                        # ၃ ကြိမ်လုံး Primary ဖြင့် ပြန် Try ပြီး မရမှသာ Direct Gemini API Backup ဆီ လွှဲမည်
+                        missing = [it for it in page if it["id"] not in translated_map]
+                        if missing:
+                            if hard_api_fail_tries >= PRIMARY_PAGE_MAX_TRIES and len(missing) == len(page):
+                                consec_page_hard_fails += 1
+                                if consec_page_hard_fails >= 2:
+                                    raise RuntimeError(f"{label} API down on 2 consecutive pages: {last_reason}")
+                            print(
+                                f"[{label} Primary {PRIMARY_PAGE_MAX_TRIES}x Failed -> Gemini Fallback] "
+                                f"Block {b_idx + 1} Page {p_num}/{len(pages)} ({len(missing)} lines)"
+                            )
+                            await _rescue_missing_lines(b_idx, missing, prev_ctx)
+
                         prev_ctx = [it["text"] for it in page[-2:]]
 
                     consec_fails = 0
@@ -1457,12 +1629,11 @@ async def run_5min_block_parallel_translator(
                     err_s = f"{type(exc).__name__}: {exc}"
                     low_e = err_s.lower()
                     block_attempts[b_idx] = block_attempts.get(b_idx, 0) + 1
-                    # Error တက်သော Block ကို Queue ထဲ ချက်ချင်းပြန်ထည့်မည် -> အရင်ဆုံးပြီးသည့် ကျန် Key က အစားဝင် ဆွဲလုပ်မည်
                     await block_queue.put(b_idx)
                     block_queue.task_done()
-                    print(f"[{label} Error on Block {b_idx + 1}] {err_s[:110]} -> အရင်ဆုံးပြီးသည့် ကျန် Key က အစားဝင်မည်")
+                    print(f"[{label} Error on Block {b_idx + 1}] {err_s[:110]} -> အရင်ဆုံးပြီးသည့် ကျန် Key / Backup က အစားဝင်မည်")
 
-                    is_fatal = ("http 401" in low_e) or ("http 403" in low_e) or ("quality_rejected" in low_e) or (consec_fails >= 2)
+                    is_fatal = ("http 401" in low_e) or ("http 403" in low_e) or (consec_fails >= 2)
                     if is_fatal:
                         async with lock:
                             next_spare = spare_keys.pop(0) if spare_keys else None
@@ -1472,7 +1643,7 @@ async def run_5min_block_parallel_translator(
                             consec_fails = 0
                             print(f"[Spare Key Swap] AdminKey#{key_num} အစားဝင် ဆက်လုပ်မည်")
                         else:
-                            print(f"[{label} Disabled] အရင်ပြီးသည့် ကျန် Primary Key / Backup က ဆက်လုပ်မည်")
+                            print(f"[{label} Disabled] အရင်ပြီးသည့် ကျန် Primary Key / Direct Gemini Backup က ဆက်လုပ်မည်")
                             break
                     elif "http 429" in low_e:
                         await asyncio.sleep(6.0)
@@ -1675,7 +1846,6 @@ async def process_mingala_server_job(
         video_jobs_col.update_one({"job_id": job_id}, {"$set": fields})
 
     try:
-        # ၁။ Instabox စက်များ ကြိုနှိုး + ၂၅ စက္ကန့်တစ်ခါ Keep-Alive
         update_job({"status": "segmenting", "stage_text": "Word-Level Dubbing Timestamp နှင့် Cloud Nodes နှိုးနေသည်..."})
         workers_init_task = asyncio.create_task(
             init_online_instabox_workers(job_id, worker_urls, worker_secret, public_base, wake_attempts=3, wake_delay=3.5)
@@ -1707,7 +1877,6 @@ async def process_mingala_server_job(
         groq_keys = deps["get_groq_keys"]()
         gemini_keys = deps["get_gemini_keys"]() if "get_gemini_keys" in deps else []
 
-        # ၂။ Smart 5-Minute Parallel Word-Level Groq STT
         if needs_transcript:
             est_blocks = compute_smart_5min_block_count(total_dur)
             update_job({"stage_text": f"ဗီဒီယို {est_blocks} ပိုင်း (~၅ မိနစ်စီ) ခွဲ၍ Exact Word Timestamp ထုတ်နေသည်..."})
@@ -1809,7 +1978,6 @@ async def process_mingala_server_job(
                 update_job({"stage_text": build_stage_text()})
 
         def _trigger_streaming_parallel_tts(new_ids: List[int]):
-            """ဘာသာပြန်ပြီးသမျှ စကားတစ်ကြောင်းချင်းစီကို ၅ မိနစ် Block မစောင့်ဘဲ Parallel TTS ချက်ချင်းလွှတ်မည်"""
             if tool != "recap":
                 return
             for uid in new_ids:
@@ -1878,7 +2046,6 @@ async def process_mingala_server_job(
                         active_count -= 1
                         update_job({"active_slots": active_count})
 
-        # ၃။ Smart 5-Min Parallel Translator စတင်လွှတ်မည် (ဘာသာပြန်ပြီးတိုင်း Streaming Parallel TTS တန်းစမည်)
         translated_map: Dict[int, str] = {}
         block_events: List[asyncio.Event] = [asyncio.Event() for _ in range(num_blocks)]
         translator_error: Optional[Exception] = None
@@ -1913,7 +2080,6 @@ async def process_mingala_server_job(
             for ev in block_events:
                 ev.set()
 
-        # ၄။ Block အလိုက် ပြီးသမျှ Parallel TTS စောင့်ယူ -> Bidirectional True-Dubbing Sync Timeline -> Instabox Render
         cum_t = 0.0
         preserve_orig = bool(settings.get("preserve_original_audio", False))
 
@@ -1932,7 +2098,6 @@ async def process_mingala_server_job(
                 if translator_error is not None:
                     raise translator_error
 
-                # ကျန်နေသော စာကြောင်းများရှိပါက Text & TTS Task သေချာစစ်ဆေးပြီး အားလုံးပြီးသည်အထိ စောင့်မည်
                 missing_trigger_ids = []
                 for u in b_utts:
                     uid = int(u["utt_id"])
@@ -1949,7 +2114,6 @@ async def process_mingala_server_job(
                     if b_tts_tasks:
                         await asyncio.gather(*b_tts_tasks)
 
-            # ~၁၀ စက္ကန့် Render Chunk တစ်ခုချင်းစီအတွက် True-Dubbing Bidirectional Sync Timeline တွက်ချက်ခြင်း
             for rc in b_rchunks:
                 c_start = rc["start"]
                 timeline: List[Dict[str, Any]] = []
@@ -1976,7 +2140,6 @@ async def process_mingala_server_job(
                         mode = "tts"
 
                         if tts_d <= raw_d:
-                            # မြန်မာအသံက ပါးစပ်လှုပ်ချိန်ထက် တိုနေလျှင် 0.90x အထိ နည်းနည်းပြန်ဆွဲဖြည့်ပြီး Video 1.0x ထားမည်
                             target_d = raw_d
                             if tts_d < raw_d * 0.96:
                                 audio_speed = round(max(MIN_DUB_AUDIO_SPEED, tts_d / raw_d), 4)
@@ -1984,12 +2147,10 @@ async def process_mingala_server_job(
                                 audio_speed = 1.0
                             sub_dur = round(min(target_d, tts_d / audio_speed), 3)
                         elif tts_d <= raw_d * MAX_DUB_AUDIO_SPEED:
-                            # 1.20x အတွင်း ရှည်နေလျှင် Video လုံးဝမနှေးဘဲ (1.0x Original Speed) အသံကိုသာ ချောချောမွေ့မွေ့ ညှိမည်
                             target_d = raw_d
                             audio_speed = round(max(1.0, min(MAX_DUB_AUDIO_SPEED, tts_d / raw_d)), 4)
                             sub_dur = round(min(target_d, tts_d / audio_speed), 3)
                         else:
-                            # 1.20x ထက်ပိုရှည်မှသာ အသံ 1.20x + ထိုစကားအပိုင်း Video ကို 1.28x အထိ ညှိမည်
                             max_slow_d = round(raw_d * MAX_VIDEO_SLOWDOWN, 3)
                             needed_d_at_120 = round(tts_d / MAX_DUB_AUDIO_SPEED, 3)
                             if needed_d_at_120 <= max_slow_d:
@@ -2001,7 +2162,6 @@ async def process_mingala_server_job(
                                 audio_speed = round(max(MAX_DUB_AUDIO_SPEED, min(MAX_OVERFLOW_ATEMPO, tts_d / target_d)), 4)
                                 sub_dur = round(min(target_d, tts_d / audio_speed), 3)
                     else:
-                        # အသံတိတ် / Pause အပိုင်း -> Video 1.0x Normal Speed (Pause အတိအကျ ထိန်းထားမည်)
                         mode = "orig" if (preserve_orig and has_orig_audio) else "mute"
                         target_d = raw_d
                         audio_idx = None
