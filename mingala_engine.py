@@ -7,6 +7,7 @@ import random
 import re
 import shutil
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 import httpx
@@ -15,16 +16,35 @@ from mingala_voice import synthesize_mingala_voice
 
 APP_DIR = Path(__file__).resolve().parent
 
-BLOCK_DURATION_SEC = 600.0  # ၁၀ မိနစ် (600s) တစ်ပိုင်းစီ ခွဲလုပ်မည်
+BLOCK_DURATION_SEC = 300.0        # ၅ မိနစ် (300s) ဝန်းကျင်တိုင်း ၁ Block (Grace +60s -> 6m=1, 7-11m=2, 12-16m=3)
+BLOCK_GRACE_SEC = 60.0
 MAX_TOTAL_SLOTS = 6
-MAX_AUDIO_EXTRACT_CONCURRENT = 3  # Altare RAM မပြည့်စေရန် FFmpeg MP3 ခွဲထုတ်မှုကို ၃ ခုကန့်သတ်ထားမည်
-MAX_DYNAMIC_KEY_WORKERS = 12      # Admin Panel မှ Key များထပ်ထည့်ပါက ၁၂ ခုအထိ အလိုအလျောက် Parallel ချဲ့မည်
-MAX_PARALLEL_TTS = 8              # Timestamp တစ်ခုချင်းစီအတွက် Parallel TTS (Edge / Nara Mini)
-TRANSLATION_PAGE_SIZE = 20        # ၁၀ မိနစ် Block အတွင်း Loop မပတ်စေရန် တစ်ခါပို့ ၂၀ ကြောင်း
+MAX_AUDIO_EXTRACT_CONCURRENT = 3
+MAX_DYNAMIC_KEY_WORKERS = 12      # Admin Panel Key အရေအတွက်အတိုင်း ၁၂ ခုအထိ Parallel ချဲ့မည်
+MAX_PARALLEL_TTS = 8              # စကားတစ်ကြောင်းချင်းစီအတွက် Streaming Parallel TTS (x8)
+TRANSLATION_PAGE_SIZE = 12        # တစ်ခါပို့ ၁၂ ကြောင်း (LLM Loop & Attention Drift ကာကွယ်ရန်)
+NORMAL_VOICE_SPEED_MULT = 1.06    # Dubbing အတွက် သဘာဝကျသော Base Speed (အရမ်းစောပြီး တိတ်မသွားစေရန်)
+MIN_DUB_AUDIO_SPEED = 0.90        # မြန်မာအသံတိုနေပါက ပါးစပ်လှုပ်ချိန်နှင့်ညီအောင် 0.90x အထိ နည်းနည်းဆွဲဖြည့်မည်
+MAX_DUB_AUDIO_SPEED = 1.20        # မြန်မာအသံရှည်ပါက Video မနှေးခင် အသံကို 1.20x အထိ အရင်ညှိမည်
+MAX_VIDEO_SLOWDOWN = 1.28         # 1.20x ထက်ရှည်မှသာ ထိုစကားအပိုင်းလေးကို 0.78x အထိ ချောချောမွေ့မွေ့ နှေးမည်
+MAX_OVERFLOW_ATEMPO = 1.38        # အလွန်ရှည်သော စာကြောင်းရှားရှားပါးပါးအတွက် အသံအမြန်နှုန်းအမြင့်ဆုံး
+
+
+def compute_smart_5min_block_count(total_dur: float) -> int:
+    """
+    Smart 5-Minute Block Rule:
+    - <= 6 min (360s)  -> 1 Block (1 API Key)
+    - 6 - 11 min       -> 2 Blocks (2 API Keys Parallel)
+    - 11 - 16 min      -> 3 Blocks (3 API Keys Parallel)
+    - 16 - 21 min      -> 4 Blocks (4 API Keys Parallel) ...
+    """
+    if total_dur <= (BLOCK_DURATION_SEC + BLOCK_GRACE_SEC):
+        return 1
+    return max(1, math.ceil((total_dur - BLOCK_GRACE_SEC) / BLOCK_DURATION_SEC))
 
 
 class SmartAudioKeyPool:
-    """Groq Key များကို အားနေသည့် Key အလိုက် အလိုအလျောက် ခွဲဝေသုံးပြီး Error/429 တက်ပါက ကျန် Key များဖြင့် အစားဝင်မည့် Pool"""
+    """Groq Key များကို အားနေသည့် Key အလိုက် ခွဲဝေသုံးပြီး Error/429 တက်ပါက ကျန် Key များဖြင့် အစားဝင်မည့် Pool"""
 
     def __init__(self):
         self._lock = asyncio.Lock()
@@ -33,13 +53,7 @@ class SmartAudioKeyPool:
         self._dead_keys: set = set()
 
     async def acquire_key(self, raw_keys: List[str], exclude: set) -> Optional[str]:
-        clean_keys = []
-        seen = set()
-        for k in raw_keys:
-            ks = (k or "").strip()
-            if ks and ks not in seen:
-                seen.add(ks)
-                clean_keys.append(ks)
+        clean_keys = list(dict.fromkeys((k or "").strip() for k in raw_keys if (k or "").strip()))
         if not clean_keys:
             return None
 
@@ -119,58 +133,163 @@ async def get_media_info(path: str) -> Dict[str, Any]:
         return {}
 
 
-async def detect_speech_and_silent_chunks(video_path: str, target_len: float = 10.0) -> List[Dict[str, Any]]:
-    info = await get_media_info(video_path)
-    total_dur = float(info.get("format", {}).get("duration", 0))
-    if total_dur <= 0:
-        raise ValueError("Video duration ဖတ်မရပါ (ဖိုင်ပျက်နေနိုင်သည်)")
-
-    _, _, err = await run_cmd([
-        "ffmpeg", "-threads", "1", "-i", video_path,
-        "-vn", "-af", "silencedetect=noise=-32dB:d=0.65", "-f", "null", "-",
-    ])
-    silences = []
-    cur_start = None
-    for line in err.splitlines():
-        m_start = re.search(r"silence_start:\s*([\d\.]+)", line)
-        m_end = re.search(r"silence_end:\s*([\d\.]+)", line)
-        if m_start:
-            cur_start = float(m_start.group(1))
-        elif m_end and cur_start is not None:
-            silences.append((cur_start, float(m_end.group(1))))
-            cur_start = None
-    if cur_start is not None:
-        silences.append((cur_start, total_dur))
-
-    raw_segments = []
-    cursor = 0.0
-    for s_start, s_end in silences:
-        if s_start - cursor >= 0.35:
-            raw_segments.append({"type": "speech", "start": cursor, "end": s_start})
-        if s_end - s_start >= 0.35:
-            raw_segments.append({"type": "silent", "start": max(cursor, s_start), "end": s_end})
-        cursor = max(cursor, s_end)
-    if total_dur - cursor >= 0.35:
-        raw_segments.append({"type": "speech", "start": cursor, "end": total_dur})
-    if not raw_segments:
-        raw_segments = [{"type": "speech", "start": 0.0, "end": total_dur}]
-
-    final_chunks = []
-    idx = 0
-    for seg in raw_segments:
-        s, e = seg["start"], seg["end"]
-        if (e - s) > target_len + 2.0:
-            t = s
-            while t < e:
-                nxt = min(t + target_len, e)
-                if nxt - t >= 0.35:
-                    final_chunks.append({"index": idx, "type": seg["type"], "start": round(t, 3), "end": round(nxt, 3), "src_text": ""})
-                    idx += 1
-                t = nxt
+async def trim_tts_silence(mp3_path: Path):
+    """Edge/Nara TTS ၏ အစ/အဆုံး အသံတိတ်အပိုများကို ဖြတ်ထုတ်ပြီး ပါးစပ်ဖွင့်သည်နှင့် 0.00s တန်းထွက်စေခြင်း"""
+    if not mp3_path.exists() or mp3_path.stat().st_size < 200:
+        return
+    tmp_out = mp3_path.with_suffix(".trim.mp3")
+    try:
+        af = (
+            "silenceremove=start_periods=1:start_duration=0.015:start_threshold=-40dB,"
+            "areverse,"
+            "silenceremove=start_periods=1:start_duration=0.015:start_threshold=-40dB,"
+            "areverse"
+        )
+        code, _, _ = await run_cmd([
+            "ffmpeg", "-y", "-threads", "1",
+            "-i", str(mp3_path),
+            "-af", af,
+            "-c:a", "libmp3lame", "-b:a", "96k",
+            str(tmp_out),
+        ])
+        if code == 0 and tmp_out.exists() and tmp_out.stat().st_size > 250:
+            tmp_out.replace(mp3_path)
         else:
-            final_chunks.append({"index": idx, "type": seg["type"], "start": round(s, 3), "end": round(e, 3), "src_text": ""})
-            idx += 1
-    return final_chunks
+            tmp_out.unlink(missing_ok=True)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+
+
+def _filter_stt_hallucinations(utterances: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Whisper က အသံတိတ်/တေးဂီတအခန်းများတွင် စာကြောင်းတစ်ကြောင်းတည်း ၃ ခါဆက်တိုက် ထပ်ထွက်ခြင်းကို ဖယ်ရှားခြင်း"""
+    if not utterances:
+        return []
+    cleaned: List[Dict[str, Any]] = []
+    prev_norm = ""
+    repeat_run = 0
+    for u in utterances:
+        norm = re.sub(r"[\s\W_]+", "", (u.get("text") or "").lower())
+        if not norm:
+            continue
+        if norm == prev_norm and len(norm) >= 6:
+            repeat_run += 1
+            if repeat_run >= 2:
+                continue
+        else:
+            prev_norm = norm
+            repeat_run = 0
+        cleaned.append(u)
+    return cleaned
+
+
+def _join_whisper_words(words: List[Dict[str, Any]]) -> str:
+    """CJK စာလုံးများတွင် Space အပိုမထည့်ဘဲ English/Latin စာလုံးများတွင်သာ Space ထည့်ပေါင်းခြင်း"""
+    pieces = [str(w["word"]).strip() for w in words if str(w["word"]).strip()]
+    if not pieces:
+        return ""
+    joined = pieces[0]
+    for p in pieces[1:]:
+        prev_cjk = bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]$", joined))
+        curr_cjk = bool(re.search(r"^[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af။၊。！？，、]", p))
+        if prev_cjk and curr_cjk:
+            joined += p
+        else:
+            joined += " " + p
+    return re.sub(r"\s+", " ", joined).strip()
+
+
+def extract_word_timed_utterances(
+    payload: Dict[str, Any],
+    block_start: float,
+    block_end: float,
+) -> List[Dict[str, Any]]:
+    """
+    True-Dubbing Word-Level Utterance Splitter:
+    - ပထမစကားလုံးထဲ SFX/Silence (ဥပမာ 00:00 ရေသံ) ဝင်ပူးပါက Leading Silence Clamp ဖြင့် ဖြတ်ထုတ်မည်။
+    - 0.22s အထက် Pause တိုင်းနှင့် ပုဒ်ဖြတ်တိုင်းတွင် ခွဲထုတ်ပြီး Max 3.8s ကန့်သတ်ထား၍ လူ ၂ ယောက်စကား လုံးဝမပူးစေရ။
+    """
+    raw_words = payload.get("words") or []
+    if isinstance(raw_words, list) and raw_words:
+        cleaned_words = []
+        for w in raw_words:
+            txt = str(w.get("word") or "").strip()
+            if not txt:
+                continue
+            s = max(block_start, min(block_end, block_start + float(w.get("start", 0.0))))
+            e = max(s + 0.04, min(block_end, block_start + float(w.get("end", s))))
+            # စကားလုံးတစ်လုံးတည်း 0.85s ထက်ရှည်နေပါက Whisper က ရှေ့က Silence/SFX ကို ဆွဲထည့်မိခြင်းဖြစ်၍ ဖြတ်ချမည်
+            if (e - s) > 0.85 and len(txt) <= 12:
+                s = max(block_start, round(e - 0.45, 3))
+            cleaned_words.append({"start": s, "end": e, "word": txt})
+
+        cleaned_words.sort(key=lambda x: (x["start"], x["end"]))
+
+        if cleaned_words:
+            utterances: List[Dict[str, Any]] = []
+            cur_words = [cleaned_words[0]]
+            for w in cleaned_words[1:]:
+                prev = cur_words[-1]
+                gap = w["start"] - prev["end"]
+                cur_dur = prev["end"] - cur_words[0]["start"]
+                ends_strong = bool(re.search(r"[.!?။。！？]$", prev["word"]))
+                ends_clause = bool(re.search(r"[,，、;；:：]$", prev["word"]))
+
+                should_split = (
+                    (gap >= 0.22)
+                    or (ends_strong and (gap >= 0.06 or cur_dur >= 1.5))
+                    or (ends_clause and cur_dur >= 2.2)
+                    or (cur_dur >= 3.8)
+                )
+                if should_split:
+                    u_text = _join_whisper_words(cur_words)
+                    u_start = cur_words[0]["start"]
+                    u_end = max(u_start + 0.16, cur_words[-1]["end"])
+                    if u_text:
+                        utterances.append({"start": round(u_start, 3), "end": round(u_end, 3), "text": u_text})
+                    cur_words = [w]
+                else:
+                    cur_words.append(w)
+
+            if cur_words:
+                u_text = _join_whisper_words(cur_words)
+                u_start = cur_words[0]["start"]
+                u_end = max(u_start + 0.16, cur_words[-1]["end"])
+                if u_text:
+                    utterances.append({"start": round(u_start, 3), "end": round(u_end, 3), "text": u_text})
+
+            if utterances:
+                return _filter_stt_hallucinations(utterances)
+
+    # Word timestamps မပါလာပါက Segment timestamps ကို စာကြောင်းခွဲ၍ Proportional Split လုပ်မည်
+    out_segs: List[Dict[str, Any]] = []
+    for seg in (payload.get("segments") or []):
+        if float(seg.get("no_speech_prob", 0.0)) > 0.80:
+            continue
+        txt = re.sub(r"\s+", " ", (seg.get("text") or "").strip())
+        if not txt:
+            continue
+        s_abs = max(block_start, min(block_end, block_start + float(seg.get("start", 0.0))))
+        e_abs = max(s_abs + 0.16, min(block_end, block_start + float(seg.get("end", s_abs))))
+        seg_dur = e_abs - s_abs
+
+        # 4s ထက်ရှည်သော Segment များကို ပုဒ်ဖြတ်အလိုက် အချိုးကျခွဲပေးမည်
+        if seg_dur > 4.0:
+            clauses = [c.strip() for c in re.split(r"(?<=[.!?။。！？,，、])\s*", txt) if c.strip()]
+            if len(clauses) >= 2:
+                tot_c = sum(max(1, len(c)) for c in clauses)
+                cur_t = s_abs
+                for k, cl in enumerate(clauses):
+                    nxt_t = e_abs if k == len(clauses) - 1 else min(e_abs, cur_t + seg_dur * (max(1, len(cl)) / tot_c))
+                    out_segs.append({"start": round(cur_t, 3), "end": round(max(cur_t + 0.16, nxt_t), 3), "text": cl})
+                    cur_t = nxt_t
+                continue
+        out_segs.append({"start": round(s_abs, 3), "end": round(e_abs, 3), "text": txt})
+
+    if not out_segs:
+        full_txt = (payload.get("text") or "").strip()
+        if full_txt:
+            out_segs.append({"start": round(block_start, 3), "end": round(block_end, 3), "text": full_txt})
+    return _filter_stt_hallucinations(out_segs)
 
 
 async def groq_stt_block_verbose(
@@ -182,11 +301,19 @@ async def groq_stt_block_verbose(
     groq_keys: List[str],
     gemini_keys: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """၁၀ မိနစ် Block တစ်ခုကို အားနေသည့် Groq API Key ဖြင့် Timestamp အတိအကျ Transcribe လုပ်ခြင်း (မရပါက ကျန် Key အစားဝင်မည်)"""
+    """၅ မိနစ် Block တစ်ခုကို Groq API ဖြင့် Word + Segment Timestamp အတိအကျ Transcribe လုပ်ခြင်း"""
     mp3_bytes = Path(mp3_path).read_bytes()
     tried_round = set()
     last_err = "No valid Groq audio keys"
     max_tries = max(3, len(groq_keys) * 3)
+
+    multipart_fields = [
+        ("file", (f"block_{block_idx}.mp3", mp3_bytes, "audio/mpeg")),
+        ("model", (None, "whisper-large-v3-turbo")),
+        ("response_format", (None, "verbose_json")),
+        ("timestamp_granularities[]", (None, "segment")),
+        ("timestamp_granularities[]", (None, "word")),
+    ]
 
     async with httpx.AsyncClient(timeout=180.0) as client:
         for _ in range(max_tries):
@@ -203,33 +330,18 @@ async def groq_stt_block_verbose(
                 res = await client.post(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {key}"},
-                    files={"file": (f"block_{block_idx}.mp3", mp3_bytes, "audio/mpeg")},
-                    data={
-                        "model": "whisper-large-v3-turbo",
-                        "response_format": "verbose_json",
-                        "timestamp_granularities[]": "segment",
-                    },
+                    files=multipart_fields,
                 )
                 if res.status_code == 200:
                     await AUDIO_KEY_POOL.release_key(key, "ok")
                     payload = res.json()
-                    out_segs: List[Dict[str, Any]] = []
-                    for seg in (payload.get("segments") or []):
-                        txt = (seg.get("text") or "").strip()
-                        if not txt:
-                            continue
-                        s_abs = max(block_start, min(block_end, block_start + float(seg.get("start", 0.0))))
-                        e_abs = max(s_abs, min(block_end, block_start + float(seg.get("end", 0.0))))
-                        out_segs.append({"start": s_abs, "end": e_abs, "text": txt})
-                    if not out_segs:
-                        full_txt = (payload.get("text") or "").strip()
-                        if full_txt:
-                            out_segs.append({"start": block_start, "end": block_end, "text": full_txt})
+                    utts = extract_word_timed_utterances(payload, block_start, block_end)
+                    word_cnt = len(payload.get("words") or [])
                     print(
-                        f"[Groq 10m-Block STT OK] Block {block_idx + 1}/{total_blocks} "
-                        f"({block_start:.1f}s-{block_end:.1f}s) Key {ktag} -> {len(out_segs)} segs"
+                        f"[Groq Word-STT OK] Block {block_idx + 1}/{total_blocks} "
+                        f"({block_start:.1f}s-{block_end:.1f}s) Key {ktag} -> {len(utts)} lines ({word_cnt} words)"
                     )
-                    return out_segs
+                    return utts
 
                 if res.status_code in (401, 403):
                     await AUDIO_KEY_POOL.release_key(key, "dead")
@@ -252,7 +364,6 @@ async def groq_stt_block_verbose(
                     f"({type(e).__name__}: {str(e)[:120]}) -> ကျန် Key အစားဝင်မည်"
                 )
 
-        # Groq Key အားလုံးမရမှသာ Backup Gemini Audio ဖြင့် Transcribe လုပ်မည်
         if len(mp3_bytes) <= 15 * 1024 * 1024:
             for gk in (gemini_keys or []):
                 g_clean = (gk or "").strip()
@@ -265,7 +376,7 @@ async def groq_stt_block_verbose(
                         json={
                             "contents": [{
                                 "parts": [
-                                    {"text": "Transcribe all spoken speech with timestamps. Output ONLY lines: [start_sec-end_sec] text. Empty if silent."},
+                                    {"text": "Transcribe all spoken speech with exact timestamps. Output ONLY lines: [start_sec-end_sec] text. Empty if silent."},
                                     {"inlineData": {"mimeType": "audio/mpeg", "data": b64_mp3}},
                                 ]
                             }],
@@ -281,127 +392,174 @@ async def groq_stt_block_verbose(
                             m = re.match(r"^\s*\[\s*([\d\.]+)\s*[-–]\s*([\d\.]+)\s*\]\s*(.+)$", line)
                             if m:
                                 s_abs = max(block_start, min(block_end, block_start + float(m.group(1))))
-                                e_abs = max(s_abs, min(block_end, block_start + float(m.group(2))))
-                                g_segs.append({"start": s_abs, "end": e_abs, "text": m.group(3).strip()})
-                        return g_segs or [{"start": block_start, "end": block_end, "text": raw_txt}]
+                                e_abs = max(s_abs + 0.16, min(block_end, block_start + float(m.group(2))))
+                                g_segs.append({"start": round(s_abs, 3), "end": round(e_abs, 3), "text": m.group(3).strip()})
+                        return g_segs or [{"start": round(block_start, 3), "end": round(block_end, 3), "text": raw_txt}]
                 except Exception:
                     continue
 
     raise RuntimeError(last_err)
 
 
-def build_chunks_for_block(
-    raw_segments: List[Dict[str, Any]],
+def pack_block_into_render_chunks(
+    utterances: List[Dict[str, Any]],
     block_start: float,
     block_end: float,
-    target_len: float = 10.0,
+    target_chunk_sec: float = 10.0,
 ) -> List[Dict[str, Any]]:
-    """၁၀ မိနစ် Block တစ်ခုအတွင်း Timestamp Segment များကို ~၁၀ စက္ကန့်ဝန်းကျင် Speech/Silent Chunks အတိအကျ ဖွဲ့ခြင်း"""
-    cleaned = []
-    for seg in raw_segments:
-        txt = re.sub(r"\s+", " ", (seg.get("text") or "").strip())
+    """
+    စကားတစ်ကြောင်းချင်းစီ (Speech) နှင့် 0.10s အထက် Pause များ (Silent) ကို
+    မူရင်း Timestamp အတိအကျအတိုင်း ~၁၀ စက္ကန့် Render Chunks များထဲ စုထည့်ခြင်း
+    """
+    clean_utts = []
+    for u in utterances:
+        txt = re.sub(r"\s+", " ", (u.get("text") or "").strip())
         if not txt:
             continue
-        s = max(block_start, min(block_end, float(seg.get("start", block_start))))
-        e = max(s, min(block_end, float(seg.get("end", s))))
-        cleaned.append({"start": s, "end": e, "text": txt})
-    cleaned.sort(key=lambda x: (x["start"], x["end"]))
+        s = max(block_start, min(block_end, float(u.get("start", block_start))))
+        e = max(s + 0.14, min(block_end, float(u.get("end", s + 0.14))))
+        clean_utts.append({"start": s, "end": e, "text": txt})
+    clean_utts.sort(key=lambda x: (x["start"], x["end"]))
 
-    merged_speech: List[Dict[str, Any]] = []
-    for seg in cleaned:
-        if not merged_speech:
-            merged_speech.append(dict(seg))
-            continue
-        prev = merged_speech[-1]
-        if (seg["start"] - prev["end"]) <= 0.65 and (seg["end"] - prev["start"]) <= target_len:
-            prev["end"] = max(prev["end"], seg["end"])
-            prev["text"] = f"{prev['text']} {seg['text']}".strip()
-        else:
-            if seg["start"] < prev["end"]:
-                seg["start"] = prev["end"]
-            if seg["end"] - seg["start"] < 0.25:
-                prev["end"] = max(prev["end"], seg["end"])
-                prev["text"] = f"{prev['text']} {seg['text']}".strip()
-            else:
-                merged_speech.append(dict(seg))
-
-    chunks: List[Dict[str, Any]] = []
+    sub_segments: List[Dict[str, Any]] = []
     cursor = block_start
 
-    def _append_silent_span(span_start: float, span_end: float):
-        t = span_start
-        while t < span_end:
-            nxt = min(t + 10.0, span_end)
-            if nxt - t >= 0.35:
-                chunks.append({
-                    "index": 0,
+    def _add_silent_span(s0: float, s1: float):
+        t = s0
+        while t < s1:
+            nxt = min(t + target_chunk_sec, s1)
+            if nxt - t >= 0.08:
+                sub_segments.append({
                     "type": "silent",
                     "start": round(t, 3),
                     "end": round(nxt, 3),
                     "src_text": "",
+                    "utt_id": None,
                 })
-            elif chunks:
-                chunks[-1]["end"] = round(nxt, 3)
+            elif sub_segments:
+                sub_segments[-1]["end"] = round(nxt, 3)
             t = nxt
 
-    for sp in merged_speech:
-        s = max(cursor, sp["start"])
-        e = max(s, min(block_end, sp["end"]))
-        if s - cursor >= 0.45:
-            _append_silent_span(cursor, s)
+    for u in clean_utts:
+        s = max(cursor, u["start"])
+        e = max(s + 0.12, min(block_end, u["end"]))
+        if s - cursor >= 0.10:
+            _add_silent_span(cursor, s)
         else:
-            s = cursor
-        if e - s < 0.35:
-            e = min(block_end, s + 0.35)
-        if e - s >= 0.15:
-            chunks.append({
-                "index": 0,
+            if sub_segments and s > cursor:
+                sub_segments[-1]["end"] = round(s, 3)
+            else:
+                s = cursor
+
+        if e - s >= 0.12:
+            sub_segments.append({
                 "type": "speech",
                 "start": round(s, 3),
                 "end": round(e, 3),
-                "src_text": sp["text"],
+                "src_text": u["text"],
+                "utt_id": -1,
             })
             cursor = e
 
-    if block_end - cursor >= 0.35:
-        _append_silent_span(cursor, block_end)
-    elif chunks and block_end > cursor:
-        chunks[-1]["end"] = round(block_end, 3)
-    if not chunks:
-        _append_silent_span(block_start, block_end)
+    if block_end - cursor >= 0.10:
+        _add_silent_span(cursor, block_end)
+    elif sub_segments and block_end > cursor:
+        sub_segments[-1]["end"] = round(block_end, 3)
+
+    if not sub_segments:
+        _add_silent_span(block_start, block_end)
+
+    render_chunks: List[Dict[str, Any]] = []
+    cur_subs: List[Dict[str, Any]] = []
+    cur_start = sub_segments[0]["start"]
+
+    for sub in sub_segments:
+        sub_end = sub["end"]
+        would_dur = sub_end - cur_start
+        cur_dur = (cur_subs[-1]["end"] - cur_start) if cur_subs else 0.0
+        if cur_subs and ((would_dur > target_chunk_sec + 1.5 and cur_dur >= 3.5) or len(cur_subs) >= 12):
+            render_chunks.append({
+                "chunk_index": 0,
+                "start": round(cur_start, 3),
+                "end": round(cur_subs[-1]["end"], 3),
+                "sub_segments": cur_subs,
+            })
+            cur_subs = [sub]
+            cur_start = sub["start"]
+        else:
+            cur_subs.append(sub)
+
+    if cur_subs:
+        render_chunks.append({
+            "chunk_index": 0,
+            "start": round(cur_start, 3),
+            "end": round(cur_subs[-1]["end"], 3),
+            "sub_segments": cur_subs,
+        })
+
+    return render_chunks
+
+
+def build_silent_render_chunks(total_dur: float, target_chunk_sec: float = 10.0) -> List[Dict[str, Any]]:
+    chunks = []
+    t = 0.0
+    idx = 0
+    while t < total_dur:
+        nxt = min(t + target_chunk_sec, total_dur)
+        if nxt - t >= 0.35 or not chunks:
+            chunks.append({
+                "chunk_index": idx,
+                "start": round(t, 3),
+                "end": round(nxt, 3),
+                "sub_segments": [{
+                    "type": "silent",
+                    "start": round(t, 3),
+                    "end": round(nxt, 3),
+                    "src_text": "",
+                    "utt_id": None,
+                }],
+            })
+            idx += 1
+        else:
+            chunks[-1]["end"] = round(nxt, 3)
+            chunks[-1]["sub_segments"][-1]["end"] = round(nxt, 3)
+        t = nxt
     return chunks
 
 
-async def transcribe_video_10min_blocks_groq(
+async def transcribe_video_5min_blocks_groq(
     video_path: Path,
     total_dur: float,
     chunks_dir: Path,
     groq_keys: List[str],
     gemini_keys: Optional[List[str]] = None,
-) -> tuple[List[List[Dict[str, Any]]], List[Dict[str, Any]]]:
+) -> tuple[List[List[Dict[str, Any]]], List[List[Dict[str, Any]]], int]:
     """
-    Dynamic Key-Scaled Groq STT Worker Pool:
-    - ဗီဒီယိုကို ၁၀ မိနစ် (600s) တစ်ပိုင်းစီ ခွဲ၍ Queue ထဲထည့်မည်။
-    - Admin Panel ထဲမှ Groq Key အရေအတွက်အတိုင်း Parallel Worker ဖွင့်မည် (3 Keys -> 3 Parallel, 4 Keys -> 4 Parallel...)။
-    - 40/50/60 မိနစ် ဗီဒီယိုများတွင် အရင်ပြီးသွားသည့် Key/Worker က နောက်ကျန် Block များကို အလိုအလျောက် ဆက်ဆွဲလုပ်ပေးမည်။
+    Smart 5-Minute Parallel Groq Word-Level STT Pool:
+    - <=6m -> 1 Block | 7-11m -> 2 Blocks | 12-16m -> 3 Blocks (အညီအမျှ ခွဲ၍ Parallel လုပ်မည်)
     """
-    num_blocks = max(1, math.ceil(total_dur / BLOCK_DURATION_SEC))
+    num_blocks = compute_smart_5min_block_count(total_dur)
+    block_span = total_dur / num_blocks
+
     unique_groq = list(dict.fromkeys(k.strip() for k in (groq_keys or []) if (k or "").strip()))
     random.shuffle(unique_groq)
     clean_gemini = list(dict.fromkeys(k.strip() for k in (gemini_keys or []) if (k or "").strip()))
 
     key_capacity = len(unique_groq) if unique_groq else (len(clean_gemini) or 1)
     num_workers = max(1, min(key_capacity, num_blocks, MAX_DYNAMIC_KEY_WORKERS))
-    print(f"[Groq Dynamic STT Pool] {num_blocks} Blocks (10m each) | Groq Keys {len(unique_groq)} ခု -> Worker {num_workers} ခု Parallel စတင်မည်")
+    print(
+        f"[Groq Smart-5m Word-STT Pool] {total_dur/60:.1f}m -> {num_blocks} Blocks "
+        f"(~{block_span/60:.1f}m each) | Groq Keys {len(unique_groq)} ခု -> Worker {num_workers} ခု Parallel"
+    )
 
     stt_queue: asyncio.Queue = asyncio.Queue()
     for i in range(num_blocks):
-        b_start = round(i * BLOCK_DURATION_SEC, 3)
-        b_end = round(min(total_dur, (i + 1) * BLOCK_DURATION_SEC), 3)
+        b_start = round(i * block_span, 3)
+        b_end = round(total_dur if i == num_blocks - 1 else (i + 1) * block_span, 3)
         await stt_queue.put((i, b_start, b_end))
 
     extract_sem = asyncio.Semaphore(MAX_AUDIO_EXTRACT_CONCURRENT)
-    block_results: Dict[int, List[Dict[str, Any]]] = {}
+    block_chunk_results: Dict[int, List[Dict[str, Any]]] = {}
     abort_err: Optional[Exception] = None
 
     async def _stt_worker():
@@ -426,10 +584,10 @@ async def transcribe_video_10min_blocks_groq(
                     if code != 0 or not mp3_path.exists() or mp3_path.stat().st_size < 100:
                         raise RuntimeError(f"STT_EXTRACT Block {b_idx + 1}/{num_blocks}: {err[-160:]}")
 
-                segs = await groq_stt_block_verbose(
+                utts = await groq_stt_block_verbose(
                     str(mp3_path), b_idx, num_blocks, b_start, b_end, unique_groq, clean_gemini
                 )
-                block_results[b_idx] = build_chunks_for_block(segs, b_start, b_end, target_len=10.0)
+                block_chunk_results[b_idx] = pack_block_into_render_chunks(utts, b_start, b_end, target_chunk_sec=10.0)
             except Exception as exc:
                 abort_err = exc
                 break
@@ -441,19 +599,27 @@ async def transcribe_video_10min_blocks_groq(
     if abort_err is not None:
         raise abort_err
 
-    block_chunks_list: List[List[Dict[str, Any]]] = []
-    all_chunks: List[Dict[str, Any]] = []
-    global_idx = 0
-    for b_idx in range(num_blocks):
-        b_chunks = block_results.get(b_idx, [])
-        for c in b_chunks:
-            c["index"] = global_idx
-            c["block_idx"] = b_idx
-            all_chunks.append(c)
-            global_idx += 1
-        block_chunks_list.append(b_chunks)
+    block_render_chunks: List[List[Dict[str, Any]]] = []
+    block_utterances: List[List[Dict[str, Any]]] = []
+    global_chunk_idx = 0
+    global_utt_id = 0
 
-    return block_chunks_list, all_chunks
+    for b_idx in range(num_blocks):
+        r_chunks = block_chunk_results.get(b_idx, [])
+        b_utts: List[Dict[str, Any]] = []
+        for rc in r_chunks:
+            rc["chunk_index"] = global_chunk_idx
+            rc["block_idx"] = b_idx
+            global_chunk_idx += 1
+            for sub in rc["sub_segments"]:
+                if sub["type"] == "speech" and (sub.get("src_text") or "").strip():
+                    sub["utt_id"] = global_utt_id
+                    b_utts.append(sub)
+                    global_utt_id += 1
+        block_render_chunks.append(r_chunks)
+        block_utterances.append(b_utts)
+
+    return block_render_chunks, block_utterances, global_chunk_idx
 
 
 def hex_to_ass_color(hex_color: str) -> str:
@@ -503,7 +669,14 @@ def split_burmese_single_line_phrases(text: str, max_chars: int = 20) -> List[st
     return phrases
 
 
-def write_chunk_ass_subtitle(ass_path: Path, text: str, duration: float, tw: int, th: int, settings: Dict[str, Any]):
+def write_timeline_ass_subtitle(
+    ass_path: Path,
+    timeline: List[Dict[str, Any]],
+    tw: int,
+    th: int,
+    settings: Dict[str, Any],
+) -> bool:
+    """Render Chunk တစ်ခုအတွင်း စကားတစ်ကြောင်းချင်းစီ၏ Exact Output Timestamp အတိုင်း .ass စာတန်းရေးသားခြင်း"""
     primary_col = hex_to_ass_color(settings.get("caption_color", "#eab308"))
     stroke = settings.get("stroke_color", "#000000")
     outline_col = "&H00000000" if stroke == "none" else hex_to_ass_color(stroke)
@@ -531,17 +704,27 @@ def write_chunk_ass_subtitle(ass_path: Path, text: str, duration: float, tw: int
         sec = max(0.0, sec)
         return f"{int(sec // 3600)}:{int((sec % 3600) // 60):02d}:{sec % 60:05.2f}"
 
-    phrases = split_burmese_single_line_phrases(text, max_chars=max_chars)
-    if not phrases:
-        return
-    total_chars = sum(max(1, len(p)) for p in phrases)
-    cur_t = 0.0
-    events = []
-    for i, phrase in enumerate(phrases):
-        end_t = duration if i == len(phrases) - 1 else min(duration, cur_t + duration * (max(1, len(phrase)) / total_chars))
-        safe_phrase = phrase.replace("{", "(").replace("}", ")")
-        events.append(f"Dialogue: 0,{fmt_ass_t(cur_t)},{fmt_ass_t(end_t)},Default,,0,0,0,,{pos_tag}{safe_phrase}")
-        cur_t = end_t
+    events: List[str] = []
+    for sub in timeline:
+        txt = (sub.get("text") or "").strip()
+        if not txt:
+            continue
+        phrases = split_burmese_single_line_phrases(txt, max_chars=max_chars)
+        if not phrases:
+            continue
+        out_start = float(sub.get("out_start", 0.0))
+        sub_dur = max(0.2, float(sub.get("sub_dur", sub.get("target_dur", 1.0))))
+        total_chars = sum(max(1, len(p)) for p in phrases)
+        cur_t = out_start
+        seg_end = out_start + sub_dur
+        for i, phrase in enumerate(phrases):
+            end_t = seg_end if i == len(phrases) - 1 else min(seg_end, cur_t + sub_dur * (max(1, len(phrase)) / total_chars))
+            safe_phrase = phrase.replace("{", "(").replace("}", ")")
+            events.append(f"Dialogue: 0,{fmt_ass_t(cur_t)},{fmt_ass_t(end_t)},Default,,0,0,0,,{pos_tag}{safe_phrase}")
+            cur_t = end_t
+
+    if not events:
+        return False
 
     ass_content = f"""[Script Info]
 ScriptType: v4.00+
@@ -558,6 +741,7 @@ Style: Default,Noto Sans Myanmar,{base_font},{primary_col},&H000000FF,{outline_c
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """ + "\n".join(events) + "\n"
     ass_path.write_text(ass_content, encoding="utf-8")
+    return True
 
 
 async def run_automated_qa(video_path: str, settings: Dict[str, Any]) -> Dict[str, Any]:
@@ -599,13 +783,63 @@ def _is_burmese_target(target_lang: str) -> bool:
     return ("မြန်မာ" in (target_lang or "")) or ("myanmar" in tl) or ("burmese" in tl)
 
 
+async def extract_character_glossary(
+    block_utterances: List[List[Dict[str, Any]]],
+    target_lang: str,
+    gemini_keys: List[str],
+) -> str:
+    """ဇာတ်ကောင်နာမည်များ Block တိုင်းတွင် တစ်ပြေးညီ တူညီစေရန် အတိုချုပ် Glossary ၁ ကြိမ် ကြိုထုတ်ခြင်း"""
+    clean_keys = [k.strip() for k in (gemini_keys or []) if (k or "").strip()]
+    if not clean_keys:
+        return ""
+
+    samples: List[str] = []
+    for b_utts in block_utterances:
+        step = max(1, len(b_utts) // 10)
+        for u in b_utts[::step][:10]:
+            t = (u.get("src_text") or "").strip()
+            if t:
+                samples.append(t)
+    if not samples:
+        return ""
+
+    sample_text = "\n".join(samples[:45])[:3500]
+    prompt = (
+        f"Extract the recurring character names, places, and key story terms from this video transcript "
+        f"and give ONE consistent natural pronunciation/translation in {target_lang} for each.\n"
+        "Output ONLY up to 15 lines in format: OriginalName = ConsistentTargetSpelling\n"
+        "Do NOT add explanations, headers, or extra text.\n\n"
+        f"TRANSCRIPT SAMPLE:\n{sample_text}"
+    )
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 512},
+    }
+    async with httpx.AsyncClient(timeout=18.0) as client:
+        for gk in clean_keys[:3]:
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key={gk}"
+                resp = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
+                if resp.status_code == 200:
+                    raw = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
+                    lines = [ln.strip() for ln in raw.splitlines() if "=" in ln and len(ln.strip()) <= 80][:15]
+                    if lines:
+                        glossary = "\n".join(lines)
+                        print(f"[Glossary Ready] {len(lines)} terms extracted for consistent names")
+                        return glossary
+            except Exception:
+                continue
+    return ""
+
+
 def _build_translation_prompts(
     items: List[Dict[str, Any]],
     prev_context: List[str],
     settings: Dict[str, Any],
     for_structured_json: bool = False,
+    glossary_text: str = "",
 ) -> tuple[str, str, float]:
-    """Duration-Aware + Few-Shot Natural Spoken Prompt"""
     target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
     tool = settings.get("tool", "recap")
     mode = "original" if tool == "subtitle" else settings.get("recap_mode", "original")
@@ -613,38 +847,47 @@ def _build_translation_prompts(
 
     if is_mm:
         style_block = (
-            "STRICT SPOKEN MYANMAR RULES:\n"
-            "- Write 100% natural, vivid spoken Burmese in Myanmar Unicode script (က-အ) like a real Myanmar YouTuber / voice actor talking out loud.\n"
-            "- NEVER use Romanized Burmese (like 'htaw ma-kaun', 'hna') and NEVER translate into English.\n"
+            "STRICT SPOKEN MYANMAR DUBBING RULES:\n"
+            "- Write 100% natural, vivid spoken Burmese in Myanmar Unicode script (က-အ) like a real Myanmar voice actor dubbing a drama/movie.\n"
+            "- LIP-SYNC DURATION MATCH: Match the exact duration in seconds shown on each line (~5 to 6 Burmese syllables per second). Keep short lines punchy and concise so the dubbed voice matches the actor's mouth movement.\n"
+            "- Translate EVERY single line faithfully to its OWN input meaning. NEVER copy or repeat a previous line's translation onto another ID.\n"
+            "- Keep character names consistent across all lines (NEVER mistranslate names into random words).\n"
+            "- NEVER use Romanized Burmese and NEVER leave lines in English.\n"
             "- NEVER use literary/bookish Burmese words (NO သည်, ၏, ၌, ၍, သော, မှ, မည်, ဖြစ်သည်, လိမ့်မည်, သော်လည်း).\n"
             "- ALWAYS use natural colloquial endings/connectors (တယ်, နေတယ်, တာပါ, ပေါ့, လေ, မယ်, သွားပြီ, လိုက်တယ်, က, မှာ, နဲ့, ဒါပေမဲ့, အဲ့ဒါကြောင့်).\n"
-            "- Keep every line concise so it can be spoken comfortably within its given seconds.\n"
-            "- NEVER repeat phrases and NEVER output gibberish.\n\n"
+            "- NEVER repeat the same phrase twice inside a line or across multiple lines.\n\n"
             "GOOD EXAMPLES:\n"
             + (
                 "[0 | 4.5s] Input: He realized the door was locked from the outside and panicked.\n"
                 "Output: တံခါးက အပြင်ကနေ သော့ခတ်ထားမှန်း သိသွားတော့ သူ တော်တော်လေး ခြေမကိုင်မိလက်မကိုင်မိ ဖြစ်သွားတယ်\n"
-                "[1 | 3.0s] Input: Nobody believed him at first.\n"
-                "Output: အစတုန်းကတော့ သူ့စကားကို ဘယ်သူမှ မယုံကြဘူးပေါ့\n"
+                "[1 | 2.0s] Input: Nobody believed him at first.\n"
+                "Output: အစတုန်းကတော့ ဘယ်သူမှ မယုံကြဘူးပေါ့\n"
                 if mode == "own"
                 else
-                "[0 | 4.0s] Input: Wait a second, why didn't you tell me earlier?\n"
-                "Output: ခဏနေဦး၊ ဒီအကြောင်း ဘာလို့ စောစောက မပြောတာလဲ\n"
-                "[1 | 3.5s] Input: Because I knew you wouldn't listen to me.\n"
-                "Output: ပြောလည်း မင်းက နားထောင်မှာမှ မဟုတ်တာလေ\n"
+                "[0 | 2.0s] Input: Wait a second, why didn't you tell me earlier?\n"
+                "Output: ခဏနေဦး၊ ဘာလို့ စောစောက မပြောတာလဲ\n"
+                "[1 | 1.5s] Input: Stop! You can't touch that.\n"
+                "Output: ရပ်လိုက်၊ အဲ့ဒါကို မထိနဲ့\n"
             )
         )
     else:
         style_block = (
-            f"STRICT SPOKEN {target_lang} RULES:\n"
-            f"- Sound 100% like a real human speaking naturally out loud in {target_lang} for video dubbing.\n"
-            "- Keep each line concise to fit the given duration in seconds. NEVER repeat phrases or add explanations.\n"
+            f"STRICT SPOKEN {target_lang} DUBBING RULES:\n"
+            f"- Sound 100% like a real voice actor dubbing naturally in {target_lang}.\n"
+            "- Match the exact duration in seconds shown on each line so the dubbed speech aligns tightly with lip movement.\n"
+            "- Translate EVERY line faithfully to its own input meaning. NEVER repeat phrases or copy outputs across IDs.\n"
         )
 
     role_line = (
         f"You are a captivating Movie Recap storyteller narrating smoothly in natural 3rd-person spoken {target_lang}."
         if mode == "own"
-        else f"You are an expert film dubbing scriptwriter translating dialogue into natural everyday spoken {target_lang}."
+        else f"You are an expert film dubbing scriptwriter translating dialogue into lip-sync ready everyday spoken {target_lang}."
+    )
+
+    glossary_block = (
+        f"\nCHARACTER & TERM GLOSSARY (ALWAYS USE THESE EXACT SPELLINGS):\n{glossary_text}\n"
+        if glossary_text
+        else ""
     )
 
     if for_structured_json:
@@ -660,7 +903,7 @@ def _build_translation_prompts(
             "Keep EVERY [ID] number identical to input. Do NOT translate the PREVIOUS CONTEXT lines."
         )
 
-    sys_p = f"{role_line}\n\n{style_block}\n{fmt_block}"
+    sys_p = f"{role_line}\n\n{style_block}{glossary_block}\n{fmt_block}"
 
     lines = []
     if prev_context:
@@ -670,53 +913,127 @@ def _build_translation_prompts(
         lines.append("")
     lines.append("LINES TO TRANSLATE:")
     for it in items:
-        dur_s = round(float(it.get("dur", 5.0)), 1)
+        dur_s = round(float(it.get("dur", 2.5)), 1)
         lines.append(f"[{it['id']} | {dur_s}s] {it['text']}")
 
-    temp = 0.45 if mode == "own" else 0.25
+    temp = 0.30 if mode == "own" else 0.18
     return sys_p, "\n".join(lines), temp
 
 
-def _is_corrupted_translation(src_text: str, trans_text: str, target_lang: str = "မြန်မာ (Myanmar)", dur_sec: float = 10.0) -> bool:
-    """Loop ပတ်ခြင်း၊ အဆမတန်ရှည်ထွက်ခြင်း နှင့် Romanized/English ပြန်ထွက်ခြင်းကို စစ်ဆေးပယ်ချခြင်း"""
+def _normalize_for_dup(text: str) -> str:
+    return re.sub(r"[\s။၊,.!?\"'()\[\]—–-]+", "", (text or "").strip().lower())
+
+
+def _is_corrupted_translation(
+    src_text: str,
+    trans_text: str,
+    target_lang: str = "မြန်မာ (Myanmar)",
+    dur_sec: float = 10.0,
+) -> bool:
     t = re.sub(r"\s+", " ", (trans_text or "").strip())
     if not t:
         return True
 
     src_len = max(12, len((src_text or "").strip()))
-    max_allowed = max(240, int(src_len * 4.2), int(max(3.0, dur_sec) * 24))
+    max_allowed = max(200, int(src_len * 4.2), int(max(3.0, dur_sec) * 26))
     if len(t) > max_allowed:
         return True
 
-    compact = re.sub(r"\s+", "", t)
-    if re.search(r"(.{4,30}?)\1{3,}", compact) or re.search(r"(.{2,30}?)\1{4,}", compact):
+    compact = _normalize_for_dup(t)
+    if re.search(r"(.{10,45}?)\1", compact):
         return True
-    if re.search(r"(.{4,35}?)\s+(?:\1\s+){2,}\1", t):
+    if re.search(r"(.{4,9}?)\1{2,}", compact) or re.search(r"(.{2,30}?)\1{3,}", compact):
         return True
-
-    if len(compact) >= 100:
+    if len(compact) >= 30:
         counts: Dict[str, int] = {}
-        for i in range(0, len(compact) - 7, 4):
-            gram = compact[i:i + 8]
+        for i in range(0, len(compact) - 9, 3):
+            gram = compact[i:i + 10]
             counts[gram] = counts.get(gram, 0) + 1
-            if counts[gram] >= 5:
+            if counts[gram] >= 3:
                 return True
 
-    if _is_burmese_target(target_lang) and len(compact) >= 12:
+    if _is_burmese_target(target_lang) and len(compact) >= 8:
         mm_chars = len(re.findall(r"[\u1000-\u109F]", compact))
-        if (mm_chars / len(compact)) < 0.35:
+        if (mm_chars / len(compact)) < 0.40:
             return True
 
     return False
 
 
+def _validate_translation_batch(
+    raw_parsed: Dict[int, str],
+    todo: List[Dict[str, Any]],
+    target_lang: str,
+) -> tuple[Dict[int, str], int, str]:
+    """Single-Line Guard + Cross-Line Batch Loop Guard"""
+    src_by_id = {it["id"]: it["text"] for it in todo}
+    dur_by_id = {it["id"]: float(it.get("dur", 10.0)) for it in todo}
+
+    line_valid: Dict[int, str] = {}
+    bad_count = 0
+
+    for cid, txt in raw_parsed.items():
+        if _is_corrupted_translation(src_by_id.get(cid, ""), txt, target_lang, dur_by_id.get(cid, 10.0)):
+            bad_count += 1
+            print(f"[Line Guard Rejected] ID [{cid}]: {txt[:70]}...")
+        else:
+            line_valid[cid] = txt
+
+    if not line_valid:
+        return {}, max(1, bad_count), "EMPTY_OR_ALL_BAD"
+
+    norm_to_ids: Dict[str, List[int]] = {}
+    for cid, txt in line_valid.items():
+        nv = _normalize_for_dup(txt)
+        if len(nv) >= 8:
+            norm_to_ids.setdefault(nv, []).append(cid)
+
+    dup_bad_ids: set = set()
+    for nv, cids in norm_to_ids.items():
+        if len(cids) >= 2:
+            distinct_srcs = {_normalize_for_dup(src_by_id.get(c, "")) for c in cids}
+            if len(distinct_srcs) >= 2:
+                dup_bad_ids.update(cids)
+
+    if len(line_valid) >= 4:
+        gram_line_hits: Counter = Counter()
+        for cid, txt in line_valid.items():
+            nv = _normalize_for_dup(txt)
+            if len(nv) < 12:
+                continue
+            seen_in_line = set()
+            for i in range(0, len(nv) - 11, 4):
+                seen_in_line.add(nv[i:i + 12])
+            for g in seen_in_line:
+                gram_line_hits[g] += 1
+
+        max_shared = gram_line_hits.most_common(1)[0][1] if gram_line_hits else 0
+        if max_shared >= 3 and max_shared >= max(3, int(len(line_valid) * 0.35)):
+            top_g = gram_line_hits.most_common(1)[0][0]
+            print(f"[Batch Loop Guard Rejected] Shared phrase '{top_g}' appeared in {max_shared}/{len(line_valid)} lines!")
+            return {}, len(todo), f"BATCH_LOOP_SHARED_PHRASE({max_shared}/{len(line_valid)})"
+
+    if dup_bad_ids:
+        print(f"[Cross-Line Dup Guard Rejected] {len(dup_bad_ids)} duplicate lines across different source inputs")
+        if len(dup_bad_ids) >= 3 or len(dup_bad_ids) >= max(2, len(line_valid) // 3):
+            return {}, len(todo), f"BATCH_LOOP_DUPLICATES({len(dup_bad_ids)})"
+        for cid in dup_bad_ids:
+            line_valid.pop(cid, None)
+            bad_count += 1
+
+    if bad_count >= 2 and bad_count >= max(2, math.ceil(len(todo) * 0.25)):
+        return {}, bad_count, f"HIGH_REJECT_RATE({bad_count}/{len(todo)})"
+
+    return line_valid, bad_count, "OK"
+
+
 def _sanitize_tts_text(src_text: str, trans_text: str, dur_sec: float = 10.0) -> str:
-    """TTS မသွင်းမီ နောက်ဆုံးအဆင့် Loop နှင့် အရှည်ထိန်းချုပ်ခြင်း"""
     t = re.sub(r"\s+", " ", (trans_text or "").strip())
     if not t:
         return ""
+    t = re.sub(r"(.{10,45}?)[။၊,.\s]*\1+", r"\1", t).strip()
     t = re.sub(r"(.{4,30}?)\s*(?:\1\s*){2,}", r"\1 ", t).strip()
-    max_len = max(240, int(max(12, len((src_text or "").strip())) * 4.2), int(max(3.0, dur_sec) * 24))
+    max_len = max(200, int(max(12, len((src_text or "").strip())) * 4.2), int(max(3.0, dur_sec) * 26))
     if len(t) > max_len:
         t = t[:max_len].strip()
     return t
@@ -737,7 +1054,7 @@ async def _call_single_key_openai_api(
     model: str,
     api_key: str,
     messages: List[Dict[str, str]],
-    temperature: float = 0.3,
+    temperature: float = 0.22,
 ) -> str:
     endpoint = _normalize_chat_endpoint(base_url).replace("chat.b.ai", "api.b.ai")
     headers = {
@@ -747,9 +1064,19 @@ async def _call_single_key_openai_api(
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
         "Connection": "close",
     }
-    payload = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": 3072}
+    payload_with_penalties = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "frequency_penalty": 0.35,
+        "presence_penalty": 0.20,
+        "max_tokens": 2048,
+    }
     async with httpx.AsyncClient(timeout=28.0, http1=True) as client:
-        resp = await client.post(endpoint, headers=headers, json=payload)
+        resp = await client.post(endpoint, headers=headers, json=payload_with_penalties)
+        if resp.status_code == 400 and ("penalty" in (resp.text or "").lower()):
+            payload_plain = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": 2048}
+            resp = await client.post(endpoint, headers=headers, json=payload_plain)
         if resp.status_code != 200:
             raise RuntimeError(f"{worker_label} HTTP {resp.status_code}: {resp.text[:160]}")
         content = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "")
@@ -763,8 +1090,8 @@ async def _call_direct_gemini_structured_batch(
     prev_context: List[str],
     settings: Dict[str, Any],
     gemini_keys: List[str],
+    glossary_text: str = "",
 ) -> Dict[int, str]:
-    """Direct Google Gemini Backup (Translation Only) — Strict JSON Schema ဖြင့် မြန်မြန်နှင့် အမှန်ကန်ဆုံး ဘာသာပြန်ခြင်း"""
     global _GEMINI_BACKUP_RR
     clean_keys = [k.strip() for k in (gemini_keys or []) if (k or "").strip()]
     if not clean_keys:
@@ -774,17 +1101,17 @@ async def _call_direct_gemini_structured_batch(
     _GEMINI_BACKUP_RR += 1
     ordered_keys = [clean_keys[(start_idx + i) % len(clean_keys)] for i in range(len(clean_keys))]
 
-    sys_p, user_msg, temp = _build_translation_prompts(items, prev_context, settings, for_structured_json=True)
+    sys_p, user_msg, temp = _build_translation_prompts(
+        items, prev_context, settings, for_structured_json=True, glossary_text=glossary_text
+    )
     valid_ids = {it["id"] for it in items}
-    src_by_id = {it["id"]: it["text"] for it in items}
-    dur_by_id = {it["id"]: float(it.get("dur", 10.0)) for it in items}
     target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
 
     payload = {
         "systemInstruction": {"parts": [{"text": sys_p}]},
         "contents": [{"parts": [{"text": user_msg}]}],
         "generationConfig": {
-            "temperature": temp,
+            "temperature": min(0.22, temp),
             "maxOutputTokens": 4096,
             "responseMimeType": "application/json",
             "responseSchema": {
@@ -823,23 +1150,21 @@ async def _call_direct_gemini_structured_batch(
                         continue
 
                     arr = json.loads(raw_txt)
-                    out: Dict[int, str] = {}
-                    bad_cnt = 0
+                    raw_parsed: Dict[int, str] = {}
                     if isinstance(arr, list):
                         for obj in arr:
                             if not isinstance(obj, dict) or "id" not in obj:
                                 continue
                             cid = int(obj["id"])
                             txt = str(obj.get("text") or "").strip()
-                            if cid in valid_ids:
-                                if _is_corrupted_translation(src_by_id.get(cid, ""), txt, target_lang, dur_by_id.get(cid, 10.0)):
-                                    bad_cnt += 1
-                                else:
-                                    out[cid] = txt
+                            if cid in valid_ids and txt:
+                                raw_parsed[cid] = txt
+
+                    out, bad_cnt, reason = _validate_translation_batch(raw_parsed, items, target_lang)
                     if out:
                         print(f"[Gemini Backup OK] {model_name} Key {ktag} -> {len(out)}/{len(items)} lines (rejected={bad_cnt})")
                         return out
-                    last_err = f"Gemini({model_name}) valid=0, rejected={bad_cnt}"
+                    last_err = f"Gemini({model_name}) rejected: {reason}"
                 except Exception as e:
                     last_err = f"Gemini({model_name}) err: {type(e).__name__}: {str(e)[:120]}"
                     continue
@@ -872,56 +1197,46 @@ async def translate_items_with_openai_caller(
     settings: Dict[str, Any],
     ai_caller: Callable,
     existing_map: Dict[int, str],
+    glossary_text: str = "",
 ) -> Dict[int, str]:
     todo = [it for it in items if it["id"] not in existing_map]
     if not todo:
         return {}
 
     valid_ids = {it["id"] for it in todo}
-    src_by_id = {it["id"]: it["text"] for it in todo}
-    dur_by_id = {it["id"]: float(it.get("dur", 10.0)) for it in todo}
     target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
 
-    sys_p, user_msg, temp = _build_translation_prompts(todo, prev_context, settings, for_structured_json=False)
+    sys_p, user_msg, temp = _build_translation_prompts(
+        todo, prev_context, settings, for_structured_json=False, glossary_text=glossary_text
+    )
     raw_reply = await ai_caller(
         [{"role": "system", "content": sys_p}, {"role": "user", "content": user_msg}],
         temperature=temp,
     )
     raw_parsed = _parse_id_line_reply(raw_reply, valid_ids)
-    parsed: Dict[int, str] = {}
-    bad_count = 0
-    for cid, txt in raw_parsed.items():
-        if _is_corrupted_translation(src_by_id.get(cid, ""), txt, target_lang, dur_by_id.get(cid, 10.0)):
-            bad_count += 1
-            print(f"[Quality Guard Rejected] ID [{cid}]: {txt[:70]}...")
-        else:
-            parsed[cid] = txt
-
-    if not parsed or (bad_count >= 2 and bad_count >= max(2, len(todo) // 2)):
-        raise RuntimeError(f"QUALITY_REJECTED: valid={len(parsed)}, bad={bad_count}")
-
+    parsed, bad_count, reason = _validate_translation_batch(raw_parsed, todo, target_lang)
+    if not parsed:
+        raise RuntimeError(f"QUALITY_REJECTED: {reason} (bad={bad_count})")
     return parsed
 
 
-async def run_10min_block_parallel_translator(
-    block_chunks_list: List[List[Dict[str, Any]]],
+async def run_5min_block_parallel_translator(
+    block_utterances: List[List[Dict[str, Any]]],
     settings: Dict[str, Any],
     deps: Dict[str, Any],
     gemini_keys: List[str],
     translated_map: Dict[int, str],
     block_events: List[asyncio.Event],
     on_progress: Optional[Callable[[int, int], None]] = None,
+    on_lines_translated: Optional[Callable[[List[int]], None]] = None,
 ):
     """
-    Dynamic Key-Scaled Parallel Translation Pool (10-Minute Blocks):
-    - Admin Panel တွင် ထည့်ထားသည့် Primary Key အရေအတွက်အတိုင်း Parallel Workers အလိုအလျောက် ဖွင့်မည်
-      (3 Keys -> 3 Parallel, 4 Keys -> 4 Parallel, 6 Keys -> 6 Parallel...)။
-    - 40/50/60 မိနစ် (Block 4/5/6+) ဗီဒီယိုများတွင် အရင်ပြီးသွားသော Key သည် အားသွားသည်နှင့်
-      Queue ထဲမှ နောက်ကျန် Block များကို ချက်ချင်း ဝင်ဆွဲပြီး ဆက်လုပ်ပေးမည်။
-    - Key တစ်ခု Error/Dead ဖြစ်ပါက ကျန်အားနေသော Key များ (သို့) Spare Key က ဝင်ကူမည်။
-      Primary Keys အားလုံး မရတော့မှသာ Direct Gemini Backup Pool (Dynamic Parallel) -> Secondary သို့ ဆင်းမည်။
+    Smart 5-Minute Parallel Translation Pool:
+    - <=6m -> 1 Key | 7-11m -> 2 Keys Parallel | 12-16m -> 3 Keys Parallel ...
+    - Key တစ်ခု Error တက်လျှင် ထို Block ကို Queue ထဲ ချက်ချင်းပြန်ထည့်ပြီး အရင်ဆုံးပြီးသည့် ကျန် Key က အစားဝင် ဘာသာပြန်ပေးမည်။
+    - ၁၂ ကြောင်း Page တစ်ခု ဘာသာပြန်ပြီးတိုင်း on_lines_translated ခေါ်၍ Parallel TTS ကို တန်းစတင်ပေးမည်။
     """
-    num_blocks = len(block_chunks_list)
+    num_blocks = len(block_utterances)
     primary_cfg = deps["get_primary_ai_config"]() if "get_primary_ai_config" in deps else None
     p_base = (primary_cfg or {}).get("base_url", "").strip()
     p_model = (primary_cfg or {}).get("model", "").strip()
@@ -929,6 +1244,9 @@ async def run_10min_block_parallel_translator(
     clean_gemini = list(dict.fromkeys(k.strip() for k in (gemini_keys or []) if (k or "").strip()))
     fallback_ai = deps["call_universal_ai"]
     fallback_supports_skip = "skip_primary" in inspect.signature(fallback_ai).parameters
+
+    target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
+    glossary_text = await extract_character_glossary(block_utterances, target_lang, clean_gemini)
 
     lock = asyncio.Lock()
     done_blocks = 0
@@ -938,25 +1256,21 @@ async def run_10min_block_parallel_translator(
     block_initial_ctx: Dict[int, List[str]] = {}
     block_queue: asyncio.Queue = asyncio.Queue()
 
-    for b_idx, b_chunks in enumerate(block_chunks_list):
+    for b_idx, b_utts in enumerate(block_utterances):
         speech_items = [
             {
-                "id": int(c["index"]),
-                "text": c["src_text"].strip(),
-                "dur": max(0.5, round(float(c["end"]) - float(c["start"]), 2)),
+                "id": int(u["utt_id"]),
+                "text": u["src_text"].strip(),
+                "dur": max(0.3, round(float(u["end"]) - float(u["start"]), 2)),
             }
-            for c in b_chunks
-            if (c.get("src_text") or "").strip()
+            for u in b_utts
+            if (u.get("src_text") or "").strip() and u.get("utt_id") is not None
         ]
         block_speech_items[b_idx] = speech_items
 
         prev_ctx: List[str] = []
         if b_idx > 0:
-            prev_speech = [
-                c["src_text"].strip()
-                for c in block_chunks_list[b_idx - 1]
-                if (c.get("src_text") or "").strip()
-            ]
+            prev_speech = [u["src_text"].strip() for u in block_utterances[b_idx - 1] if (u.get("src_text") or "").strip()]
             prev_ctx = prev_speech[-2:]
         block_initial_ctx[b_idx] = prev_ctx
 
@@ -971,6 +1285,14 @@ async def run_10min_block_parallel_translator(
     if not pending_blocks:
         return
 
+    async def _commit_lines(new_map: Dict[int, str]):
+        if not new_map:
+            return
+        async with lock:
+            translated_map.update(new_map)
+        if on_lines_translated:
+            on_lines_translated(list(new_map.keys()))
+
     async def _mark_block_done(b_idx: int, source_tag: str):
         nonlocal done_blocks
         async with lock:
@@ -978,59 +1300,91 @@ async def run_10min_block_parallel_translator(
                 pending_blocks.discard(b_idx)
                 done_blocks += 1
                 block_events[b_idx].set()
-                print(f"[10m-Block Done via {source_tag}] Block {b_idx + 1}/{num_blocks} ({len(block_speech_items[b_idx])} lines)")
+                print(f"[5m-Block Done via {source_tag}] Block {b_idx + 1}/{num_blocks} ({len(block_speech_items[b_idx])} lines)")
                 if on_progress:
                     on_progress(done_blocks, num_blocks)
 
     async def _call_backup_page(b_idx: int, todo_items: List[Dict[str, Any]], prev_ctx: List[str]) -> Dict[int, str]:
         if clean_gemini:
             try:
-                return await _call_direct_gemini_structured_batch(todo_items, prev_ctx, settings, clean_gemini)
+                return await _call_direct_gemini_structured_batch(
+                    todo_items, prev_ctx, settings, clean_gemini, glossary_text=glossary_text
+                )
             except Exception as ge:
+                if len(todo_items) > 4:
+                    try:
+                        mid = len(todo_items) // 2
+                        r1 = await _call_direct_gemini_structured_batch(
+                            todo_items[:mid], prev_ctx, settings, clean_gemini, glossary_text=glossary_text
+                        )
+                        r2 = await _call_direct_gemini_structured_batch(
+                            todo_items[mid:], [it["text"] for it in todo_items[max(0, mid - 2):mid]],
+                            settings, clean_gemini, glossary_text=glossary_text
+                        )
+                        merged = {**r1, **r2}
+                        if merged:
+                            return merged
+                    except Exception:
+                        pass
                 print(f"[Gemini Backup Warn] Block {b_idx + 1}: {type(ge).__name__}: {str(ge)[:120]} -> Universal Fallback")
 
-        async def _safe_univ(msgs: List[Dict[str, str]], temperature: float = 0.3) -> str:
+        async def _safe_univ(msgs: List[Dict[str, str]], temperature: float = 0.22) -> str:
             if fallback_supports_skip:
                 return await fallback_ai(msgs, temperature=temperature, skip_primary=True)
             return await fallback_ai(msgs, temperature=temperature)
 
-        return await translate_items_with_openai_caller(todo_items, prev_ctx, settings, _safe_univ, translated_map)
+        return await translate_items_with_openai_caller(
+            todo_items, prev_ctx, settings, _safe_univ, translated_map, glossary_text=glossary_text
+        )
+
+    async def _rescue_missing_lines(b_idx: int, missing: List[Dict[str, Any]], prev_ctx: List[str]):
+        if not missing:
+            return
+        try:
+            res = await _call_backup_page(b_idx, missing, prev_ctx)
+            await _commit_lines(res)
+        except Exception as e:
+            print(f"[Rescue Batch Err] Block {b_idx + 1}: {str(e)[:100]}")
+
+        still_left = [it for it in missing if it["id"] not in translated_map]
+        if still_left and len(still_left) > 1:
+            for k in range(0, len(still_left), 2):
+                mini = still_left[k:k + 2]
+                try:
+                    res_m = await _call_backup_page(b_idx, mini, prev_ctx)
+                    await _commit_lines(res_m)
+                except Exception:
+                    pass
+
+        final_left = [it for it in missing if it["id"] not in translated_map]
+        if final_left:
+            await _commit_lines({it["id"]: it["text"] for it in final_left})
 
     async def _finish_block_via_backup(b_idx: int):
-        """Block တစ်ခုလုံး၏ မပြီးသေးသော Page များကို Direct Gemini Backup -> Secondary ဖြင့် အပြီးသတ်ခြင်း"""
         speech_items = block_speech_items[b_idx]
         prev_ctx = list(block_initial_ctx[b_idx])
         for start_i in range(0, len(speech_items), TRANSLATION_PAGE_SIZE):
             page = speech_items[start_i:start_i + TRANSLATION_PAGE_SIZE]
             todo = [it for it in page if it["id"] not in translated_map]
             if todo:
-                res = await _call_backup_page(b_idx, todo, prev_ctx)
-                async with lock:
-                    translated_map.update(res)
+                try:
+                    res = await _call_backup_page(b_idx, todo, prev_ctx)
+                    await _commit_lines(res)
+                except Exception:
+                    pass
                 missing = [it for it in todo if it["id"] not in translated_map]
                 if missing:
-                    try:
-                        res2 = await _call_backup_page(b_idx, missing, prev_ctx)
-                        async with lock:
-                            translated_map.update(res2)
-                    except Exception:
-                        pass
-                    still_left = [it for it in missing if it["id"] not in translated_map]
-                    if still_left:
-                        async with lock:
-                            for it in still_left:
-                                translated_map[it["id"]] = it["text"]
+                    await _rescue_missing_lines(b_idx, missing, prev_ctx)
             prev_ctx = [it["text"] for it in page[-2:]]
         await _mark_block_done(b_idx, "Gemini/Backup")
 
-    # ၁။ Admin Panel Primary Keys အရေအတွက်အတိုင်း Dynamic Parallel Workers ဖွင့်မည်
     if p_base and p_model and unique_p_keys:
         num_primary_workers = max(1, min(len(unique_p_keys), len(pending_blocks), MAX_DYNAMIC_KEY_WORKERS))
         spare_keys = list(unique_p_keys[num_primary_workers:])
         print(
-            f"[Admin API Dynamic Pool] {len(pending_blocks)} Blocks (10m each) | "
-            f"Primary Keys {len(unique_p_keys)} ခု -> Worker {num_primary_workers} ခု Parallel စတင်မည် "
-            f"(Backup Gemini Keys: {len(clean_gemini)})"
+            f"[Admin API Smart-5m Pool] {len(pending_blocks)} Blocks (~5m each) | "
+            f"Model={p_model} | Primary Keys {len(unique_p_keys)} ခု -> Worker {num_primary_workers} ခု Parallel "
+            f"(Spare Keys: {len(spare_keys)}, Backup Gemini Keys: {len(clean_gemini)})"
         )
 
         async def _primary_key_worker(w_idx: int, initial_key: str):
@@ -1038,11 +1392,11 @@ async def run_10min_block_parallel_translator(
             key_num = w_idx + 1
             consec_fails = 0
             if w_idx > 0:
-                await asyncio.sleep(w_idx * 0.35)
+                await asyncio.sleep(w_idx * 0.25)
 
             while pending_blocks:
                 try:
-                    b_idx = await asyncio.wait_for(block_queue.get(), timeout=0.5)
+                    b_idx = await asyncio.wait_for(block_queue.get(), timeout=0.4)
                 except asyncio.TimeoutError:
                     continue
 
@@ -1050,8 +1404,8 @@ async def run_10min_block_parallel_translator(
                     block_queue.task_done()
                     continue
 
-                # Primary တွင် ၂ ကြိမ် မအောင်မြင်သော Block ကို Direct Gemini Backup ဆီ ချက်ချင်းလွှဲမည်
-                if block_attempts.get(b_idx, 0) >= 2:
+                # Primary Key များဖြင့် ၃ ကြိမ်စမ်းပြီး မအောင်မြင်မှသာ Backup ဆီ လွှဲမည်
+                if block_attempts.get(b_idx, 0) >= 3:
                     try:
                         await _finish_block_via_backup(b_idx)
                     finally:
@@ -1060,30 +1414,39 @@ async def run_10min_block_parallel_translator(
 
                 label = f"AdminKey#{key_num}"
 
-                async def _pinned_caller(messages: List[Dict[str, str]], temperature: float = 0.3) -> str:
+                async def _pinned_caller(messages: List[Dict[str, str]], temperature: float = 0.22) -> str:
                     return await _call_single_key_openai_api(label, p_base, p_model, cur_key, messages, temperature)
 
                 try:
                     speech_items = block_speech_items[b_idx]
                     prev_ctx = list(block_initial_ctx[b_idx])
+                    page_quality_rejects = 0
+
                     for start_i in range(0, len(speech_items), TRANSLATION_PAGE_SIZE):
                         page = speech_items[start_i:start_i + TRANSLATION_PAGE_SIZE]
                         todo = [it for it in page if it["id"] not in translated_map]
                         if todo:
-                            res = await translate_items_with_openai_caller(todo, prev_ctx, settings, _pinned_caller, translated_map)
-                            async with lock:
-                                translated_map.update(res)
+                            try:
+                                res = await translate_items_with_openai_caller(
+                                    todo, prev_ctx, settings, _pinned_caller, translated_map, glossary_text=glossary_text
+                                )
+                                await _commit_lines(res)
+                            except RuntimeError as q_err:
+                                if "QUALITY_REJECTED" in str(q_err):
+                                    page_quality_rejects += 1
+                                    print(
+                                        f"[{label} Loop/Quality Reject on Block {b_idx + 1} Page {start_i // TRANSLATION_PAGE_SIZE + 1}] "
+                                        f"{q_err} -> Direct Gemini Backup ဖြင့် ပြန်ပြန်မည်"
+                                    )
+                                    await _rescue_missing_lines(b_idx, todo, prev_ctx)
+                                    if page_quality_rejects >= 3:
+                                        raise
+                                else:
+                                    raise
 
                             missing = [it for it in todo if it["id"] not in translated_map]
                             if missing:
-                                res2 = await translate_items_with_openai_caller(missing, prev_ctx, settings, _pinned_caller, translated_map)
-                                async with lock:
-                                    translated_map.update(res2)
-                                still_left = [it for it in missing if it["id"] not in translated_map]
-                                if still_left:
-                                    async with lock:
-                                        for it in still_left:
-                                            translated_map[it["id"]] = it["text"]
+                                await _rescue_missing_lines(b_idx, missing, prev_ctx)
                         prev_ctx = [it["text"] for it in page[-2:]]
 
                     consec_fails = 0
@@ -1094,10 +1457,10 @@ async def run_10min_block_parallel_translator(
                     err_s = f"{type(exc).__name__}: {exc}"
                     low_e = err_s.lower()
                     block_attempts[b_idx] = block_attempts.get(b_idx, 0) + 1
-                    # မပြီးသေးသော Block ကို အားနေသည့် ကျန် Key များ ချက်ချင်းဝင်ကူနိုင်ရန် Queue ထဲ ပြန်ထည့်မည်
+                    # Error တက်သော Block ကို Queue ထဲ ချက်ချင်းပြန်ထည့်မည် -> အရင်ဆုံးပြီးသည့် ကျန် Key က အစားဝင် ဆွဲလုပ်မည်
                     await block_queue.put(b_idx)
                     block_queue.task_done()
-                    print(f"[{label} Fail on Block {b_idx + 1}] {err_s[:110]} -> ကျန်အားနေသော Key / Backup ဆီ လွှဲပေးသည်")
+                    print(f"[{label} Error on Block {b_idx + 1}] {err_s[:110]} -> အရင်ဆုံးပြီးသည့် ကျန် Key က အစားဝင်မည်")
 
                     is_fatal = ("http 401" in low_e) or ("http 403" in low_e) or ("quality_rejected" in low_e) or (consec_fails >= 2)
                     if is_fatal:
@@ -1109,19 +1472,18 @@ async def run_10min_block_parallel_translator(
                             consec_fails = 0
                             print(f"[Spare Key Swap] AdminKey#{key_num} အစားဝင် ဆက်လုပ်မည်")
                         else:
-                            print(f"[{label} Disabled] ကျန် Workers / Direct Gemini Backup က ဆက်လုပ်မည်")
+                            print(f"[{label} Disabled] အရင်ပြီးသည့် ကျန် Primary Key / Backup က ဆက်လုပ်မည်")
                             break
                     elif "http 429" in low_e:
-                        await asyncio.sleep(8.0)
+                        await asyncio.sleep(6.0)
                     else:
-                        await asyncio.sleep(2.0)
+                        await asyncio.sleep(1.5)
 
         await asyncio.gather(*(_primary_key_worker(i, unique_p_keys[i]) for i in range(num_primary_workers)))
 
-    # ၂။ Primary Keys အားလုံး မရတော့လျှင် / မထည့်ထားလျှင် Direct Gemini Backup Pool (Dynamic Parallel) ဖြင့် အပြီးသတ်မည်
     if pending_blocks:
         num_backup_workers = max(1, min(len(clean_gemini) if clean_gemini else 1, len(pending_blocks), MAX_DYNAMIC_KEY_WORKERS))
-        print(f"[Direct Gemini Backup Dynamic Pool] ကျန် {len(pending_blocks)} Blocks -> Worker {num_backup_workers} ခု Parallel စတင်မည်")
+        print(f"[Direct Gemini Backup Dynamic Pool] ကျန် {len(pending_blocks)} Blocks -> Worker {num_backup_workers} ခု Parallel")
 
         backup_queue: asyncio.Queue = asyncio.Queue()
         for b_idx in sorted(list(pending_blocks)):
@@ -1129,7 +1491,7 @@ async def run_10min_block_parallel_translator(
 
         async def _backup_worker(w_idx: int):
             if w_idx > 0:
-                await asyncio.sleep(w_idx * 0.3)
+                await asyncio.sleep(w_idx * 0.25)
             while True:
                 try:
                     b_idx = backup_queue.get_nowait()
@@ -1201,7 +1563,7 @@ async def init_online_instabox_workers(
     return ok, errs
 
 
-async def render_chunk_on_instabox(
+async def render_timeline_chunk_on_instabox(
     workers: List[str],
     secret: str,
     job_id: str,
@@ -1211,16 +1573,28 @@ async def render_chunk_on_instabox(
     target_dur: float,
     tw: int,
     th: int,
-    audio_mode: str,
+    timeline: List[Dict[str, Any]],
+    sub_audio_paths: List[Path],
     settings: Dict[str, Any],
-    tts_path: Optional[Path],
     ass_path: Optional[Path],
     out_mp4: Path,
     logo_path: Optional[Path] = None,
     wm_path: Optional[Path] = None,
     wm_t0: float = 0.0,
 ):
+    """~၁၀ စက္ကန့် Render Chunk + ၎င်းအတွင်းမှ စကားအသံအပိုင်းများအားလုံးကို Instabox ဆီ ပို့၍ Sync Render လုပ်ခြင်း"""
     headers = {"x-worker-secret": secret}
+    compact_tl = [
+        {
+            "rel_start": s["rel_start"],
+            "raw_dur": s["raw_dur"],
+            "target_dur": s["target_dur"],
+            "mode": s["mode"],
+            "audio_idx": s.get("audio_idx"),
+            "audio_speed": s.get("audio_speed", 1.0),
+        }
+        for s in timeline
+    ]
     data = {
         "job_id": job_id,
         "chunk_index": str(idx),
@@ -1229,14 +1603,16 @@ async def render_chunk_on_instabox(
         "target_dur": str(target_dur),
         "tw": str(tw),
         "th": str(th),
-        "audio_mode": audio_mode,
+        "audio_mode": "timeline",
         "wm_t0": str(wm_t0),
+        "timeline_json": json.dumps(compact_tl, ensure_ascii=False),
         "settings_json": json.dumps(settings, ensure_ascii=False),
     }
+
     last_err = ""
     for attempt in range(len(workers) * 3):
         target_worker = workers[(idx + attempt) % len(workers)]
-        files = {}
+        files_list = []
         try:
             async with httpx.AsyncClient(timeout=12.0, verify=False) as wake_c:
                 h_resp = await wake_c.get(f"{target_worker}/health")
@@ -1245,28 +1621,29 @@ async def render_chunk_on_instabox(
                     await asyncio.sleep(2.0)
                     continue
 
-            if audio_mode == "tts" and tts_path and tts_path.exists():
-                files["tts_audio"] = ("tts.mp3", tts_path.read_bytes(), "audio/mpeg")
+            for k, sp in enumerate(sub_audio_paths):
+                if sp.exists() and sp.stat().st_size > 100:
+                    files_list.append(("sub_audios", (f"sub_{k:03d}.mp3", sp.read_bytes(), "audio/mpeg")))
             if ass_path and ass_path.exists():
-                files["ass_file"] = ("sub.ass", ass_path.read_bytes(), "text/plain")
+                files_list.append(("ass_file", ("sub.ass", ass_path.read_bytes(), "text/plain")))
             if logo_path and logo_path.exists():
-                files["logo_file"] = ("logo.png", logo_path.read_bytes(), "image/png")
+                files_list.append(("logo_file", ("logo.png", logo_path.read_bytes(), "image/png")))
             if wm_path and wm_path.exists():
-                files["wm_file"] = ("wm.png", wm_path.read_bytes(), "image/png")
+                files_list.append(("wm_file", ("wm.png", wm_path.read_bytes(), "image/png")))
 
-            async with httpx.AsyncClient(timeout=90.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=120.0, verify=False) as client:
                 resp = await client.post(
                     f"{target_worker}/render-chunk",
                     headers=headers,
                     data=data,
-                    files=files if files else None,
+                    files=files_list if files_list else None,
                 )
                 if resp.status_code == 200 and len(resp.content) > 1000:
                     out_mp4.write_bytes(resp.content)
                     return
-                last_err = f"RENDER_SEG {target_worker} HTTP {resp.status_code}: {resp.text[:200]}"
+                last_err = f"RENDER_SEG {target_worker} HTTP {resp.status_code}: {resp.text[:220]}"
         except Exception as e:
-            last_err = f"RENDER_SEG {target_worker} err: {e}"
+            last_err = f"RENDER_SEG {target_worker} err: {type(e).__name__}: {e}"
             await asyncio.sleep(2.0)
     raise RuntimeError(f"RENDER_SEG #{idx}: {last_err}")
 
@@ -1291,6 +1668,7 @@ async def process_mingala_server_job(
     workers_init_task: Optional[asyncio.Task] = None
     keepalive_task: Optional[asyncio.Task] = None
     translator_task: Optional[asyncio.Task] = None
+    tts_tasks_by_uid: Dict[int, asyncio.Task] = {}
     render_tasks: List[asyncio.Task] = []
 
     def update_job(fields: Dict[str, Any]):
@@ -1298,7 +1676,7 @@ async def process_mingala_server_job(
 
     try:
         # ၁။ Instabox စက်များ ကြိုနှိုး + ၂၅ စက္ကန့်တစ်ခါ Keep-Alive
-        update_job({"status": "segmenting", "stage_text": "၁၀ မိနစ်အပိုင်းခွဲ Transcribe နှင့် Cloud Nodes နှိုးနေသည်..."})
+        update_job({"status": "segmenting", "stage_text": "Word-Level Dubbing Timestamp နှင့် Cloud Nodes နှိုးနေသည်..."})
         workers_init_task = asyncio.create_task(
             init_online_instabox_workers(job_id, worker_urls, worker_secret, public_base, wake_attempts=3, wake_delay=3.5)
         )
@@ -1329,31 +1707,38 @@ async def process_mingala_server_job(
         groq_keys = deps["get_groq_keys"]()
         gemini_keys = deps["get_gemini_keys"]() if "get_gemini_keys" in deps else []
 
-        # ၂။ ၁၀ မိနစ်တစ်ပိုင်းစီ Dynamic Key-Scaled Groq STT (Key ရှိသလောက် Parallel + အားတဲ့ Key ဆက်ဆွဲ)
+        # ၂။ Smart 5-Minute Parallel Word-Level Groq STT
         if needs_transcript:
-            est_blocks = max(1, math.ceil(total_dur / BLOCK_DURATION_SEC))
-            update_job({"stage_text": f"ဗီဒီယို {est_blocks} ပိုင်း (၁၀ မိနစ်စီ) ခွဲ၍ Groq STT ထုတ်နေသည်..."})
-            block_chunks_list, all_chunks = await transcribe_video_10min_blocks_groq(
+            est_blocks = compute_smart_5min_block_count(total_dur)
+            update_job({"stage_text": f"ဗီဒီယို {est_blocks} ပိုင်း (~၅ မိနစ်စီ) ခွဲ၍ Exact Word Timestamp ထုတ်နေသည်..."})
+            block_render_chunks, block_utterances, total_chunks = await transcribe_video_5min_blocks_groq(
                 input_path, total_dur, chunks_dir, groq_keys, gemini_keys
             )
         else:
-            all_chunks = await detect_speech_and_silent_chunks(str(input_path), target_len=10.0)
-            block_chunks_list = [all_chunks] if all_chunks else []
+            silent_chunks = build_silent_render_chunks(total_dur, target_chunk_sec=10.0)
+            block_render_chunks = [silent_chunks]
+            block_utterances = [[]]
+            total_chunks = len(silent_chunks)
 
-        total_chunks = len(all_chunks)
-        num_blocks = len(block_chunks_list)
+        num_blocks = len(block_render_chunks)
+        utt_by_id: Dict[int, Dict[str, Any]] = {}
+        for b_utts in block_utterances:
+            for u in b_utts:
+                if u.get("utt_id") is not None:
+                    utt_by_id[int(u["utt_id"])] = u
+        total_speech_utts = len(utt_by_id)
 
         update_job({
             "status": "processing",
             "total_chunks": total_chunks,
             "completed_chunks": 0,
             "active_slots": 0,
-            "stage_text": f"၁၀ မိနစ် Block ({num_blocks} ပိုင်း) ကို Admin Panel API Keys အရေအတွက်အလိုက် Parallel ဘာသာပြန်နေသည်...",
+            "stage_text": f"~၅ မိနစ် Block ({num_blocks} ပိုင်း) Parallel ဘာသာပြန် + တစ်ကြောင်းချင်း Parallel အသံထုတ်နေသည်...",
         })
 
-        # Voice Model (Gemini Voiceover ဖြုတ်ပြီး User ရွေးထားသော Edge TTS / Nara Mini သာ သုံးမည်)
         voice_id = settings.get("recap_voice", "aung_thu")
-        voice_speed = float(settings.get("voice_speed", 1.0))
+        user_voice_speed = float(settings.get("voice_speed", 1.0))
+        effective_voice_speed = max(0.75, min(1.55, round(user_voice_speed * NORMAL_VOICE_SPEED_MULT, 3)))
         ratio_map = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (720, 720), "4:5": (720, 900)}
         tw, th = ratio_map.get(settings.get("aspect_ratio", "9:16"), (720, 1280))
 
@@ -1382,6 +1767,8 @@ async def process_mingala_server_job(
         worker_settings = {k: v for k, v in settings.items() if k not in ("logo_base64", "wm_text_base64")}
         tts_parallel_sem = asyncio.Semaphore(MAX_PARALLEL_TTS)
         tts_paths_map: Dict[int, Path] = {}
+        tts_durs_map: Dict[int, float] = {}
+        tts_done_count = 0
 
         workers_ready = False
         slot_sem: Optional[asyncio.Semaphore] = None
@@ -1393,18 +1780,58 @@ async def process_mingala_server_job(
 
         def build_stage_text() -> str:
             node_tag = f"MINGALA Cloud ({len(online_workers)} Nodes)" if online_workers else "MINGALA Cloud"
+            tts_tag = f"အသံ {tts_done_count}/{total_speech_utts}" if (tool == "recap" and total_speech_utts > 0) else ""
+            extras = " | ".join(x for x in (producer_note, tts_tag) if x)
             return (
-                f"{node_tag}: {completed_count}/{total_chunks} Render | {producer_note}"
-                if producer_note
+                f"{node_tag}: {completed_count}/{total_chunks} Render | {extras}"
+                if extras
                 else f"{node_tag}: {completed_count}/{total_chunks} chunks Render နေသည်..."
             )
 
-        async def handle_one_chunk(chunk: Dict[str, Any]) -> Dict[str, Any]:
+        async def _synth_and_measure_utt(u: Dict[str, Any]):
+            nonlocal tts_done_count
+            txt = (u.get("translated_text") or "").strip()
+            uid = int(u["utt_id"])
+            if not txt:
+                return
+            out_p = chunks_dir / f"utt_{uid:05d}.mp3"
+            async with tts_parallel_sem:
+                await synthesize_mingala_voice(txt, voice_id, out_p, speed_mult=effective_voice_speed)
+                if out_p.exists() and out_p.stat().st_size > 100:
+                    await trim_tts_silence(out_p)
+                    info_a = await get_media_info(str(out_p))
+                    td = float(info_a.get("format", {}).get("duration", 0.0))
+                    if td > 0.05:
+                        tts_paths_map[uid] = out_p
+                        tts_durs_map[uid] = round(td, 3)
+            tts_done_count += 1
+            if tts_done_count % 8 == 0 or tts_done_count == total_speech_utts:
+                update_job({"stage_text": build_stage_text()})
+
+        def _trigger_streaming_parallel_tts(new_ids: List[int]):
+            """ဘာသာပြန်ပြီးသမျှ စကားတစ်ကြောင်းချင်းစီကို ၅ မိနစ် Block မစောင့်ဘဲ Parallel TTS ချက်ချင်းလွှတ်မည်"""
+            if tool != "recap":
+                return
+            for uid in new_ids:
+                if uid in tts_tasks_by_uid or uid not in utt_by_id:
+                    continue
+                u = utt_by_id[uid]
+                dur_u = max(0.3, float(u["end"]) - float(u["start"]))
+                raw_t = translated_map.get(uid, "")
+                clean_t = _sanitize_tts_text(u.get("src_text", ""), raw_t, dur_sec=dur_u)
+                u["translated_text"] = clean_t
+                if clean_t:
+                    tts_tasks_by_uid[uid] = asyncio.create_task(_synth_and_measure_utt(u))
+
+        async def handle_one_render_chunk(rc: Dict[str, Any]) -> Dict[str, Any]:
             nonlocal completed_count, active_count
-            idx = chunk["index"]
-            dur = max(0.35, round(chunk["end"] - chunk["start"], 3))
-            out_mp4 = chunks_dir / f"chunk_{idx:04d}.mp4"
-            ass_path = chunks_dir / f"sub_{idx:04d}.ass"
+            c_idx = rc["chunk_index"]
+            raw_dur = max(0.35, round(rc["end"] - rc["start"], 3))
+            target_dur = float(rc["_target_dur"])
+            timeline = rc["_timeline"]
+            sub_audio_paths: List[Path] = rc["_sub_audio_paths"]
+            out_mp4 = chunks_dir / f"chunk_{c_idx:04d}.mp4"
+            ass_path = chunks_dir / f"sub_{c_idx:04d}.ass"
 
             assert slot_sem is not None and render_sem is not None
             async with slot_sem:
@@ -1412,50 +1839,46 @@ async def process_mingala_server_job(
                     active_count += 1
                     update_job({"active_slots": active_count})
                 try:
-                    tts_path = tts_paths_map.get(idx)
-                    has_tts = tts_path is not None and tts_path.exists() and tts_path.stat().st_size > 100
-                    translated_text = (chunk.get("translated_text") or "").strip()
-
-                    if tool == "subtitle":
-                        target_dur, audio_mode = dur, ("orig" if has_orig_audio else "mute")
-                    elif has_tts:
-                        target_dur, audio_mode = float(chunk.get("_target_dur", dur)), "tts"
-                    else:
-                        target_dur = dur
-                        mute_silent = (not bool(settings.get("preserve_original_audio", False))) or (not has_orig_audio)
-                        audio_mode = "mute" if mute_silent else "orig"
-
                     active_ass: Optional[Path] = None
-                    if (settings.get("auto_caption") or tool == "subtitle") and translated_text:
-                        write_chunk_ass_subtitle(ass_path, translated_text, target_dur, tw, th, settings)
-                        if ass_path.exists() and ass_path.stat().st_size > 20:
+                    if settings.get("auto_caption") or tool == "subtitle":
+                        if write_timeline_ass_subtitle(ass_path, timeline, tw, th, settings):
                             active_ass = ass_path
 
                     async with render_sem:
-                        await render_chunk_on_instabox(
-                            workers=online_workers, secret=worker_secret, job_id=job_id,
-                            idx=idx, start=chunk["start"], raw_dur=dur, target_dur=target_dur,
-                            tw=tw, th=th, audio_mode=audio_mode, settings=worker_settings,
-                            tts_path=tts_path if audio_mode == "tts" else None,
-                            ass_path=active_ass, out_mp4=out_mp4,
-                            logo_path=logo_path, wm_path=wm_path, wm_t0=float(chunk.get("_wm_t0", 0.0)),
+                        await render_timeline_chunk_on_instabox(
+                            workers=online_workers,
+                            secret=worker_secret,
+                            job_id=job_id,
+                            idx=c_idx,
+                            start=rc["start"],
+                            raw_dur=raw_dur,
+                            target_dur=target_dur,
+                            tw=tw,
+                            th=th,
+                            timeline=timeline,
+                            sub_audio_paths=sub_audio_paths,
+                            settings=worker_settings,
+                            ass_path=active_ass,
+                            out_mp4=out_mp4,
+                            logo_path=logo_path,
+                            wm_path=wm_path,
+                            wm_t0=float(rc.get("_wm_t0", 0.0)),
                         )
 
-                    if tts_path:
-                        tts_path.unlink(missing_ok=True)
-                        tts_paths_map.pop(idx, None)
+                    for sp in sub_audio_paths:
+                        sp.unlink(missing_ok=True)
                     ass_path.unlink(missing_ok=True)
 
                     async with progress_lock:
                         completed_count += 1
                         update_job({"completed_chunks": completed_count, "stage_text": build_stage_text()})
-                    return {"index": idx, "path": str(out_mp4), "text": translated_text}
+                    return {"index": c_idx, "path": str(out_mp4)}
                 finally:
                     async with progress_lock:
                         active_count -= 1
                         update_job({"active_slots": active_count})
 
-        # ၃။ Dynamic Key-Scaled 10-Min Block Parallel Translator စတင်လွှတ်မည်
+        # ၃။ Smart 5-Min Parallel Translator စတင်လွှတ်မည် (ဘာသာပြန်ပြီးတိုင်း Streaming Parallel TTS တန်းစမည်)
         translated_map: Dict[int, str] = {}
         block_events: List[asyncio.Event] = [asyncio.Event() for _ in range(num_blocks)]
         translator_error: Optional[Exception] = None
@@ -1469,8 +1892,15 @@ async def process_mingala_server_job(
             async def _translator_supervisor():
                 nonlocal translator_error
                 try:
-                    await run_10min_block_parallel_translator(
-                        block_chunks_list, settings, deps, gemini_keys, translated_map, block_events, on_progress=_on_trans_progress
+                    await run_5min_block_parallel_translator(
+                        block_utterances,
+                        settings,
+                        deps,
+                        gemini_keys,
+                        translated_map,
+                        block_events,
+                        on_progress=_on_trans_progress,
+                        on_lines_translated=_trigger_streaming_parallel_tts,
                     )
                 except Exception as exc:
                     translator_error = exc
@@ -1483,56 +1913,119 @@ async def process_mingala_server_job(
             for ev in block_events:
                 ev.set()
 
-        # ၄။ Block 1 -> Block 2 -> ... အစဉ်အတိုင်း Parallel TTS (Edge/Nara) + Exact Timestamp Sync + ~10s Instabox Render
+        # ၄။ Block အလိုက် ပြီးသမျှ Parallel TTS စောင့်ယူ -> Bidirectional True-Dubbing Sync Timeline -> Instabox Render
         cum_t = 0.0
-        for b_idx, b_chunks in enumerate(block_chunks_list):
+        preserve_orig = bool(settings.get("preserve_original_audio", False))
+
+        for b_idx in range(num_blocks):
             for rt in render_tasks:
                 if rt.done() and not rt.cancelled():
                     exc_early = rt.exception()
                     if exc_early is not None:
                         raise exc_early
 
+            b_rchunks = block_render_chunks[b_idx]
+            b_utts = block_utterances[b_idx]
+
             if needs_transcript:
                 await block_events[b_idx].wait()
                 if translator_error is not None:
                     raise translator_error
-                for item in b_chunks:
-                    dur_i = max(0.5, float(item["end"]) - float(item["start"]))
-                    raw_t = translated_map.get(int(item["index"]), "")
-                    item["translated_text"] = _sanitize_tts_text(item.get("src_text", ""), raw_t, dur_sec=dur_i)
 
-                if tool == "recap":
-                    async with progress_lock:
-                        producer_note = f"Block {b_idx + 1}/{num_blocks} Parallel အသံထုတ်နေသည်..."
-                        update_job({"stage_text": build_stage_text()})
+                # ကျန်နေသော စာကြောင်းများရှိပါက Text & TTS Task သေချာစစ်ဆေးပြီး အားလုံးပြီးသည်အထိ စောင့်မည်
+                missing_trigger_ids = []
+                for u in b_utts:
+                    uid = int(u["utt_id"])
+                    if not u.get("translated_text"):
+                        dur_u = max(0.3, float(u["end"]) - float(u["start"]))
+                        u["translated_text"] = _sanitize_tts_text(u.get("src_text", ""), translated_map.get(uid, ""), dur_sec=dur_u)
+                    if tool == "recap" and uid not in tts_tasks_by_uid and u.get("translated_text"):
+                        missing_trigger_ids.append(uid)
+                if missing_trigger_ids:
+                    _trigger_streaming_parallel_tts(missing_trigger_ids)
 
-                    async def _synth_one_timestamp(c: Dict[str, Any]):
-                        txt = (c.get("translated_text") or "").strip()
-                        if not txt:
-                            return
-                        c_idx = c["index"]
-                        out_p = chunks_dir / f"tts_{c_idx:04d}.mp3"
-                        async with tts_parallel_sem:
-                            await synthesize_mingala_voice(txt, voice_id, out_p, speed_mult=voice_speed)
-                        if out_p.exists() and out_p.stat().st_size > 100:
-                            tts_paths_map[c_idx] = out_p
+                if tool == "recap" and b_utts:
+                    b_tts_tasks = [tts_tasks_by_uid[int(u["utt_id"])] for u in b_utts if int(u["utt_id"]) in tts_tasks_by_uid]
+                    if b_tts_tasks:
+                        await asyncio.gather(*b_tts_tasks)
 
-                    await asyncio.gather(*(_synth_one_timestamp(c) for c in b_chunks))
+            # ~၁၀ စက္ကန့် Render Chunk တစ်ခုချင်းစီအတွက် True-Dubbing Bidirectional Sync Timeline တွက်ချက်ခြင်း
+            for rc in b_rchunks:
+                c_start = rc["start"]
+                timeline: List[Dict[str, Any]] = []
+                sub_audio_paths: List[Path] = []
+                out_cursor = 0.0
 
-            async def _precalc_dur(c: Dict[str, Any]):
-                dur_c = max(0.35, round(c["end"] - c["start"], 3))
-                tp = tts_paths_map.get(c["index"])
-                if tool == "recap" and tp is not None and tp.exists() and tp.stat().st_size > 100:
-                    tinfo = await get_media_info(str(tp))
-                    td = float(tinfo.get("format", {}).get("duration", dur_c))
-                    c["_target_dur"] = round(max(dur_c, td), 3)
-                else:
-                    c["_target_dur"] = dur_c
+                for sub in rc["sub_segments"]:
+                    rel_s = max(0.0, round(sub["start"] - c_start, 3))
+                    raw_d = max(0.10, round(sub["end"] - sub["start"], 3))
+                    uid = sub.get("utt_id")
+                    txt = (sub.get("translated_text") or "").strip()
 
-            await asyncio.gather(*(_precalc_dur(c) for c in b_chunks))
-            for c in b_chunks:
-                c["_wm_t0"] = round(cum_t, 3)
-                cum_t += c["_target_dur"]
+                    if tool == "subtitle":
+                        mode = "orig" if has_orig_audio else "mute"
+                        target_d = raw_d
+                        audio_idx = None
+                        audio_speed = 1.0
+                        sub_dur = raw_d
+                    elif sub["type"] == "speech" and uid is not None and uid in tts_paths_map:
+                        tp = tts_paths_map.pop(uid)
+                        tts_d = tts_durs_map.pop(uid, raw_d)
+                        audio_idx = len(sub_audio_paths)
+                        sub_audio_paths.append(tp)
+                        mode = "tts"
+
+                        if tts_d <= raw_d:
+                            # မြန်မာအသံက ပါးစပ်လှုပ်ချိန်ထက် တိုနေလျှင် 0.90x အထိ နည်းနည်းပြန်ဆွဲဖြည့်ပြီး Video 1.0x ထားမည်
+                            target_d = raw_d
+                            if tts_d < raw_d * 0.96:
+                                audio_speed = round(max(MIN_DUB_AUDIO_SPEED, tts_d / raw_d), 4)
+                            else:
+                                audio_speed = 1.0
+                            sub_dur = round(min(target_d, tts_d / audio_speed), 3)
+                        elif tts_d <= raw_d * MAX_DUB_AUDIO_SPEED:
+                            # 1.20x အတွင်း ရှည်နေလျှင် Video လုံးဝမနှေးဘဲ (1.0x Original Speed) အသံကိုသာ ချောချောမွေ့မွေ့ ညှိမည်
+                            target_d = raw_d
+                            audio_speed = round(max(1.0, min(MAX_DUB_AUDIO_SPEED, tts_d / raw_d)), 4)
+                            sub_dur = round(min(target_d, tts_d / audio_speed), 3)
+                        else:
+                            # 1.20x ထက်ပိုရှည်မှသာ အသံ 1.20x + ထိုစကားအပိုင်း Video ကို 1.28x အထိ ညှိမည်
+                            max_slow_d = round(raw_d * MAX_VIDEO_SLOWDOWN, 3)
+                            needed_d_at_120 = round(tts_d / MAX_DUB_AUDIO_SPEED, 3)
+                            if needed_d_at_120 <= max_slow_d:
+                                target_d = needed_d_at_120
+                                audio_speed = MAX_DUB_AUDIO_SPEED
+                                sub_dur = target_d
+                            else:
+                                target_d = round(max(max_slow_d, tts_d / MAX_OVERFLOW_ATEMPO), 3)
+                                audio_speed = round(max(MAX_DUB_AUDIO_SPEED, min(MAX_OVERFLOW_ATEMPO, tts_d / target_d)), 4)
+                                sub_dur = round(min(target_d, tts_d / audio_speed), 3)
+                    else:
+                        # အသံတိတ် / Pause အပိုင်း -> Video 1.0x Normal Speed (Pause အတိအကျ ထိန်းထားမည်)
+                        mode = "orig" if (preserve_orig and has_orig_audio) else "mute"
+                        target_d = raw_d
+                        audio_idx = None
+                        audio_speed = 1.0
+                        sub_dur = raw_d
+
+                    timeline.append({
+                        "rel_start": rel_s,
+                        "raw_dur": raw_d,
+                        "target_dur": round(target_d, 3),
+                        "mode": mode,
+                        "audio_idx": audio_idx,
+                        "audio_speed": audio_speed,
+                        "out_start": round(out_cursor, 3),
+                        "sub_dur": round(sub_dur, 3),
+                        "text": txt,
+                    })
+                    out_cursor += target_d
+
+                rc["_timeline"] = timeline
+                rc["_sub_audio_paths"] = sub_audio_paths
+                rc["_target_dur"] = round(max(0.35, out_cursor), 3)
+                rc["_wm_t0"] = round(cum_t, 3)
+                cum_t += rc["_target_dur"]
 
             if not workers_ready:
                 async with progress_lock:
@@ -1546,8 +2039,8 @@ async def process_mingala_server_job(
                 render_sem = asyncio.Semaphore(node_capacity)
                 workers_ready = True
 
-            for c in b_chunks:
-                render_tasks.append(asyncio.create_task(handle_one_chunk(c)))
+            for rc in b_rchunks:
+                render_tasks.append(asyncio.create_task(handle_one_render_chunk(rc)))
 
             async with progress_lock:
                 producer_note = f"Block {b_idx + 1}/{num_blocks} Render လွှတ်ပြီး" if b_idx < num_blocks - 1 else ""
@@ -1646,6 +2139,9 @@ async def process_mingala_server_job(
     except Exception as exc:
         if translator_task is not None and not translator_task.done():
             translator_task.cancel()
+        for t in tts_tasks_by_uid.values():
+            if not t.done():
+                t.cancel()
         for t in render_tasks:
             if not t.done():
                 t.cancel()
@@ -1664,6 +2160,9 @@ async def process_mingala_server_job(
     finally:
         if translator_task is not None and not translator_task.done():
             translator_task.cancel()
+        for t in tts_tasks_by_uid.values():
+            if not t.done():
+                t.cancel()
         if keepalive_task is not None and not keepalive_task.done():
             keepalive_task.cancel()
         if workers_init_task is not None and not workers_init_task.done():
