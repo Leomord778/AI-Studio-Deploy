@@ -2389,6 +2389,7 @@ async def process_mingala_server_job(
         ins = video_history_col.insert_one(vid_doc)
         update_job({
             "status": "completed",
+            "sound_notified": False,
             "qa_report": {"passed": True, "errors": [], "warnings": [], "skipped": True},
             "video_id": str(ins.inserted_id),
             "result_url": f"/media/{dest_rel}",

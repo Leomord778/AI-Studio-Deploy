@@ -2545,46 +2545,147 @@ Format strictly as JSON ONLY:
                     setAdRendering(false);
                 }
             };
-            // Video ပြီးဆုံးပါက Alarm မြည်စေမည့် Function
-            const playMingalaAlarm = () => {
-                try {
-                    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-                    [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
-                        const osc = ctx.createOscillator();
-                        const gain = ctx.createGain();
-                        osc.type = 'triangle';
-                        osc.frequency.value = freq;
-                        gain.gain.setValueAtTime(0.25, ctx.currentTime + i * 0.16);
-                        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.16 + 0.35);
-                        osc.connect(gain);
-                        gain.connect(ctx.destination);
-                        osc.start(ctx.currentTime + i * 0.16);
-                        osc.stop(ctx.currentTime + i * 0.16 + 0.36);
-                    });
-                } catch (e) {}
-                if ("Notification" in window && Notification.permission === "granted") {
-                    new Notification("MINGALA AI Studio", { body: "သင့်ဗီဒီယို ဖန်တီးမှု ပြီးဆုံးပါပြီ! 48 နာရီအတွင်း Download ဆွဲထားပါ။" });
-                }
-            };
+            // --- 🔔 25s Custom Notification Sound + 1-Time Alert Lock ---
+         const [notiAlarmState, setNotiAlarmState] = useState({ active: false, title: '', secondsLeft: 25 });
+         const [notiSoundFile, setNotiSoundFile] = useState(null);
+         const [isUploadingNotiSound, setIsUploadingNotiSound] = useState(false);
+         const notiSoundVerRef = useRef('');
+         const notiAudioRef = useRef(null);
+         const notiStopTimerRef = useRef(null);
+         const notiTickTimerRef = useRef(null);
+         const notiBeepTimerRef = useRef(null);
 
-            // Server 20-Slot Jobs Status ကို ၃ စက္ကန့်တစ်ခါ စစ်ဆေးခြင်း
-            const fetchServerJobs = async () => {
-                if (!user || !sessionToken) return;
-                try {
-                    const res = await apiFetch('/api/mingala/jobs');
-                    if (!res.ok) return;
-                    const data = await res.json();
-                    const list = data.jobs || [];
-                    list.forEach(j => {
-                        if (j.status === 'completed' && !alertedJobsRef.current.has(j.job_id)) {
-                            alertedJobsRef.current.add(j.job_id);
-                            playMingalaAlarm();
-                            fetchUserData(user.email);
-                        }
-                    });
-                    setServerJobs(list);
-                } catch (e) {}
-            };
+         useEffect(() => {
+             notiSoundVerRef.current = (globalSettings.custom_noti_sound_ver || '').trim();
+         }, [globalSettings.custom_noti_sound_ver]);
+
+         const stopMingalaAlarm = () => {
+             if (notiStopTimerRef.current) { clearTimeout(notiStopTimerRef.current); notiStopTimerRef.current = null; }
+             if (notiTickTimerRef.current) { clearInterval(notiTickTimerRef.current); notiTickTimerRef.current = null; }
+             if (notiBeepTimerRef.current) { clearInterval(notiBeepTimerRef.current); notiBeepTimerRef.current = null; }
+             if (notiAudioRef.current) {
+                 try { notiAudioRef.current.pause(); notiAudioRef.current.currentTime = 0; } catch (e) {}
+                 notiAudioRef.current = null;
+             }
+             setNotiAlarmState({ active: false, title: '', secondsLeft: 25 });
+         };
+
+         useEffect(() => () => stopMingalaAlarm(), []);
+
+         const playFallbackBeepOnce = () => {
+             try {
+                 const ctx = new (window.AudioContext || window.webkitAudioContext)();
+                 [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
+                     const osc = ctx.createOscillator();
+                     const gain = ctx.createGain();
+                     osc.type = 'triangle';
+                     osc.frequency.value = freq;
+                     gain.gain.setValueAtTime(0.22, ctx.currentTime + i * 0.14);
+                     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.14 + 0.30);
+                     osc.connect(gain);
+                     gain.connect(ctx.destination);
+                     osc.start(ctx.currentTime + i * 0.14);
+                     osc.stop(ctx.currentTime + i * 0.14 + 0.32);
+                 });
+             } catch (e) {}
+         };
+
+         const playMingalaAlarm = (titleText = 'Recap ဗီဒီယို ပြီးဆုံးပါပြီ', isPreview = false) => {
+             stopMingalaAlarm();
+             const RING_SEC = 25;
+             let left = RING_SEC;
+             setNotiAlarmState({ active: true, title: titleText, secondsLeft: left });
+
+             const ver = notiSoundVerRef.current;
+             if (ver) {
+                 const audio = new Audio(`/api/notification-sound?v=${encodeURIComponent(ver)}`);
+                 audio.loop = true;
+                 notiAudioRef.current = audio;
+                 audio.play().catch(() => {
+                     playFallbackBeepOnce();
+                     notiBeepTimerRef.current = setInterval(playFallbackBeepOnce, 1800);
+                 });
+             } else {
+                 playFallbackBeepOnce();
+                 notiBeepTimerRef.current = setInterval(playFallbackBeepOnce, 1800);
+             }
+
+             notiTickTimerRef.current = setInterval(() => {
+                 left -= 1;
+                 if (left > 0) {
+                     setNotiAlarmState(prev => ({ ...prev, secondsLeft: left }));
+                 }
+             }, 1000);
+
+             notiStopTimerRef.current = setTimeout(() => {
+                 stopMingalaAlarm();
+             }, RING_SEC * 1000);
+
+             if (!isPreview && "Notification" in window && Notification.permission === "granted") {
+                 new Notification("MINGALA AI Studio", { body: `${titleText} — 48 နာရီအတွင်း Download ဆွဲထားပါ။` });
+             }
+         };
+
+         const uploadAdminNotiSound = async () => {
+             if (!notiSoundFile) { alert("အသံဖိုင် (MP3/WAV/M4A) အရင်ရွေးပေးပါ"); return; }
+             setIsUploadingNotiSound(true);
+             try {
+                 const fd = new FormData();
+                 fd.append('file', notiSoundFile);
+                 const res = await apiFetch('/api/admin/notification-sound', { method: 'POST', body: fd });
+                 const data = await res.json();
+                 if (!res.ok) throw new Error(data.detail || 'အသံတင်၍ မရပါ');
+                 setGlobalSettings(prev => ({
+                     ...prev,
+                     custom_noti_sound_ver: data.ver,
+                     custom_noti_sound_name: data.name
+                 }));
+                 notiSoundVerRef.current = data.ver;
+                 setNotiSoundFile(null);
+                 alert("✅ အချက်ပြအသံ အောင်မြင်စွာ ပြောင်းပြီးပါပြီ!");
+             } catch (e) {
+                 alert("Error: " + e.message);
+             } finally {
+                 setIsUploadingNotiSound(false);
+             }
+         };
+
+         const resetAdminNotiSound = async () => {
+             if (!confirm("Default အသံ ပြန်ထားမှာ သေချာပါသလား?")) return;
+             try {
+                 const res = await apiFetch('/api/admin/notification-sound', { method: 'DELETE' });
+                 if (res.ok) {
+                     stopMingalaAlarm();
+                     setGlobalSettings(prev => ({ ...prev, custom_noti_sound_ver: '', custom_noti_sound_name: '' }));
+                     notiSoundVerRef.current = '';
+                     alert("🔄 Default အသံ ပြန်ထားပြီးပါပြီ");
+                 }
+             } catch (e) {}
+         };
+
+         // Server 20-Slot Jobs Status ကို ၃ စက္ကန့်တစ်ခါ စစ်ဆေးခြင်း (အသစ်ပြီးမှ ၁ ကြိမ်တည်းသာမြည်)
+         const fetchServerJobs = async () => {
+             if (!user || !sessionToken) return;
+             try {
+                 const res = await apiFetch('/api/mingala/jobs');
+                 if (!res.ok) return;
+                 const data = await res.json();
+                 const list = data.jobs || [];
+                 const savedAlerted = new Set(getSafeStorage('mingala_sound_alerted_v2', []));
+                 for (const j of list) {
+                     if (j.status === 'completed' && j.sound_notified === false && !alertedJobsRef.current.has(j.job_id) && !savedAlerted.has(j.job_id)) {
+                         alertedJobsRef.current.add(j.job_id);
+                         savedAlerted.add(j.job_id);
+                         setSafeStorage('mingala_sound_alerted_v2', Array.from(savedAlerted).slice(-200));
+                         apiFetch(`/api/mingala/jobs/${encodeURIComponent(j.job_id)}/ack-sound`, { method: 'POST' }).catch(() => {});
+                         playMingalaAlarm(j.filename || 'Recap ဗီဒီယို ပြီးဆုံးပါပြီ', false);
+                         fetchUserData(user.email);
+                         break;
+                     }
+                 }
+                 setServerJobs(list);
+             } catch (e) {}
+         };
 
             useEffect(() => {
                 if (!user || !sessionToken) return;
@@ -5954,6 +6055,57 @@ Format strictly as JSON ONLY:
                                 {adminTab === 'pricing_ads' && (
                                     <div className={`p-6 rounded-3xl space-y-6 ${neoClass}`}>
                                         <h3 className="text-lg font-bold">Credit သတ်မှတ်ချက်၊ ငွေလက်ခံအကောင့်နှင့် ကြော်ငြာ (Ads) ဆက်တင်များ</h3>
+                                        {/* 🔔 Admin Custom 25s Notification Sound Uploader */}
+                                     <div className={`p-4 rounded-2xl ${neoPressedClass} space-y-3 border border-emerald-500/30`}>
+                                         <div className="flex flex-wrap justify-between items-center gap-2">
+                                             <div>
+                                                 <h4 className="text-sm font-bold text-emerald-400">🔔 Recap ပြီးဆုံးကြောင်း အချက်ပြအသံ (25s Noti Sound)</h4>
+                                                 <p className="text-[11px] opacity-75 mt-0.5">
+                                                     လက်ရှိအသံ: <b className="text-amber-400">{globalSettings.custom_noti_sound_ver ? (globalSettings.custom_noti_sound_name || 'Custom Audio') : 'Default (Built-in)'}</b>
+                                                 </p>
+                                             </div>
+                                             <span className="text-[10px] opacity-60">MP3 / WAV / M4A (Max 4MB)</span>
+                                         </div>
+                                         <input
+                                             type="file"
+                                             accept="audio/*"
+                                             onChange={(e) => setNotiSoundFile(e.target.files?.[0] || null)}
+                                             className="w-full p-2 border border-dashed rounded-xl text-xs"
+                                         />
+                                         <div className="flex flex-wrap gap-2">
+                                             <button
+                                                 type="button"
+                                                 disabled={!notiSoundFile || isUploadingNotiSound}
+                                                 onClick={uploadAdminNotiSound}
+                                                 className={`px-4 py-2 rounded-xl text-xs font-bold text-white shadow ${notiSoundFile && !isUploadingNotiSound ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-slate-600 cursor-not-allowed'}`}
+                                             >
+                                                 {isUploadingNotiSound ? 'တင်နေသည်...' : '💾 အသံသိမ်းမယ်'}
+                                             </button>
+                                             <button
+                                                 type="button"
+                                                 onClick={() => playMingalaAlarm('Admin စမ်းသပ်အသံ (25s)', true)}
+                                                 className="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold shadow"
+                                             >
+                                                 ▶️ စမ်းနားထောင် (25s)
+                                             </button>
+                                             <button
+                                                 type="button"
+                                                 onClick={stopMingalaAlarm}
+                                                 className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold shadow"
+                                             >
+                                                 ⏹️ အသံပိတ်မယ်
+                                             </button>
+                                             {globalSettings.custom_noti_sound_ver && (
+                                                 <button
+                                                     type="button"
+                                                     onClick={resetAdminNotiSound}
+                                                     className="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-xl text-xs font-bold"
+                                                 >
+                                                     🔄 Default ပြန်ထား
+                                                 </button>
+                                             )}
+                                         </div>
+                                     </div>
                                         <div className={`p-4 rounded-2xl ${neoPressedClass} col-span-full space-y-3 border border-indigo-500/30`}>
     <div className="flex flex-wrap justify-between items-center gap-2">
         <div>
@@ -6406,6 +6558,25 @@ Format strictly as JSON ONLY:
                                 </div>
                             </div>
                         )}
+                        {/* 🔔 User 25s Stoppable Notification Banner */}
+                     {notiAlarmState.active && (
+                         <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[999999] w-[92vw] max-w-md p-4 rounded-2xl bg-[#080F25] border-2 border-emerald-400 text-white shadow-[0_12px_36px_rgba(0,0,0,0.65)]">
+                             <div className="flex items-center justify-between gap-3">
+                                 <div className="min-w-0">
+                                     <p className="font-black text-sm text-emerald-400">🎬 Recap ဗီဒီယို ပြီးဆုံးပါပြီ!</p>
+                                     <p className="text-xs opacity-85 truncate mt-0.5">{notiAlarmState.title}</p>
+                                     <p className="text-[11px] text-amber-300 font-mono mt-1">🔔 အသံမြည်နေသည်... ({notiAlarmState.secondsLeft}s)</p>
+                                 </div>
+                                 <button
+                                     type="button"
+                                     onClick={stopMingalaAlarm}
+                                     className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-black text-xs whitespace-nowrap shadow-lg"
+                                 >
+                                     🔇 အသံပိတ်မယ်
+                                 </button>
+                             </div>
+                         </div>
+                     )}
                     </div>
                 </div>
             );

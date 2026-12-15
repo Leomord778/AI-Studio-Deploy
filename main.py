@@ -3268,6 +3268,80 @@ async def list_mingala_jobs(request: Request):
     return {"jobs": docs}
 
 
+# --- 🔔 CUSTOM NOTIFICATION SOUND (ADMIN UPLOAD + USER 1-TIME ACK) ---
+MAX_NOTI_SOUND_BYTES = 4 * 1024 * 1024  # အများဆုံး 4MB
+
+@app.post("/api/admin/notification-sound")
+async def admin_upload_notification_sound(request: Request, file: UploadFile = File(...)):
+    require_admin(request)
+    raw = await file.read()
+    await file.close()
+    if not raw or len(raw) < 200:
+        raise HTTPException(status_code=400, detail="အသံဖိုင် ဗလာဖြစ်နေပါသည်")
+    if len(raw) > MAX_NOTI_SOUND_BYTES:
+        raise HTTPException(status_code=413, detail="အသံဖိုင် 4MB ထက် မကြီးရပါ")
+
+    filename = file.filename or "noti_sound.mp3"
+    mime = (file.content_type or mimetypes.guess_type(filename)[0] or "audio/mpeg").strip()
+    if not mime.startswith("audio/"):
+        mime = "audio/mpeg"
+
+    ver = str(int(time.time()))
+    b64_data = base64.b64encode(raw).decode("ascii")
+
+    db["noti_assets"].update_one(
+        {"_id": "custom_noti_sound"},
+        {"$set": {"b64": b64_data, "mime": mime, "name": filename[:120], "ver": ver}},
+        upsert=True,
+    )
+    for k, v in [("custom_noti_sound_name", filename[:120]), ("custom_noti_sound_ver", ver)]:
+        settings_col.update_one({"key": k}, {"$set": {"value": v}}, upsert=True)
+
+    return {
+        "status": "success",
+        "name": filename[:120],
+        "ver": ver,
+        "url": f"/api/notification-sound?v={ver}",
+    }
+
+
+@app.delete("/api/admin/notification-sound")
+async def admin_reset_notification_sound(request: Request):
+    require_admin(request)
+    db["noti_assets"].delete_one({"_id": "custom_noti_sound"})
+    for k in ("custom_noti_sound_name", "custom_noti_sound_ver"):
+        settings_col.update_one({"key": k}, {"$set": {"value": ""}}, upsert=True)
+    return {"status": "success"}
+
+
+@app.get("/api/notification-sound")
+async def serve_notification_sound():
+    doc = db["noti_assets"].find_one({"_id": "custom_noti_sound"})
+    if not doc or not doc.get("b64"):
+        raise HTTPException(status_code=404, detail="Custom notification sound not set")
+    mime = doc.get("mime") or "audio/mpeg"
+    try:
+        audio_bytes = base64.b64decode(doc["b64"])
+    except Exception:
+        raise HTTPException(status_code=500, detail="Corrupted audio data")
+    return Response(
+        content=audio_bytes,
+        media_type=mime,
+        headers={"Cache-Control": "public, max-age=3600", "Accept-Ranges": "bytes"},
+    )
+
+
+@app.post("/api/mingala/jobs/{job_id}/ack-sound")
+async def ack_mingala_job_sound(job_id: str, request: Request):
+    email = get_request_email(request)
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", job_id)
+    video_jobs_col.update_one(
+        {"job_id": safe_id, "email": email},
+        {"$set": {"sound_notified": True}},
+    )
+    return {"status": "ok"}
+
+
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 10000))
