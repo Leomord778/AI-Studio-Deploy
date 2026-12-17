@@ -97,6 +97,13 @@ STATIC_ROOT.mkdir(parents=True, exist_ok=True)
 
 def current_utc(): 
     return datetime.now(timezone.utc)
+def format_mmt_time(dt, fmt: str = "%Y-%m-%d %I:%M %p") -> str:
+    if not dt or not isinstance(dt, datetime):
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    mmt = dt + timedelta(hours=6, minutes=30)
+    return mmt.strftime(fmt)
 
 def init_db():
     defaults = {
@@ -967,7 +974,7 @@ async def get_notifications(request: Request):
             "title": n.get("title", ""),
             "body": n.get("body", ""),
             "is_read": n.get("is_read", False),
-            "created_at": n.get("created_at").strftime("%Y-%m-%d %H:%M") if n.get("created_at") else ""
+            "created_at": format_mmt_time(n.get("created_at"), "%Y-%m-%d %I:%M %p")
         } for n in notifs],
         "unread_count": unread_count
     }
@@ -3264,7 +3271,7 @@ async def list_mingala_jobs(request: Request):
     docs = list(video_jobs_col.find({"email": email}, {"_id": 0}).sort("created_at", DESCENDING).limit(20))
     for d in docs:
         if isinstance(d.get("created_at"), datetime):
-            d["created_at"] = d["created_at"].strftime("%d/%m %H:%M")
+            d["created_at"] = format_mmt_time(d.get("created_at"), "%d/%m %I:%M %p")
     return {"jobs": docs}
 
 

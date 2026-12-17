@@ -122,12 +122,29 @@
                         radial-gradient(circle at 85% 15%, rgba(168, 85, 247, 0.18), transparent 45%),
                         linear-gradient(180deg, #040818 0%, #070E27 55%, #040818 100%) !important;
         }
+        html, body { max-width: 100vw; overflow-x: hidden !important; }
         .mingala-glass {
-            background: linear-gradient(145deg, rgba(14, 24, 58, 0.88), rgba(7, 13, 34, 0.94));
+            background: linear-gradient(145deg, rgba(14, 24, 58, 0.92), rgba(7, 13, 34, 0.96));
             backdrop-filter: blur(18px);
             -webkit-backdrop-filter: blur(18px);
-            border: 1px solid rgba(217, 173, 85, 0.28);
+            border: 1px solid rgba(217, 173, 85, 0.35);
             box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+            color: #F6DC93 !important;
+            max-width: 100%;
+            overflow-x: hidden;
+        }
+        .mingala-glass select,
+        .mingala-glass input[type="text"],
+        .mingala-glass input[type="password"],
+        .mingala-glass textarea {
+            color: #F6DC93 !important;
+        }
+        .mingala-glass select option {
+            background-color: #080F25;
+            color: #F6DC93;
+        }
+        .mingala-glass button:not(.mingala-gold-btn):not(.lux-gold-cta):not(.lux-navy-cta) {
+            color: #F6DC93;
         }
         .lux-pill {
             background: linear-gradient(180deg, #FFFFFF 0%, #FAF5E8 100%);
@@ -508,7 +525,7 @@
             return (
                 <div className="space-y-6">
                     <div className={`p-4 rounded-3xl flex flex-wrap items-center justify-between gap-4 ${neoClass}`}>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2 w-full">
                             <span className="text-xs font-bold opacity-70">ကာလရွေးချယ်ရန်:</span>
                             {['monthly', 'yearly', 'lifetime', 'custom'].map(p => (
                                 <button key={p} onClick={() => setRevPeriod(p)} className={`px-3 py-1.5 rounded-xl font-bold text-xs capitalize ${revPeriod === p ? 'bg-purple-600 text-white shadow-md' : neoBtnClass}`}>
@@ -3942,7 +3959,7 @@ Format strictly as JSON ONLY:
                         </aside>
 
                         {/* Main Content Area */}
-                        <main className="flex-1 md:pl-64">
+                        <main className="flex-1 min-w-0 w-full max-w-full overflow-x-hidden md:pl-64">
                             <div className="max-w-5xl mx-auto px-4 pt-3 md:pt-6 space-y-5">
 
                                 {/* Compact Announcement Ticker (စာရှိမှသာ ပါးပါးလေး ပြမည်) */}
@@ -3952,15 +3969,25 @@ Format strictly as JSON ONLY:
                                     </div>
                                 )}
 
-                                {/* Clean Centered MINGALA Hero Logo (အမည်းကွက် လုံးဝမပါ) */}
-                                <div onClick={() => navigateTo('home')} className="flex flex-col items-center text-center pt-1 pb-1 cursor-pointer select-none">
-                                    <MingalaLotusLogo className="w-28 h-20 -mb-2 drop-shadow-[0_4px_12px_rgba(217,173,85,0.35)]" />
-                                    <h1 className="text-3xl sm:text-4xl font-black tracking-[0.18em] mingala-gold-text leading-tight">
-                                        MINGALA
-                                    </h1>
-                                    <p className={`text-[10px] sm:text-xs font-bold tracking-[0.18em] uppercase mt-0.5 ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
-                                        AI VIDEO CREATION, SIMPLIFIED.
-                                    </p>
+                                {/* Top Bar: ဘယ်ဘက် ≡ Menu Bar + အလယ် MINGALA Logo အစစ် */}
+                                <div className="relative flex items-center justify-center pt-1 pb-2">
+                                    <button
+                                        onClick={() => setMobileMenuOpen(true)}
+                                        title="Menu"
+                                        className={`md:hidden absolute left-0 top-1 w-11 h-11 rounded-full flex items-center justify-center text-xl font-black transition hover:scale-105 ${isDark ? 'lux-pill-dark text-[#F6DC93]' : 'lux-pill text-amber-700'}`}
+                                    >
+                                        ≡
+                                    </button>
+
+                                    <div onClick={() => navigateTo('home')} className="cursor-pointer select-none flex flex-col items-center">
+                                        <div className="rounded-2xl overflow-hidden border-2 border-[#D9AD55]/70 shadow-[0_6px_22px_rgba(217,173,85,0.32)] bg-[#040818]">
+                                            <img
+                                                src="/static/mingala-logo.png"
+                                                alt="MINGALA"
+                                                className="h-20 sm:h-24 w-auto object-contain block"
+                                            />
+                                        </div>
+                                    </div>
                                 </div>
 
                                 {/* Top Action Row: [Keys] [Bell] --- [Avatar | Credits] [Theme Sun/Moon] */}
@@ -4505,13 +4532,13 @@ Format strictly as JSON ONLY:
                                                     <div><div className="flex justify-between mb-1"><span>Saturation</span><span className="text-[#F6DC93]">{manualAdjust.s}%</span></div><input type="range" min="0" max="300" value={manualAdjust.s} onChange={e => setManualAdjust({ ...manualAdjust, s: parseInt(e.target.value) })} className="w-full accent-[#D9AD55]" /></div>
                                                 </div>
 
-                                                <div className="flex gap-2.5 overflow-x-auto pb-2">
-                                                    {FILTERS.map(f => (
-                                                        <button key={f.id} type="button" onClick={() => setActiveFilter(f.css)} className={`shrink-0 p-2 rounded-2xl border-2 text-center ${activeFilter === f.css ? 'border-[#D9AD55] bg-[#D9AD55]/15' : 'border-white/10 bg-white/5'}`}>
-                                                            <div className="w-14 h-14 rounded-xl bg-cover bg-center mx-auto mb-1" style={{ filter: f.css, backgroundImage: 'url("https://images.unsplash.com/photo-1492691527719-9d1e07e534b4?auto=format&fit=crop&q=80&w=120")' }} />
-                                                            <span className="text-[11px] font-bold">{f.name}</span>
-                                                        </button>
-                                                    ))}
+                                                <div className="grid grid-cols-4 gap-2 w-full">
+                                                {FILTERS.map(f => (
+                                                <button key={f.id} type="button" onClick={() => setActiveFilter(f.css)} className={`p-1.5 rounded-2xl border-2 text-center min-w-0 ${activeFilter === f.css ? 'border-[#D9AD55] bg-[#D9AD55]/20' : 'border-white/15 bg-white/5'}`}>
+                                                <div className="w-11 h-11 rounded-xl bg-cover bg-center mx-auto mb-1" style={{ filter: f.css, backgroundImage: 'url("https://images.unsplash.com/photo-1492691527719-9d1e07e534b4?auto=format&fit=crop&q=80&w=120")' }} />
+                                                <span className="text-[10px] font-bold text-[#F6DC93] block truncate">{f.name}</span>
+                                                </button>
+                                                ))}
                                                 </div>
 
                                                 <div className="flex gap-2">
@@ -5567,9 +5594,9 @@ Format strictly as JSON ONLY:
 
                         {currentView === 'admin' && (userData?.role === 'admin' || user?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) && (
                             <div className="space-y-6">
-                                <div className="flex justify-between items-center border-b pb-4 border-current/10">
+                                <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-3 border-b pb-4 border-current/10 w-full">
                                     <h2 className="text-2xl font-black flex items-center gap-3 text-purple-500"><UsersIcon className="w-8 h-8"/> Admin Control Panel</h2>
-                                    <div className="flex gap-2 flex-wrap">
+                                    <div className="flex gap-1.5 flex-wrap w-full md:w-auto">
                                         <button key="overview" onClick={()=>setAdminTab('overview')} className={`px-4 py-2 rounded-xl font-bold text-xs ${adminTab==='overview' ? 'bg-purple-600 text-white shadow-lg' : neoBtnClass}`}>Overview</button>
                                         <button key="tool_switch" onClick={()=>setAdminTab('tool_switch')} className={`px-4 py-2 rounded-xl font-bold text-xs ${adminTab==='tool_switch' ? 'bg-purple-600 text-white shadow-lg' : neoBtnClass}`}>Tool Switcher</button>
                                         <button key="ai_providers" onClick={()=>setAdminTab('ai_providers')} className={`px-4 py-2 rounded-xl font-bold text-xs ${adminTab==='ai_providers' ? 'bg-purple-600 text-white shadow-lg' : neoBtnClass}`}>AI Providers</button>
