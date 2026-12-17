@@ -108,60 +108,98 @@
             background-clip: text;
             -webkit-text-fill-color: transparent;
         }
-        /* MINGALA Ultra-Premium Neon Glass Theme */
+        /* MINGALA Luxury Light (Cream & Gold) + Dark Theme */
+        .mingala-light-bg {
+            background-color: #FCF9F2 !important;
+            background-image:
+                radial-gradient(circle at 85% 8%, rgba(217, 173, 85, 0.20), transparent 42%),
+                radial-gradient(circle at 12% 22%, rgba(246, 220, 147, 0.22), transparent 45%),
+                radial-gradient(circle at 80% 85%, rgba(217, 173, 85, 0.16), transparent 48%),
+                linear-gradient(180deg, #FFFDF8 0%, #FBF6EC 55%, #F7EFE0 100%) !important;
+        }
         .mingala-shell-bg {
             background: radial-gradient(circle at 20% 0%, rgba(29, 99, 255, 0.22), transparent 45%),
                         radial-gradient(circle at 85% 15%, rgba(168, 85, 247, 0.18), transparent 45%),
                         linear-gradient(180deg, #040818 0%, #070E27 55%, #040818 100%) !important;
         }
         .mingala-glass {
-            background: linear-gradient(145deg, rgba(14, 24, 58, 0.86), rgba(7, 13, 34, 0.92));
+            background: linear-gradient(145deg, rgba(14, 24, 58, 0.88), rgba(7, 13, 34, 0.94));
             backdrop-filter: blur(18px);
             -webkit-backdrop-filter: blur(18px);
             border: 1px solid rgba(217, 173, 85, 0.28);
-            box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
         }
-        .mingala-pill-bar {
-            background: linear-gradient(90deg, rgba(12, 22, 54, 0.92), rgba(18, 33, 78, 0.88), rgba(12, 22, 54, 0.92));
-            backdrop-filter: blur(16px);
+        .lux-pill {
+            background: linear-gradient(180deg, #FFFFFF 0%, #FAF5E8 100%);
+            border: 1.2px solid rgba(201, 162, 77, 0.55);
+            box-shadow: 0 4px 14px rgba(169, 123, 42, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+            color: #1E293B;
+        }
+        .lux-pill-dark {
+            background: linear-gradient(90deg, rgba(12, 22, 54, 0.92), rgba(18, 33, 78, 0.90));
+            border: 1.2px solid rgba(217, 173, 85, 0.45);
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+            color: #F8FAFC;
+        }
+        .lux-gold-cta {
+            background: linear-gradient(180deg, #F3D999 0%, #D9AD55 55%, #C19137 100%);
+            color: #1C1917;
+            border: 1px solid rgba(255, 245, 214, 0.8);
+            box-shadow: 0 4px 12px rgba(185, 136, 46, 0.30);
+        }
+        .lux-navy-cta {
+            background: linear-gradient(180deg, #162447 0%, #0B132B 100%);
+            color: #F6DC93;
+            border: 1px solid rgba(217, 173, 85, 0.55);
+            box-shadow: 0 4px 12px rgba(11, 19, 43, 0.25);
+        }
+        .lux-card-blue {
+            background: linear-gradient(105deg, #FFFFFF 0%, #F4F8FF 58%, #E6F0FF 100%);
+            border: 1.4px solid #C2D7F6;
+            box-shadow: 0 8px 24px rgba(59, 130, 246, 0.08);
+        }
+        .lux-card-teal {
+            background: linear-gradient(105deg, #FFFFFF 0%, #F1FBF9 58%, #E1F7F2 100%);
+            border: 1.4px solid #BCE5DC;
+            box-shadow: 0 8px 24px rgba(20, 184, 166, 0.08);
+        }
+        .lux-card-purple {
+            background: linear-gradient(105deg, #FFFFFF 0%, #FBF5FF 58%, #F2E6FF 100%);
+            border: 1.4px solid #DEC4F7;
+            box-shadow: 0 8px 24px rgba(168, 85, 247, 0.08);
+        }
+        .lux-card-gold {
+            background: linear-gradient(105deg, #FFFFFF 0%, #FFFBF0 58%, #F9ECCD 100%);
+            border: 1.4px solid #E8CE95;
+            box-shadow: 0 8px 24px rgba(217, 173, 85, 0.12);
+        }
+        .lux-card-emerald {
+            background: linear-gradient(105deg, #FFFFFF 0%, #F0FDF7 58%, #DCFCE7 100%);
+            border: 1.4px solid #A7F3D0;
+            box-shadow: 0 8px 24px rgba(16, 185, 129, 0.08);
+        }
+        .lux-card-rose {
+            background: linear-gradient(105deg, #FFFFFF 0%, #FFF1F5 58%, #FFE4EC 100%);
+            border: 1.4px solid #FECDD3;
+            box-shadow: 0 8px 24px rgba(244, 63, 94, 0.08);
+        }
+        .lux-card-dark {
+            background: linear-gradient(120deg, rgba(15, 27, 64, 0.92), rgba(9, 16, 40, 0.95));
+            border: 1.4px solid rgba(217, 173, 85, 0.35);
+            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+        }
+        .lux-bottom-nav {
+            background: rgba(255, 253, 248, 0.94);
+            backdrop-filter: blur(18px);
+            -webkit-backdrop-filter: blur(18px);
+            border: 1px solid rgba(217, 173, 85, 0.35);
+            box-shadow: 0 -6px 26px rgba(169, 123, 42, 0.10);
+        }
+        .lux-bottom-nav-dark {
+            background: rgba(8, 15, 37, 0.95);
+            backdrop-filter: blur(18px);
             border: 1px solid rgba(217, 173, 85, 0.45);
-            box-shadow: 0 0 24px rgba(29, 99, 255, 0.25), inset 0 0 14px rgba(217, 173, 85, 0.12);
-        }
-        .neon-card-blue {
-            background: linear-gradient(125deg, rgba(12, 46, 128, 0.85) 0%, rgba(10, 24, 68, 0.92) 55%, rgba(16, 78, 180, 0.75) 100%);
-            border: 1.5px solid rgba(56, 189, 248, 0.65);
-            box-shadow: 0 8px 28px rgba(14, 165, 233, 0.28), inset 0 0 22px rgba(56, 189, 248, 0.18);
-        }
-        .neon-card-purple {
-            background: linear-gradient(125deg, rgba(88, 28, 135, 0.85) 0%, rgba(24, 14, 58, 0.92) 55%, rgba(147, 51, 234, 0.75) 100%);
-            border: 1.5px solid rgba(192, 132, 252, 0.65);
-            box-shadow: 0 8px 28px rgba(168, 85, 247, 0.28), inset 0 0 22px rgba(192, 132, 252, 0.18);
-        }
-        .neon-card-gold {
-            background: linear-gradient(125deg, rgba(146, 92, 16, 0.88) 0%, rgba(36, 22, 12, 0.92) 55%, rgba(217, 155, 38, 0.75) 100%);
-            border: 1.5px solid rgba(251, 191, 36, 0.7);
-            box-shadow: 0 8px 28px rgba(245, 158, 11, 0.28), inset 0 0 22px rgba(251, 191, 36, 0.2);
-        }
-        .neon-card-cyan {
-            background: linear-gradient(125deg, rgba(8, 112, 138, 0.85) 0%, rgba(9, 26, 56, 0.92) 55%, rgba(6, 182, 212, 0.75) 100%);
-            border: 1.5px solid rgba(34, 211, 238, 0.65);
-            box-shadow: 0 8px 28px rgba(6, 182, 212, 0.28), inset 0 0 22px rgba(34, 211, 238, 0.18);
-        }
-        .neon-card-emerald {
-            background: linear-gradient(125deg, rgba(6, 95, 70, 0.85) 0%, rgba(8, 26, 44, 0.92) 55%, rgba(16, 185, 129, 0.72) 100%);
-            border: 1.5px solid rgba(52, 211, 153, 0.65);
-            box-shadow: 0 8px 28px rgba(16, 185, 129, 0.25), inset 0 0 22px rgba(52, 211, 153, 0.16);
-        }
-        .neon-card-rose {
-            background: linear-gradient(125deg, rgba(136, 19, 55, 0.85) 0%, rgba(28, 12, 42, 0.92) 55%, rgba(244, 63, 94, 0.72) 100%);
-            border: 1.5px solid rgba(251, 113, 133, 0.65);
-            box-shadow: 0 8px 28px rgba(244, 63, 94, 0.25), inset 0 0 22px rgba(251, 113, 133, 0.16);
-        }
-        .mingala-bottom-nav {
-            background: linear-gradient(180deg, rgba(10, 18, 46, 0.95), rgba(5, 10, 26, 0.98));
-            backdrop-filter: blur(20px);
-            border: 1.5px solid rgba(217, 173, 85, 0.55);
-            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.75), 0 0 20px rgba(217, 173, 85, 0.2);
+            box-shadow: 0 -6px 26px rgba(0, 0, 0, 0.55);
         }
     </style>
 </head>
@@ -668,7 +706,7 @@
             const [adVideoUrl, setAdVideoUrl] = useState('');
             const adImageInputRef = useRef(null);
             const adVoiceInputRef = useRef(null);
-            const [isDark, setIsDark] = useState(() => getSafeStorage('theme', 'dark') === 'dark');
+            const [isDark, setIsDark] = useState(() => getSafeStorage('theme', 'light') === 'dark');
 
             const [engineLoading, setEngineLoading] = useState(false);
             const [engineLoadPercent, setEngineLoadPercent] = useState(0);
@@ -3624,37 +3662,130 @@ Format strictly as JSON ONLY:
                 }, 1000);
             };
 
+           
+            const MingalaLotusLogo = ({ className = "w-24 h-16" }) => (
+                <svg viewBox="0 0 160 105" className={className} fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <defs>
+                        <linearGradient id="mgGold" x1="0" y1="0" x2="160" y2="105" gradientUnits="userSpaceOnUse">
+                            <stop offset="0%" stopColor="#FFF0B8" />
+                            <stop offset="45%" stopColor="#D9AD55" />
+                            <stop offset="100%" stopColor="#9C6F1E" />
+                        </linearGradient>
+                    </defs>
+                    <path d="M38 66 A46 46 0 0 1 122 66" stroke="url(#mgGold)" strokeWidth="2.4" strokeLinecap="round" opacity="0.9" />
+                    <path d="M80 14 L83.5 29 L98 32.5 L83.5 36 L80 51 L76.5 36 L62 32.5 L76.5 29 Z" fill="url(#mgGold)" />
+                    <path d="M80 86 C64 78 52 58 55 34 C66 44 74 56 80 68 C86 56 94 44 105 34 C108 58 96 78 80 86 Z" stroke="url(#mgGold)" strokeWidth="4.5" fill="rgba(217,173,85,0.16)" strokeLinejoin="round" />
+                    <path d="M52 84 C36 80 24 68 20 52 C34 52 46 60 54 72" stroke="url(#mgGold)" strokeWidth="3.5" fill="rgba(217,173,85,0.12)" strokeLinecap="round" />
+                    <path d="M108 84 C124 80 136 68 140 52 C126 52 114 60 106 72" stroke="url(#mgGold)" strokeWidth="3.5" fill="rgba(217,173,85,0.12)" strokeLinecap="round" />
+                    <path d="M80 76 L85 84 L80 94 L75 84 Z" fill="url(#mgGold)" />
+                </svg>
+            );
+
+            const ToolCardArt = ({ type }) => {
+                if (type === 'recap') return (
+                    <svg viewBox="0 0 120 90" className="w-28 h-24 shrink-0 drop-shadow-md">
+                        <defs>
+                            <linearGradient id="reelG" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stopColor="#E2E8F0"/><stop offset="100%" stopColor="#64748B"/></linearGradient>
+                            <linearGradient id="stripG" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stopColor="#60A5FA"/><stop offset="100%" stopColor="#2563EB"/></linearGradient>
+                        </defs>
+                        <path d="M58 28 Q85 12 108 16 L112 36 Q86 32 62 46 Z" fill="url(#stripG)" opacity="0.88" />
+                        <circle cx="44" cy="48" r="28" fill="url(#reelG)" stroke="#475569" strokeWidth="2.5" />
+                        <circle cx="44" cy="48" r="21" fill="none" stroke="#94A3B8" strokeWidth="1.5" strokeDasharray="6 4" />
+                        <circle cx="44" cy="34" r="6" fill="#1E293B" /><circle cx="57" cy="44" r="6" fill="#1E293B" />
+                        <circle cx="52" cy="59" r="6" fill="#1E293B" /><circle cx="36" cy="59" r="6" fill="#1E293B" />
+                        <circle cx="31" cy="44" r="6" fill="#1E293B" /><circle cx="44" cy="48" r="5" fill="#F8FAFC" />
+                        <rect x="74" y="48" width="32" height="24" rx="5" fill="#EFF6FF" stroke="#60A5FA" strokeWidth="2" />
+                        <polygon points="87,54 87,66 97,60" fill="#3B82F6" />
+                    </svg>
+                );
+                if (type === 'subtitle') return (
+                    <svg viewBox="0 0 120 90" className="w-28 h-24 shrink-0 drop-shadow-md">
+                        <defs><linearGradient id="subG" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stopColor="#CCFBF1"/><stop offset="100%" stopColor="#5EEAD4"/></linearGradient></defs>
+                        <path d="M6 48 H18 L22 36 L26 60 L30 48 H114" stroke="#5EEAD4" strokeWidth="2.2" fill="none" opacity="0.85" />
+                        <rect x="28" y="24" width="66" height="44" rx="12" fill="url(#subG)" stroke="#2DD4BF" strokeWidth="2" />
+                        <polygon points="44,68 54,68 42,79" fill="#5EEAD4" />
+                        <rect x="40" y="36" width="42" height="4.5" rx="2" fill="#FFFFFF" />
+                        <rect x="40" y="45" width="34" height="4.5" rx="2" fill="#FFFFFF" opacity="0.9" />
+                        <rect x="40" y="54" width="24" height="4.5" rx="2" fill="#FFFFFF" opacity="0.8" />
+                        <rect x="74" y="14" width="32" height="20" rx="6" fill="#D9AD55" stroke="#FFFBEB" strokeWidth="1.5" />
+                        <text x="90" y="28" textAnchor="middle" fill="#FFFFFF" fontSize="11" fontWeight="900">CC</text>
+                    </svg>
+                );
+                if (type === 'tts') return (
+                    <svg viewBox="0 0 120 90" className="w-28 h-24 shrink-0 drop-shadow-md">
+                        <defs><linearGradient id="micG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#F6DC93"/><stop offset="55%" stopColor="#C084FC"/><stop offset="100%" stopColor="#7E22CE"/></linearGradient></defs>
+                        <path d="M12 46 Q26 24 38 46 T62 46 T86 46 T110 46" stroke="#C084FC" strokeWidth="3" fill="none" opacity="0.65" />
+                        <rect x="48" y="14" width="24" height="38" rx="12" fill="url(#micG)" stroke="#A855F7" strokeWidth="2" />
+                        <path d="M40 42 A20 20 0 0 0 80 42" stroke="#D9AD55" strokeWidth="3.5" fill="none" strokeLinecap="round" />
+                        <line x1="60" y1="62" x2="60" y2="75" stroke="#D9AD55" strokeWidth="3.5" />
+                        <ellipse cx="60" cy="77" rx="16" ry="4" fill="#D9AD55" />
+                        <text x="88" y="28" fontSize="16" fill="#A855F7">♫</text>
+                    </svg>
+                );
+                if (type === 'leaderboard') return (
+                    <svg viewBox="0 0 120 90" className="w-28 h-24 shrink-0 drop-shadow-md">
+                        <rect x="14" y="50" width="28" height="30" rx="5" fill="#CBD5E1" stroke="#94A3B8" strokeWidth="1.5" />
+                        <text x="28" y="69" textAnchor="middle" fill="#334155" fontSize="10" fontWeight="900">2nd</text>
+                        <rect x="45" y="36" width="32" height="44" rx="5" fill="#F3D999" stroke="#C19137" strokeWidth="1.8" />
+                        <text x="61" y="61" textAnchor="middle" fill="#78350F" fontSize="11" fontWeight="900">1st</text>
+                        <rect x="80" y="56" width="26" height="24" rx="5" fill="#DDA178" stroke="#B45309" strokeWidth="1.5" />
+                        <text x="93" y="72" textAnchor="middle" fill="#FFFFFF" fontSize="10" fontWeight="900">3rd</text>
+                        <text x="61" y="30" textAnchor="middle" fontSize="22">👑</text>
+                        <text x="28" y="45" textAnchor="middle" fontSize="16">🏆</text>
+                        <text x="93" y="51" textAnchor="middle" fontSize="15">🏅</text>
+                    </svg>
+                );
+                if (type === 'downloader') return <div className="w-20 h-20 rounded-2xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center text-4xl shrink-0">📥</div>;
+                return <div className="w-20 h-20 rounded-2xl bg-rose-500/15 border border-rose-400/40 flex items-center justify-center text-4xl shrink-0">⚡</div>;
+            };
+
             const dynamicHomeTools = [
                 globalSettings.tool_status_recap !== 'false' && {
                     id: 'recap',
                     title: 'Recap Tool',
-                    desc: 'Summarize videos into key points',
-                    cardCls: 'neon-card-blue',
-                    icon: '🎬',
+                    desc: 'AI Movie Recap Creator',
+                    badge: '⚡ AI CINEMATIC',
+                    badgeCls: 'bg-blue-100 text-blue-700 border-blue-200',
+                    cta: 'CREATE RECAP →',
+                    ctaCls: 'lux-gold-cta',
+                    cardCls: 'lux-card-blue',
+                    art: 'recap',
                     onClick: () => { setRecapStep(1); navigateTo('recap'); }
                 },
                 globalSettings.tool_status_subtitle !== 'false' && {
                     id: 'subtitle',
                     title: 'Subtitle Tool',
-                    desc: 'Add subtitles to your videos',
-                    cardCls: 'neon-card-purple',
-                    icon: 'CC',
+                    desc: 'AI Auto Subtitle & Burn-in',
+                    badge: '✓ 99.8% ACCURACY',
+                    badgeCls: 'bg-teal-100 text-teal-700 border-teal-200',
+                    cta: 'BURN SUBTITLES →',
+                    ctaCls: 'lux-gold-cta',
+                    cardCls: 'lux-card-teal',
+                    art: 'subtitle',
                     onClick: () => { setRecapStep(1); navigateTo('subtitle'); }
                 },
                 globalSettings.tool_status_tts !== 'false' && {
                     id: 'tts',
                     title: 'Text to Speech',
-                    desc: 'Convert text to natural speech',
-                    cardCls: 'neon-card-gold',
-                    icon: '🎙️',
+                    desc: 'Change Words to Natural Speech',
+                    badge: '🎙️ STUDIO AI VOICES',
+                    badgeCls: 'bg-purple-100 text-purple-700 border-purple-200',
+                    cta: 'GENERATE VOICE →',
+                    ctaCls: 'lux-gold-cta',
+                    cardCls: 'lux-card-purple',
+                    art: 'tts',
                     onClick: () => navigateTo('tts')
                 },
                 String(globalSettings.tool_status_leaderboard) !== 'false' && {
                     id: 'leaderboard',
                     title: 'Invite & Win',
-                    desc: 'Invite friends & win rewards',
-                    cardCls: 'neon-card-cyan',
-                    icon: '🎁',
+                    desc: 'Weekly Top 10 Leaderboard Rewards',
+                    badge: '🪙 WEEKLY CREDITS POOL',
+                    badgeCls: 'bg-amber-100 text-amber-800 border-amber-200',
+                    cta: 'JOIN LEADERBOARD →',
+                    ctaCls: 'lux-navy-cta',
+                    cardCls: 'lux-card-gold',
+                    art: 'leaderboard',
                     onClick: async () => {
                         navigateTo('leaderboard');
                         try { const res = await apiFetch('/api/leaderboard/weekly'); setLeaderboardData(await res.json()); } catch (e) {}
@@ -3663,17 +3794,25 @@ Format strictly as JSON ONLY:
                 String(globalSettings.tool_status_downloader) !== 'false' && {
                     id: 'downloader',
                     title: 'Video Downloader',
-                    desc: 'Download HD videos quickly',
-                    cardCls: 'neon-card-emerald',
-                    icon: '📥',
+                    desc: 'YouTube, TikTok & RedNote HD',
+                    badge: '📥 FAST DOWNLOAD',
+                    badgeCls: 'bg-emerald-100 text-emerald-700 border-emerald-200',
+                    cta: 'OPEN DOWNLOADER →',
+                    ctaCls: 'lux-gold-cta',
+                    cardCls: 'lux-card-emerald',
+                    art: 'downloader',
                     onClick: () => navigateTo('downloader')
                 },
                 String(globalSettings.tool_status_animator) !== 'false' && {
                     id: 'animator',
                     title: 'Ads Animator',
                     desc: 'AI Motion & UI Video Generator',
-                    cardCls: 'neon-card-rose',
-                    icon: '⚡',
+                    badge: '✨ MOTION ADS',
+                    badgeCls: 'bg-rose-100 text-rose-700 border-rose-200',
+                    cta: 'CREATE AD →',
+                    ctaCls: 'lux-gold-cta',
+                    cardCls: 'lux-card-rose',
+                    art: 'animator',
                     onClick: () => navigateTo('animator')
                 }
             ].filter(Boolean);
@@ -3692,7 +3831,7 @@ Format strictly as JSON ONLY:
             ];
 
             return (
-                <div className="min-h-screen font-sans mingala-shell-bg text-slate-100 relative pb-28 md:pb-10 overflow-x-hidden">
+                <div className={`min-h-screen font-sans relative pb-28 md:pb-10 overflow-x-hidden transition-colors duration-300 ${isDark ? 'mingala-shell-bg text-slate-100' : 'mingala-light-bg text-slate-800'}`}>
 
                     {/* 📱 Mobile Slide-out Menu Drawer (User & Admin API Keys ပါဝင်သည်) */}
                     {mobileMenuOpen && (
@@ -3806,71 +3945,76 @@ Format strictly as JSON ONLY:
                         <main className="flex-1 md:pl-64">
                             <div className="max-w-5xl mx-auto px-4 pt-3 md:pt-6 space-y-5">
 
-                                {globalSettings.announcement && (
-                                    <div className="marquee-container rounded-2xl border border-[#D9AD55]/30" style={{ backgroundColor: globalSettings.marquee_bg || '#1e1b4b', color: globalSettings.marquee_color || '#F6DC93' }}>
-                                        <div className="marquee-content text-xs">{globalSettings.announcement}</div>
+                                {/* Compact Announcement Ticker (စာရှိမှသာ ပါးပါးလေး ပြမည်) */}
+                                {globalSettings.announcement && globalSettings.announcement.trim() && (
+                                    <div className={`marquee-container py-1.5 rounded-full text-[11px] border ${isDark ? 'bg-[#0E1838]/90 border-[#D9AD55]/30 text-[#F6DC93]' : 'bg-amber-50/90 border-[#D9AD55]/40 text-amber-900'}`}>
+                                        <div className="marquee-content">{globalSettings.announcement}</div>
                                     </div>
                                 )}
 
-                                {/* Top Header Bar */}
-                                <div className="flex items-center justify-between">
-                                    <button onClick={() => setMobileMenuOpen(true)} className="md:hidden w-11 h-11 rounded-full mingala-glass flex items-center justify-center border border-[#D9AD55]/40 text-[#F6DC93]">
-                                        <span className="text-xl font-bold">≡</span>
-                                    </button>
-
-                                    <div className="hidden md:flex items-center gap-2 text-xs text-slate-300">
-                                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                                        <span className="font-semibold text-[#F6DC93]">MINGALA AI Studio</span>
-                                        <span className="opacity-50">|</span>
-                                        <span className="opacity-75">{isPremiumUser ? '👑 Premium Unlocked' : 'Standard Mode'}</span>
-                                    </div>
-
-                                    <div onClick={() => navigateTo('home')} className="md:hidden flex flex-col items-center cursor-pointer">
-                                        <img src="/static/mingala-logo.png" alt="MINGALA" className="w-20 h-20 object-contain drop-shadow-[0_0_22px_rgba(217,173,85,0.5)]" />
-                                        <h1 className="text-2xl font-black tracking-[0.2em] mingala-gold-text leading-none">MINGALA</h1>
-                                        <p className="text-[8px] tracking-[0.18em] text-[#F6DC93] uppercase mt-1">INNOVATION • CREATIVITY • FUTURE</p>
-                                        <p className="text-[7px] tracking-[0.24em] text-slate-300 uppercase">MYANMAR • BEYOND</p>
-                                    </div>
-
-                                    <div className="flex items-center gap-2">
-                                        {user && (
-                                            <button onClick={openNotiModalHandler} className="w-11 h-11 rounded-full mingala-glass flex items-center justify-center relative border border-[#D9AD55]/40">
-                                                <Bell className="w-5 h-5 text-[#F6DC93]" />
-                                                {unreadNotiCount > 0 && <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 bg-red-500 rounded-full animate-ping"></span>}
-                                            </button>
-                                        )}
-                                    </div>
+                                {/* Clean Centered MINGALA Hero Logo (အမည်းကွက် လုံးဝမပါ) */}
+                                <div onClick={() => navigateTo('home')} className="flex flex-col items-center text-center pt-1 pb-1 cursor-pointer select-none">
+                                    <MingalaLotusLogo className="w-28 h-20 -mb-2 drop-shadow-[0_4px_12px_rgba(217,173,85,0.35)]" />
+                                    <h1 className="text-3xl sm:text-4xl font-black tracking-[0.18em] mingala-gold-text leading-tight">
+                                        MINGALA
+                                    </h1>
+                                    <p className={`text-[10px] sm:text-xs font-bold tracking-[0.18em] uppercase mt-0.5 ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
+                                        AI VIDEO CREATION, SIMPLIFIED.
+                                    </p>
                                 </div>
 
-                                {/* Status Pill Bar */}
+                                {/* Top Action Row: [Keys] [Bell] --- [Avatar | Credits] [Theme Sun/Moon] */}
                                 {user && (
-                                    <div className="mingala-pill-bar rounded-full px-3 py-2 flex items-center justify-between gap-2">
-                                        <button onClick={() => setShowProfile(true)} className="flex items-center gap-2.5 min-w-0 text-left">
-                                            <div className="w-11 h-11 rounded-full p-0.5 bg-gradient-to-tr from-[#A97B2A] to-[#F6DC93] shrink-0">
-                                                <img src="/static/mingala-logo.png" alt="Profile" className="w-full h-full rounded-full object-contain bg-[#050A1F]" />
-                                            </div>
-                                            <div className="min-w-0">
-                                                <div className="flex items-center gap-1.5">
-                                                    <span className="font-black text-sm tracking-wider text-white truncate">MINGALA</span>
-                                                    <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-                                                </div>
-                                                <p className="text-[10px] text-slate-300 truncate">AI Video Creation, Simplified.</p>
-                                            </div>
-                                        </button>
-
-                                        <div className="flex items-center gap-3 shrink-0">
-                                            <button onClick={() => setShowSettings(!showSettings)} className="flex flex-col items-center justify-center px-2 text-[#F6DC93] hover:scale-105 transition">
-                                                <KeyIcon className="w-5 h-5 text-amber-400" />
-                                                <span className="text-[10px] font-bold">Keys</span>
+                                    <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                            <button
+                                                onClick={() => setShowSettings(!showSettings)}
+                                                className={`px-3.5 py-2.5 rounded-full flex items-center gap-2 text-xs font-bold transition hover:scale-105 ${isDark ? 'lux-pill-dark' : 'lux-pill'}`}
+                                            >
+                                                <KeyIcon className="w-4 h-4 text-amber-500" />
+                                                <span>Keys</span>
                                             </button>
 
-                                            <div className="text-right leading-tight">
-                                                <div className="text-sm sm:text-base font-black text-white font-mono">{userData?.credits || 0}</div>
-                                                <div className="text-[10px] font-black text-[#F6DC93]">Credits</div>
+                                            <button
+                                                onClick={openNotiModalHandler}
+                                                className={`w-11 h-11 rounded-full flex items-center justify-center relative transition hover:scale-105 ${isDark ? 'lux-pill-dark' : 'lux-pill'}`}
+                                                title="အသိပေးချက်များ"
+                                            >
+                                                <Bell className="w-5 h-5 text-amber-600" />
+                                                {unreadNotiCount > 0 && (
+                                                    <span className="absolute -top-1 -right-1 min-w-[20px] h-5 px-1 rounded-full bg-orange-500 text-white text-[10px] font-black flex items-center justify-center shadow">
+                                                        {unreadNotiCount}
+                                                    </span>
+                                                )}
+                                            </button>
+                                        </div>
+
+                                        <div className="flex items-center gap-2">
+                                            <div className={`pl-1.5 pr-3.5 py-1.5 rounded-full flex items-center gap-2.5 ${isDark ? 'lux-pill-dark' : 'lux-pill'}`}>
+                                                <button
+                                                    onClick={() => setMobileMenuOpen(true)}
+                                                    className="w-8 h-8 rounded-full bg-slate-500 text-white font-black text-xs flex items-center justify-center overflow-hidden shrink-0"
+                                                    title="Menu & Profile"
+                                                >
+                                                    {user.picture
+                                                        ? <img src={user.picture} alt="U" className="w-full h-full object-cover" />
+                                                        : (user.name || 'M').charAt(0).toUpperCase()}
+                                                </button>
+                                                <button onClick={() => setBuyModalOpen(true)} className="text-left leading-tight">
+                                                    <div className="text-xs sm:text-sm font-black font-mono">{Number(userData?.credits || 0).toLocaleString()}</div>
+                                                    <div className="text-[10px] font-semibold opacity-75 flex items-center gap-1">
+                                                        <span>Credits</span>
+                                                        <span className="text-amber-500">🪙</span>
+                                                    </div>
+                                                </button>
                                             </div>
 
-                                            <button onClick={() => setBuyModalOpen(true)} className="w-9 h-9 rounded-full mingala-gold-btn flex items-center justify-center font-black text-xl shadow-lg hover:scale-105 transition" title="Topup Credits">
-                                                +
+                                            <button
+                                                onClick={() => setIsDark(!isDark)}
+                                                className={`w-11 h-11 rounded-full flex items-center justify-center transition hover:scale-105 ${isDark ? 'lux-pill-dark' : 'lux-pill'}`}
+                                                title="Light / Dark Theme ပြောင်းရန်"
+                                            >
+                                                {isDark ? <Sun className="w-5 h-5 text-amber-400" /> : <Moon className="w-5 h-5 text-amber-600" />}
                                             </button>
                                         </div>
                                     </div>
@@ -4054,50 +4198,50 @@ Format strictly as JSON ONLY:
 
                         {/* ================= HOME VIEW ================= */}
                                 {currentView === 'home' && (
-                                    <div className="space-y-5">
+                                    <div className="space-y-4">
                                         {!user ? (
-                                            <div className="p-10 rounded-3xl mingala-glass flex flex-col items-center max-w-md mx-auto text-center space-y-5 my-8">
-                                                <img src="/static/mingala-logo.png" alt="MINGALA" className="w-24 h-24 object-contain" />
+                                            <div className={`p-10 rounded-3xl flex flex-col items-center max-w-md mx-auto text-center space-y-5 my-8 ${isDark ? 'mingala-glass' : 'lux-card-gold'}`}>
+                                                <MingalaLotusLogo className="w-28 h-20" />
                                                 <h2 className="text-2xl font-black mingala-gold-text">Welcome to MINGALA AI</h2>
-                                                <p className="text-slate-300 text-xs">AI Video Creation, Simplified — စတင်အသုံးပြုရန် Google Account ဖြင့် ဝင်ရောက်ပါ။</p>
+                                                <p className="opacity-75 text-xs">AI Video Creation, Simplified — စတင်အသုံးပြုရန် Google Account ဖြင့် ဝင်ရောက်ပါ။</p>
                                                 <div id="google-login-btn"></div>
                                             </div>
                                         ) : (
                                             <>
                                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                                     {dynamicHomeTools.map(tool => (
-                                                        <button
+                                                        <div
                                                             key={tool.id}
                                                             onClick={tool.onClick}
-                                                            className={`${tool.cardCls} rounded-3xl px-5 py-4 flex items-center justify-between text-left transition-all duration-300 hover:scale-[1.015] active:scale-[0.99]`}
+                                                            className={`${isDark ? 'lux-card-dark' : tool.cardCls} rounded-3xl px-5 py-4 flex items-center justify-between gap-3 cursor-pointer transition-all duration-200 hover:-translate-y-0.5 active:scale-[0.99]`}
                                                         >
-                                                            <div className="flex items-center gap-4 min-w-0">
-                                                                <div className="w-16 h-16 rounded-2xl bg-black/30 border border-white/20 flex items-center justify-center text-3xl font-black shrink-0 shadow-inner">
-                                                                    {tool.icon}
+                                                            <div className="space-y-2 min-w-0 flex-1">
+                                                                <div>
+                                                                    <h2 className={`text-xl font-black leading-tight ${isDark ? 'text-white' : 'text-slate-900'}`}>{tool.title}</h2>
+                                                                    <p className={`text-xs mt-0.5 ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>{tool.desc}</p>
                                                                 </div>
-                                                                <div className="min-w-0">
-                                                                    <h2 className="text-lg sm:text-xl font-black text-white truncate">{tool.title}</h2>
-                                                                    <p className="text-xs text-slate-200/85 line-clamp-2 mt-0.5">{tool.desc}</p>
+                                                                <div>
+                                                                    <span className={`inline-block text-[10px] font-black px-2.5 py-0.5 rounded-lg border ${isDark ? 'bg-white/10 text-[#F6DC93] border-[#D9AD55]/40' : tool.badgeCls}`}>
+                                                                        {tool.badge}
+                                                                    </span>
+                                                                </div>
+                                                                <div className="pt-0.5">
+                                                                    <span className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-[11px] font-black tracking-wide ${tool.ctaCls}`}>
+                                                                        {tool.cta}
+                                                                    </span>
                                                                 </div>
                                                             </div>
-                                                            <div className="w-9 h-9 rounded-full bg-black/35 border border-white/30 flex items-center justify-center text-white font-black shrink-0 ml-2">
-                                                                &gt;
-                                                            </div>
-                                                        </button>
+                                                            <ToolCardArt type={tool.art} />
+                                                        </div>
                                                     ))}
                                                 </div>
 
-                                                {!isPremiumUser && (
-                                                    <div className="p-4 rounded-3xl mingala-glass border border-sky-400/30 flex items-center justify-between gap-4">
-                                                        <div className="space-y-1">
-                                                            <span className="text-[9px] font-black px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 uppercase">Sponsored</span>
-                                                            <h3 className="text-sm font-black text-white">MINGALA VIP — Watermark ဖြုတ်ပြီး Premium Tools အကုန်သုံးပါ</h3>
-                                                            <p className="text-[11px] text-slate-300">Smart Audio Ducking, Freeze & Zoom, Dramatic Hook နှင့် ကိုယ်ပိုင် Logo/Channel Name များ စိတ်ကြိုက်ထည့်နိုင်ပါပြီ။</p>
-                                                        </div>
-                                                        <button onClick={() => setBuyModalOpen(true)} className="px-4 py-2.5 rounded-xl mingala-gold-btn text-xs font-black shrink-0">
-                                                            Unlock
-                                                        </button>
-                                                    </div>
+                                                {(userData?.role === 'admin' || user?.email?.toLowerCase() === ADMIN_EMAIL) && (
+                                                    <button onClick={openAdmin} className="w-full py-3.5 rounded-2xl lux-navy-cta font-black text-xs flex items-center justify-center gap-2">
+                                                        <UsersIcon className="w-4 h-4" />
+                                                        <span>Admin Management Dashboard</span>
+                                                        {adminBadges.total_alerts > 0 && <span className="px-2 py-0.5 rounded-full bg-red-500 text-white text-[10px]">{adminBadges.total_alerts}</span>}
+                                                    </button>
                                                 )}
                                             </>
                                         )}
@@ -6496,25 +6640,23 @@ Format strictly as JSON ONLY:
                                 </div>
                             </div>
                         )}
-                        {/* 💬 Floating Support Chat Button */}
+                        {/* 💬 Compact Royal Purple Floating Support Chat Button */}
                                 {user && currentView !== 'messages' && (
                                     <button
                                         onClick={openMessages}
-                                        className="fixed right-4 bottom-24 md:bottom-6 z-[9990] flex flex-col items-center gap-1 group"
+                                        title="Support Chat"
+                                        className="fixed right-4 bottom-20 md:bottom-6 z-[9990] w-14 h-14 rounded-full bg-gradient-to-br from-purple-500 to-indigo-700 border-2 border-[#F6DC93] flex items-center justify-center shadow-[0_8px_24px_rgba(126,34,206,0.45)] hover:scale-105 transition"
                                     >
-                                        <span className="px-2.5 py-0.5 rounded-full bg-[#040818]/90 border border-sky-400/50 text-[10px] font-bold text-white shadow">Support Chat</span>
-                                        <div className="w-13 h-13 p-3 rounded-full neon-card-blue border-2 border-[#F6DC93] flex items-center justify-center shadow-[0_0_20px_rgba(56,189,248,0.55)] group-hover:scale-105 transition">
-                                            <MessageIcon className="w-6 h-6 text-white" />
-                                        </div>
+                                        <MessageIcon className="w-6 h-6 text-white" />
                                     </button>
                                 )}
 
-                                {/* 📱 Mobile Floating Bottom Navigation Bar */}
+                                {/* 📱 Clean Luxury Bottom Navigation Bar */}
                                 {user && (
-                                    <nav className="md:hidden fixed bottom-3 left-1/2 -translate-x-1/2 w-[94vw] max-w-md mingala-bottom-nav rounded-full px-3 py-2 flex items-center justify-around z-[9990]">
+                                    <nav className={`md:hidden fixed bottom-0 left-0 right-0 rounded-t-3xl px-4 pt-2.5 pb-3 flex items-center justify-around z-[9980] ${isDark ? 'lux-bottom-nav-dark' : 'lux-bottom-nav'}`}>
                                         {[
                                             { id: 'home', label: 'Tools', icon: <HomeIcon className="w-5 h-5" /> },
-                                            { id: 'store', label: 'Store', icon: <StoreIcon className="w-5 h-5" />, action: openStore },
+                                            { id: 'store', label: 'STORE', icon: <StoreIcon className="w-5 h-5" />, action: openStore },
                                             { id: 'history', label: 'Video History', icon: <HistoryIcon className="w-5 h-5" />, action: openHistory },
                                             { id: 'tutorial', label: 'Tutorial', icon: <Play className="w-5 h-5" /> }
                                         ].map(tab => {
@@ -6523,11 +6665,11 @@ Format strictly as JSON ONLY:
                                                 <button
                                                     key={tab.id}
                                                     onClick={() => tab.action ? tab.action() : navigateTo(tab.id)}
-                                                    className={`flex flex-col items-center gap-0.5 px-3 py-1 rounded-2xl transition ${active ? 'text-[#F6DC93]' : 'text-slate-300 opacity-80'}`}
+                                                    className={`flex flex-col items-center gap-1 px-3 py-0.5 transition ${active ? 'text-[#C19137]' : (isDark ? 'text-slate-400' : 'text-slate-600')}`}
                                                 >
                                                     {tab.icon}
-                                                    <span className="text-[10px] font-bold">{tab.label}</span>
-                                                    {active && <span className="w-5 h-0.5 rounded-full bg-[#F6DC93]"></span>}
+                                                    <span className="text-[11px] font-bold">{tab.label}</span>
+                                                    <span className={`w-1.5 h-1.5 rounded-full ${active ? 'bg-[#D9AD55]' : 'bg-transparent'}`}></span>
                                                 </button>
                                             );
                                         })}
