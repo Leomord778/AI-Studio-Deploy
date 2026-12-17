@@ -108,20 +108,23 @@
             background-clip: text;
             -webkit-text-fill-color: transparent;
         }
-        /* MINGALA Luxury Light (Cream & Gold) + Dark Theme */
         .mingala-light-bg {
-            background-color: #FCF9F2 !important;
+            background-color: #FDF8EC !important;
             background-image:
-                radial-gradient(circle at 85% 8%, rgba(217, 173, 85, 0.20), transparent 42%),
-                radial-gradient(circle at 12% 22%, rgba(246, 220, 147, 0.22), transparent 45%),
                 radial-gradient(circle at 80% 85%, rgba(217, 173, 85, 0.16), transparent 48%),
-                linear-gradient(180deg, #FFFDF8 0%, #FBF6EC 55%, #F7EFE0 100%) !important;
+                linear-gradient(180deg, #FDF8EC 0%, #FBF5E6 55%, #F6ECDA 100%) !important;
         }
         .mingala-shell-bg {
-            background: radial-gradient(circle at 20% 0%, rgba(29, 99, 255, 0.22), transparent 45%),
-                        radial-gradient(circle at 85% 15%, rgba(168, 85, 247, 0.18), transparent 45%),
-                        linear-gradient(180deg, #040818 0%, #070E27 55%, #040818 100%) !important;
+            background-color: #030A26 !important;
+            background-image:
+                radial-gradient(circle at 85% 45%, rgba(168, 85, 247, 0.14), transparent 45%),
+                linear-gradient(180deg, #030A26 0%, #050E2E 55%, #03081C 100%) !important;
         }
+        .mingala-hero-blend {
+            -webkit-mask-image: linear-gradient(to bottom, #000000 72%, rgba(0, 0, 0, 0.85) 86%, transparent 100%);
+            mask-image: linear-gradient(to bottom, #000000 72%, rgba(0, 0, 0, 0.85) 86%, transparent 100%);
+        }
+        
         html, body { max-width: 100vw; overflow-x: hidden !important; }
         .mingala-glass {
             background: linear-gradient(145deg, rgba(14, 24, 58, 0.92), rgba(7, 13, 34, 0.96));
@@ -3858,7 +3861,7 @@ Format strictly as JSON ONLY:
                                 <div className="space-y-5">
                                     <div className="flex items-center justify-between border-b border-white/10 pb-4">
                                         <div className="flex items-center gap-2.5">
-                                            <img src="/static/mingala-logo.png" alt="MINGALA" className="w-9 h-9 object-contain" />
+                                            <img src={isDark ? "/static/mingala-night.jpg" : "/static/mingala-day.jpg"} alt="MINGALA" className="w-9 h-9 object-contain" />
                                             <div>
                                                 <div className="font-black tracking-widest mingala-gold-text text-lg">MINGALA</div>
                                                 <div className="text-[9px] text-[#F6DC93]/70 tracking-wider">INNOVATION • CREATIVITY • FUTURE</div>
@@ -3911,7 +3914,7 @@ Format strictly as JSON ONLY:
                         <aside className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 mingala-glass border-r border-[#D9AD55]/30 p-5 justify-between z-40">
                             <div className="space-y-6">
                                 <div onClick={() => navigateTo('home')} className="flex flex-col items-center text-center cursor-pointer pt-2">
-                                    <img src="/static/mingala-logo.png" alt="MINGALA" className="w-24 h-24 object-contain drop-shadow-[0_0_20px_rgba(217,173,85,0.45)]" />
+                                    <img src={isDark ? "/static/mingala-night.jpg" : "/static/mingala-day.jpg"}alt="MINGALA" className="w-24 h-24 object-contain drop-shadow-[0_0_20px_rgba(217,173,85,0.45)]" />
                                     <h1 className="text-2xl font-black tracking-[0.22em] mingala-gold-text mt-1">MINGALA</h1>
                                     <p className="text-[9px] tracking-[0.18em] text-[#F6DC93]/80 uppercase mt-0.5">INNOVATION • CREATIVITY • FUTURE</p>
                                     <p className="text-[8px] tracking-[0.24em] text-slate-400 uppercase">MYANMAR • BEYOND</p>
@@ -3962,33 +3965,31 @@ Format strictly as JSON ONLY:
                         <main className="flex-1 min-w-0 w-full max-w-full overflow-x-hidden md:pl-64">
                             <div className="max-w-5xl mx-auto px-4 pt-3 md:pt-6 space-y-5">
 
-                                {/* Compact Announcement Ticker (စာရှိမှသာ ပါးပါးလေး ပြမည်) */}
+                                {/* Full-Width Seamless Day/Night Hero Banner + Floating ≡ Menu Button */}
+                                <div className="relative -mx-4 -mt-3 md:mx-0 md:mt-0 -mb-3">
+                                    <button
+                                        onClick={() => setMobileMenuOpen(true)}
+                                        title="Menu"
+                                        className={`md:hidden absolute left-3 top-3 z-20 w-10 h-10 rounded-full flex items-center justify-center text-xl font-black transition hover:scale-105 ${isDark ? 'lux-pill-dark text-[#F6DC93]' : 'lux-pill text-amber-700'}`}
+                                    >
+                                        ≡
+                                    </button>
+
+                                    <div onClick={() => navigateTo('home')} className="w-full cursor-pointer select-none overflow-hidden md:rounded-3xl">
+                                        <img
+                                            src={isDark ? "/static/mingala-night.jpg" : "/static/mingala-day.jpg"}
+                                            alt="MINGALA AI Tools & More"
+                                            className="w-full aspect-[16/9] md:max-h-[270px] object-cover object-center block mingala-hero-blend"
+                                        />
+                                    </div>
+                                </div>
+
+                                {/* Compact Announcement Ticker (Banner အောက်မှာ သပ်သပ်ရပ်ရပ် ပြမည်) */}
                                 {globalSettings.announcement && globalSettings.announcement.trim() && (
                                     <div className={`marquee-container py-1.5 rounded-full text-[11px] border ${isDark ? 'bg-[#0E1838]/90 border-[#D9AD55]/30 text-[#F6DC93]' : 'bg-amber-50/90 border-[#D9AD55]/40 text-amber-900'}`}>
                                         <div className="marquee-content">{globalSettings.announcement}</div>
                                     </div>
                                 )}
-
-                                {/* Top Bar: ဘယ်ဘက် ≡ Menu Bar + အလယ် MINGALA Logo အစစ် */}
-                                <div className="relative flex items-center justify-center pt-1 pb-2">
-                                    <button
-                                        onClick={() => setMobileMenuOpen(true)}
-                                        title="Menu"
-                                        className={`md:hidden absolute left-0 top-1 w-11 h-11 rounded-full flex items-center justify-center text-xl font-black transition hover:scale-105 ${isDark ? 'lux-pill-dark text-[#F6DC93]' : 'lux-pill text-amber-700'}`}
-                                    >
-                                        ≡
-                                    </button>
-
-                                    <div onClick={() => navigateTo('home')} className="cursor-pointer select-none flex flex-col items-center">
-                                        <div className="rounded-2xl overflow-hidden border-2 border-[#D9AD55]/70 shadow-[0_6px_22px_rgba(217,173,85,0.32)] bg-[#040818]">
-                                            <img
-                                                src="/static/mingala-logo.png"
-                                                alt="MINGALA"
-                                                className="h-20 sm:h-24 w-auto object-contain block"
-                                            />
-                                        </div>
-                                    </div>
-                                </div>
 
                                 {/* Top Action Row: [Keys] [Bell] --- [Avatar | Credits] [Theme Sun/Moon] */}
                                 {user && (
@@ -4390,14 +4391,7 @@ Format strictly as JSON ONLY:
                                         {/* STEP 2 */}
                                         {recapStep === 2 && (
                                             <div className="p-6 rounded-3xl mingala-glass space-y-5">
-                                                <div className="p-4 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-between">
-                                                    <div>
-                                                        <div className="text-sm font-black text-white">🎙️ Enable Dubbing (AI Voiceover)</div>
-                                                        <div className="text-xs text-slate-400">ဗီဒီယိုထဲသို့ AI အသံသွင်း စနစ် ဖွင့်/ပိတ်</div>
-                                                    </div>
-                                                    <input type="checkbox" checked={dubbingEnabled} onChange={e => setDubbingEnabled(e.target.checked)} className="w-5 h-5 accent-[#D9AD55] cursor-pointer" />
-                                                </div>
-
+                                                
                                                 <div className={`p-4 rounded-2xl border flex items-center justify-between ${isPremiumUser ? 'bg-white/5 border-white/10' : 'bg-amber-500/5 border-[#D9AD55]/35'}`}>
                                                     <div>
                                                         <div className="text-sm font-black text-white flex items-center gap-2">
@@ -6712,7 +6706,7 @@ Format strictly as JSON ONLY:
                                                 <span className="font-mono text-emerald-400 font-bold">{videoAdModal.secondsLeft}s ကျန်ပါသည်</span>
                                             </div>
                                             <div className="p-6 rounded-2xl bg-gradient-to-br from-indigo-950 to-slate-900 border border-white/10 space-y-3">
-                                                <img src="/static/mingala-logo.png" alt="MINGALA" className="w-16 h-16 mx-auto object-contain" />
+                                                <img src={isDark ? "/static/mingala-night.jpg" : "/static/mingala-day.jpg"} alt="MINGALA" className="w-16 h-16 mx-auto object-contain" />
                                                 <h3 className="text-base font-black text-white">MINGALA AI Premium Plan</h3>
                                                 <p className="text-xs text-slate-300">ကြော်ငြာမပါဘဲ Watermark ဖြုတ်ကာ အမြန်ဆုံး Download ဆွဲရန် Premium သို့ မြှင့်တင်လိုက်ပါ။</p>
                                                 <a href={globalSettings.ads_smart_link || ADS_LINK} target="_blank" rel="noopener noreferrer" className="inline-block px-5 py-2.5 rounded-xl mingala-gold-btn text-xs font-black">
