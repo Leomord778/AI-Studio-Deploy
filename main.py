@@ -104,6 +104,91 @@ def format_mmt_time(dt, fmt: str = "%Y-%m-%d %I:%M %p") -> str:
         dt = dt.replace(tzinfo=timezone.utc)
     mmt = dt + timedelta(hours=6, minutes=30)
     return mmt.strftime(fmt)
+def get_user_access_status(user: Optional[dict], email: str) -> dict:
+    """Admin, Manual Premium, Active Unlimited, သို့မဟုတ် ငွေဖြည့် Credit သက်တမ်းကျန်သူများကို Premium သတ်မှတ်ခြင်း"""
+    now = current_utc()
+    em = (email or "").strip().lower()
+    is_admin = (em == ADMIN_EMAIL) or bool(user and user.get("role") == "admin")
+    manual_premium = bool(user and user.get("manual_premium", False))
+
+    is_unlimited = is_admin
+    unlimited_until_str = ""
+    unlimited_remaining_text = ""
+    u_until = user.get("unlimited_until") if user else None
+    if isinstance(u_until, datetime):
+        if u_until.tzinfo is None:
+            u_until = u_until.replace(tzinfo=timezone.utc)
+        if u_until > now:
+            is_unlimited = True
+            unlimited_until_str = format_mmt_time(u_until, "%Y-%m-%d %I:%M %p")
+            rem_sec = int((u_until - now).total_seconds())
+            days = rem_sec // 86400
+            hours = (rem_sec % 86400) // 3600
+            unlimited_remaining_text = f"{days} ရက် {hours} နာရီကျန်" if days > 0 else f"{max(1, hours)} နာရီကျန်"
+
+    has_paid_credit_days = False
+    c_exp = user.get("credits_expire_at") if user else None
+    if isinstance(c_exp, datetime) and int((user or {}).get("credits", 0)) > 0:
+        if c_exp.tzinfo is None:
+            c_exp = c_exp.replace(tzinfo=timezone.utc)
+        if c_exp > now:
+            has_paid_credit_days = True
+
+    is_premium = bool(is_admin or manual_premium or is_unlimited or has_paid_credit_days)
+    return {
+        "is_admin": is_admin,
+        "manual_premium": manual_premium,
+        "is_unlimited": is_unlimited,
+        "unlimited_until": unlimited_until_str,
+        "unlimited_remaining_text": unlimited_remaining_text,
+        "is_premium": is_premium,
+    }
+
+
+def enforce_user_tier_settings(email: str, user: Optional[dict], settings: dict) -> tuple[dict, dict]:
+    """Server ဘက်မှ Free/Premium စည်းကမ်းများကို Tamper-Proof အသေစစ်ဆေးပြင်ဆင်ခြင်း"""
+    access = get_user_access_status(user, email)
+    clean = dict(settings or {})
+
+    raw_user_keys = clean.get("user_gemini_keys") or []
+    if isinstance(raw_user_keys, str):
+        raw_user_keys = [raw_user_keys]
+    valid_user_keys = [str(k).strip() for k in raw_user_keys if isinstance(k, str) and str(k).strip()]
+    clean["user_gemini_keys"] = valid_user_keys
+
+    if not access["is_premium"]:
+        # ရိုးရိုး User — ကိုယ်ပိုင် Gemini API Key ဖြင့်သာ ဘာသာပြန်ခွင့်ပြုပြီး Admin Server Key မထိစေရ
+        if not valid_user_keys:
+            raise HTTPException(
+                status_code=400,
+                detail="🔑 ရိုးရိုး User များအတွက် Menu (သို့) Keys မှတစ်ဆင့် ကိုယ်ပိုင် Gemini API Key ထည့်သွင်းပေးပါ။"
+            )
+        clean["key_mode"] = "own"
+        # Premium Feature ၅ ခု သော့ခတ်ခြင်း
+        clean["preserve_original_audio"] = False
+        clean["freeze_interval"] = 0
+        clean["enable_hook"] = False
+        clean["logo_enabled"] = False
+        clean["logo_base64"] = ""
+        # Free User မဖြစ်မနေ Watermark (MINGALA RECAP, 42%, 1.0 blur, 120px, 15% size)
+        clean["wm_text_enabled"] = True
+        clean["wm_text"] = "MINGALA RECAP"
+        clean["wm_text_color"] = "#ffffff"
+        clean["wm_text_opacity"] = 0.42
+        clean["wm_text_blur"] = 1.0
+        clean["wm_text_speed"] = 120
+        clean["wm_text_scale"] = 0.15
+    else:
+        # Premium / Unlimited User — ရွေးချယ်ထားသည့် Key Mode အတိုင်း Run ပေးမည်
+        km = str(clean.get("key_mode", "server")).strip().lower()
+        clean["key_mode"] = "own" if km == "own" else "server"
+        if clean["key_mode"] == "own" and not valid_user_keys:
+            raise HTTPException(
+                status_code=400,
+                detail="🔑 Own Key ရွေးထားသဖြင့် Settings ထဲတွင် ကိုယ်ပိုင် Gemini API Key ထည့်ပေးပါ။"
+            )
+
+    return clean, access
 
 def init_db():
     defaults = {
@@ -168,9 +253,14 @@ def init_db():
         "ffmpeg_worker_urls": json.dumps([
             "https://8000-agre7ehpqvvsabofjlwou76mou.instabox.tech",
             "https://8000-agre7hhyiow56u3cimxitwqqsy.instabox.tech",
-            "https://8000-agq5tsnh3wxclzq56btgwmkjva.instabox.tech"
+            "https://8000-agrithkj3x57moomufjgunleba.instabox.tech",
+            "https://8000-agq5tsnh3wxclzq56btgwmkjva.instabox.tech",
         ]),
-        "ffmpeg_worker_secret": "recap-worker-secret-2026"
+        "ffmpeg_worker_secret": "recap-worker-secret-2026",
+        "unlimited_1day_price": "3000",
+        "unlimited_1month_price": "25000",
+        "unlimited_2month_price": "45000",
+        "unlimited_3month_price": "60000"
     }
     for key, value in defaults.items():
         settings_col.update_one({"key": key}, {"$setOnInsert": {"value": value}}, upsert=True)
@@ -906,6 +996,8 @@ async def login(request: Request, data: dict = {}):
     can_claim_invite = (hours_elapsed <= 24.0) and (not user.get("invited_by"))
     user["can_claim_invite"] = can_claim_invite
     user["hours_left_to_claim"] = max(0, round(24.0 - hours_elapsed, 1))
+    access_info = get_user_access_status(users_col.find_one({"email": email}), email)
+    user.update({k: v for k, v in access_info.items() if k != "is_admin"})
     return { 
         **user, 
         "remaining_days": remaining_days,
@@ -914,40 +1006,57 @@ async def login(request: Request, data: dict = {}):
     }
 
 @app.post("/api/buy-credits")
-async def buy_credits(email: str = Form(...), amount: int = Form(...), file: UploadFile = File(...)):
+async def buy_credits(
+    email: str = Form(...),
+    amount: int = Form(...),
+    plan_type: str = Form("credits"),
+    file: UploadFile = File(...)
+):
     u_email = email.strip().lower()
     buy_amount = int(amount)
-    
+    clean_plan = (plan_type or "credits").strip().lower()
+
     proof = await save_upload(file, "payment-proofs/credits")
     proof_path = (MEDIA_ROOT / proof["key"]).resolve()
 
-    transactions_col.insert_one({ 
-        "type": "credit_topup", 
-        "email": u_email, 
-        "amount": buy_amount, 
-        "status": "pending", 
-        "proof": proof["key"], 
-        "created_at": current_utc() 
+    plan_labels = {
+        "credits": f"{buy_amount:,} Credits Package",
+        "unlimited_1day": "⚡ 1 Day Unlimited Plan (24 Hours)",
+        "unlimited_1month": "👑 1 Month Unlimited Plan (30 Days)",
+        "unlimited_2month": "👑 2 Months Unlimited Plan (60 Days)",
+        "unlimited_3month": "👑 3 Months Unlimited Plan (90 Days)",
+    }
+    plan_label = plan_labels.get(clean_plan, f"{buy_amount:,} Credits Package")
+
+    transactions_col.insert_one({
+        "type": "unlimited_plan" if clean_plan.startswith("unlimited_") else "credit_topup",
+        "plan_type": clean_plan,
+        "plan_label": plan_label,
+        "email": u_email,
+        "amount": buy_amount,
+        "status": "pending",
+        "proof": proof["key"],
+        "created_at": current_utc()
     })
 
     create_notification(
-        u_email, 
-        "ငွေလွှဲပြေစာ လက်ခံရရှိပါသည်", 
-        "AI Studio မှ Credit ဝယ်ယူမှုအတွက် ကျေးဇူးတင်ရှိပါသည်။ Admin မှ ငွေလွှဲပြေစာအား အမြန်ဆုံး အတည်ပြုပေးပါမည်ခင်ဗျာ။"
+        u_email,
+        "ငွေလွှဲပြေစာ လက်ခံရရှိပါသည်",
+        f"MINGALA မှ {plan_label} ဝယ်ယူမှုအတွက် ကျေးဇူးတင်ရှိပါသည်။ Admin မှ အမြန်ဆုံး အတည်ပြုပေးပါမည်ခင်ဗျာ။"
     )
 
     caption = (
-        f"💳 <b>[New Credit Topup Order]</b>\n\n"
+        f"💳 <b>[New Order: {plan_label}]</b>\n\n"
         f"👤 <b>User Email:</b> <code>{u_email}</code>\n"
-        f"💰 <b>Amount:</b> <b>{buy_amount:,} Credits (MMK)</b>\n"
-        f"🕒 <b>Time:</b> {current_utc().strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
+        f"💰 <b>Amount:</b> <b>{buy_amount:,} MMK</b>\n"
+        f"🕒 <b>Time:</b> {format_mmt_time(current_utc())}\n"
         f"📌 <i>Admin Dashboard > Approvals တွင် အတည်ပြုပေးပါ။</i>"
     )
     await send_telegram_notification(caption, photo_path=proof_path)
 
     return {
-        "status": "success", 
-        "message": "ငွေလွှဲပြေစာ ပေးပို့ပြီးပါပြီ။ ဝယ်ယူအားပေးမှုကို ကျေးဇူးတင်ရှိပါသည်။ Admin ဘက်မှ အတည်ပြုပေးသည်အထိ ခေတ္တစောင့်ဆိုင်းပေးပါခင်ဗျာ။"
+        "status": "success",
+        "message": "ငွေလွှဲပြေစာ ပေးပို့ပြီးပါပြီ။ Admin မှ အတည်ပြုပေးသည်အထိ ခေတ္တစောင့်ဆိုင်းပေးပါခင်ဗျာ။"
     }
 
 @app.get("/api/credit-history")
@@ -986,6 +1095,9 @@ async def mark_notifications_read(request: Request):
     return {"status": "success"}
 
 def calculate_video_cost(email: str, dur_sec: float, is_voice_clone: bool = False, key_mode: str = "server") -> tuple[int, bool, int]:
+    u_doc = users_col.find_one({"email": email})
+    if get_user_access_status(u_doc, email)["is_unlimited"]:
+        return 0, True, 0
     full_mins = int(dur_sec // 60)
     rem_sec = dur_sec % 60
     # ၃၀ စက္ကန့် စည်းမျဉ်းအတိုင်း မိနစ် အတိုး/အလျော့ တွက်ချက်ခြင်း
@@ -1437,6 +1549,9 @@ async def admin_get_users(request: Request):
             "credits": u.get("credits", 0),
             "credits_expire_at": exp_date_str,
             "remaining_days": rem_days,
+            "is_premium": get_user_access_status(u, u_email)["is_premium"],
+            "manual_premium": bool(u.get("manual_premium", False)),
+            "unlimited_remaining_text": get_user_access_status(u, u_email)["unlimited_remaining_text"],
             "total_spent_mmk": total_spent_mmk,
             "total_videos": total_vids,
             "success_videos": success_vids,
@@ -1671,6 +1786,8 @@ async def get_transactions(request: Request):
     require_admin(request)
     return {
         "transactions": [{
+            "plan_type": d.get("plan_type", "credits"),
+            "plan_label": d.get("plan_label", f"{d.get('amount', 0):,} Credits"),
             "id": str(d["_id"]), 
             "email": d.get("email", ""), 
             "amount": d.get("amount", 0), 
@@ -1686,27 +1803,54 @@ async def approve_transaction(request: Request, data: dict):
     valid_days = int(data.get('valid_days', 30))
 
     tx = transactions_col.find_one_and_update(
-        {"_id": ObjectId(tx_id)}, 
-        {"$set": {"status": "approved"}}, 
+        {"_id": ObjectId(tx_id)},
+        {"$set": {"status": "approved"}},
         return_document=ReturnDocument.AFTER
     )
     if tx:
         user_email = tx.get("email", "")
         amount = int(tx.get("amount", 0))
-        if user_email and amount > 0:
+        plan_type = (tx.get("plan_type") or "credits").strip().lower()
+
+        if user_email and plan_type.startswith("unlimited_"):
+            delta_map = {
+                "unlimited_1day": timedelta(hours=24),
+                "unlimited_1month": timedelta(days=30),
+                "unlimited_2month": timedelta(days=60),
+                "unlimited_3month": timedelta(days=90),
+            }
+            delta = delta_map.get(plan_type, timedelta(days=30))
+            now = current_utc()
+            u_doc = users_col.find_one({"email": user_email}) or {}
+            cur_until = u_doc.get("unlimited_until")
+            if isinstance(cur_until, datetime):
+                if cur_until.tzinfo is None:
+                    cur_until = cur_until.replace(tzinfo=timezone.utc)
+                base_time = cur_until if cur_until > now else now
+            else:
+                base_time = now
+            new_until = base_time + delta
+            users_col.update_one({"email": user_email}, {"$set": {"unlimited_until": new_until}})
+            exp_mmt = format_mmt_time(new_until)
+            create_notification(
+                user_email,
+                "👑 Unlimited Plan ဖွင့်ပေးပြီးပါပြီ!",
+                f"{tx.get('plan_label', plan_type)} အား အောင်မြင်စွာ ဖွင့်ပေးပြီးပါပြီ။ Premium Feature အားလုံးနှင့် Credit မကုန်ဘဲ အကန့်အသတ်မရှိ အသုံးပြုနိုင်ပါပြီ (သက်တမ်းကုန်ချိန်: {exp_mmt} MMT)။"
+            )
+        elif user_email and amount > 0:
             expire_time = current_utc() + timedelta(days=valid_days)
             users_col.update_one(
-                {"email": user_email}, 
+                {"email": user_email},
                 {
                     "$inc": {"credits": amount},
                     "$set": {"credits_expire_at": expire_time}
                 }
             )
-            exp_date_str = expire_time.strftime('%Y-%m-%d')
+            exp_date_str = format_mmt_time(expire_time, "%Y-%m-%d")
             create_notification(
-                user_email, 
-                "Credit ရောက်ရှိပါပြီ", 
-                f"AI Studio မှ Credit ဝယ်ယူမှုအတွက် အထူးကျေးဇူးတင်ရှိပါသည်။ {amount} credits အား သင့်အကောင့်ထဲသို့ ထည့်သွင်းပေးပြီးပါပြီ။ သက်တမ်းကုန်ဆုံးမည့်ရက်စွဲမှာ {exp_date_str} ({valid_days} ရက်) ဖြစ်ပါသည်။"
+                user_email,
+                "Credit ရောက်ရှိပါပြီ",
+                f"MINGALA မှ Credit ဝယ်ယူမှုအတွက် ကျေးဇူးတင်ရှိပါသည်။ {amount:,} credits ထည့်သွင်းပေးပြီးပါပြီ (သက်တမ်း: {exp_date_str} ထိ {valid_days} ရက်)။"
             )
     return {"status": "success"}
 
@@ -2832,6 +2976,43 @@ async def admin_adjust_user_credits(request: Request, data: dict):
         f"Admin မှ သင့်အကောင့်၏ လက်ကျန် Credit အား {new_credits} Credits သို့ ပြင်ဆင်သတ်မှတ်ပေးလိုက်ပါပြီခင်ဗျာ။"
     )
     return {"status": "success", "message": f"{target_email} ၏ Credit အား {new_credits} သို့ ပြင်ဆင်ပြီးပါပြီ။"}
+@app.post("/api/admin/toggle-premium")
+async def admin_toggle_premium(request: Request, data: dict):
+    require_admin(request)
+    target_email = (data.get("email") or "").strip().lower()
+    enable = bool(data.get("enable", True))
+    if not target_email:
+        raise HTTPException(status_code=400, detail="User Email လိုအပ်ပါသည်")
+    users_col.update_one({"email": target_email}, {"$set": {"manual_premium": enable}})
+    create_notification(
+        target_email,
+        "👑 Premium Status ပြောင်းလဲပြီးပါပြီ",
+        "Admin မှ သင့်အကောင့်အား Premium အဆင့် ဖွင့်ပေးလိုက်ပါပြီ!" if enable else "သင့်အကောင့်၏ Manual Premium အား ပိတ်လိုက်ပါပြီ။"
+    )
+    return {"status": "success", "manual_premium": enable}
+
+
+@app.post("/api/admin/grant-unlimited")
+async def admin_grant_unlimited(request: Request, data: dict):
+    require_admin(request)
+    target_email = (data.get("email") or "").strip().lower()
+    hours = int(data.get("hours", 0))
+    days = int(data.get("days", 0))
+    if not target_email:
+        raise HTTPException(status_code=400, detail="User Email လိုအပ်ပါသည်")
+    if hours == 0 and days == 0:
+        users_col.update_one({"email": target_email}, {"$set": {"unlimited_until": None}})
+        return {"status": "success", "message": "Unlimited Plan ပိတ်ပြီးပါပြီ"}
+    now = current_utc()
+    new_until = now + timedelta(days=days, hours=hours)
+    users_col.update_one({"email": target_email}, {"$set": {"unlimited_until": new_until}})
+    exp_mmt = format_mmt_time(new_until)
+    create_notification(
+        target_email,
+        "👑 Unlimited Plan ရရှိပါပြီ!",
+        f"Admin မှ သင့်အကောင့်သို့ Unlimited Plan ({exp_mmt} MMT အထိ) ထည့်သွင်းပေးလိုက်ပါပြီ!"
+    )
+    return {"status": "success", "message": f"{target_email} အား {exp_mmt} MMT အထိ Unlimited ပေးပြီးပါပြီ"}
     # --- ⚡ MULTI-SERVER FFMPEG WORKER POOL LOAD BALANCER ---
 @app.get("/api/ffmpeg/pool-status")
 async def ffmpeg_pool_status(request: Request):
@@ -3020,7 +3201,15 @@ async def serve_internal_source(job_id: str, secret: str = ""):
 async def serve_internal_font(secret: str = ""):
     if secret != _get_worker_secret():
         raise HTTPException(status_code=403, detail="Forbidden")
-    font_path = (Path(__file__).resolve().parent / "NotoSansMyanmar-Regular.ttf").resolve()
+    base_dir = Path(__file__).resolve().parent
+    font_candidates = [
+        base_dir / "static" / "Pyidaungsu-Regular.ttf",
+        base_dir / "Pyidaungsu-Regular.ttf",
+        base_dir / "NotoSansMyanmar-Regular.ttf",
+    ]
+    font_path = next((p.resolve() for p in font_candidates if p.exists()), None)
+    if not font_path:
+        raise HTTPException(status_code=404, detail="Font not found")
     if not font_path.exists():
         raise HTTPException(status_code=404, detail="Font not found")
     return FileResponse(str(font_path), media_type="font/ttf")
@@ -3033,13 +3222,14 @@ async def init_mingala_upload(request: Request, data: dict):
     filename = str(data.get("filename") or "video.mp4")
     total_size = int(data.get("total_size", 0))
     parsed_settings = data.get("settings") or {}
+    user = users_col.find_one({"email": email})
+    parsed_settings, _ = enforce_user_tier_settings(email, user, parsed_settings)
 
     dur_sec = float(parsed_settings.get("duration", 60))
     key_mode = str(parsed_settings.get("key_mode", "server")).lower()
     is_clone = parsed_settings.get("recap_engine") == "voice_clone"
 
     cost, is_free, _ = calculate_video_cost(email, dur_sec, is_voice_clone=is_clone, key_mode=key_mode)
-    user = users_col.find_one({"email": email})
     if email != ADMIN_EMAIL and not is_free:
         if not user or user.get("credits", 0) < cost:
             raise HTTPException(status_code=402, detail=f"Credit မလုံလောက်ပါ။ ({cost} Credits လိုအပ်သည်)")
@@ -3110,12 +3300,13 @@ async def complete_mingala_upload(request: Request, data: dict):
         raise HTTPException(status_code=400, detail=f"ဖိုင်အရွယ်အစား မကိုက်ညီပါ ({input_path.stat().st_size}/{expected_size})")
 
     parsed_settings = meta.get("settings") or {}
+    user = users_col.find_one({"email": email})
+    parsed_settings, _ = enforce_user_tier_settings(email, user, parsed_settings)
     dur_sec = float(parsed_settings.get("duration", 60))
     key_mode = str(parsed_settings.get("key_mode", "server")).lower()
     is_clone = parsed_settings.get("recap_engine") == "voice_clone"
 
     cost, is_free, free_consumed = calculate_video_cost(email, dur_sec, is_voice_clone=is_clone, key_mode=key_mode)
-    user = users_col.find_one({"email": email})
     deducted = 0
     if email != ADMIN_EMAIL and not is_free:
         if not user or user.get("credits", 0) < cost:
@@ -3139,7 +3330,12 @@ async def complete_mingala_upload(request: Request, data: dict):
         "email": email,
         "filename": parsed_settings["filename"],
         "status": "queued",
-        "stage_text": "Server Queue ထဲသို့ ရောက်ရှိပါပြီ...",
+        "stage_text": "MINGALA AI Engine စတင်နေပါသည်...",
+        "active_stage": "queued",
+        "transcribe_pct": 0,
+        "translate_pct": 0,
+        "voice_pct": 0,
+        "video_pct": 0,
         "total_chunks": 0,
         "completed_chunks": 0,
         "active_slots": 0,

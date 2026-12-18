@@ -779,6 +779,10 @@
     own_key_rate_per_min: "20",
     own_key_first_two_rate: "15",
     own_key_discount_enabled: "true",
+    unlimited_1day_price: "3000",
+    unlimited_1month_price: "25000",
+    unlimited_2month_price: "45000",
+    unlimited_3month_price: "60000",
     admin_payment_accounts: JSON.stringify([
         { provider: "KBZPay", number: "09421619437", holder: "Aung Win Thu" },
         { provider: "WavePay", number: "09421619437", holder: "Aung Win Thu" }
@@ -905,6 +909,8 @@
 
             const [buyModalOpen, setBuyModalOpen] = useState(false);
             const [selectedPkg, setSelectedPkg] = useState(null);
+            const [topupTab, setTopupTab] = useState('unlimited');
+            const [selectedPlanType, setSelectedPlanType] = useState('unlimited_1month');
             const [paymentProof, setPaymentProof] = useState(null);
             const [isUploadingPayment, setIsUploadingPayment] = useState(false);
             const [historyItems, setHistoryItems] = useState([]);
@@ -1256,6 +1262,7 @@
         }
     };
             const getCalculatedTotalCredit = () => {
+                if (userData?.is_unlimited || userData?.role === 'admin' || user?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) return 0;
                 if (!videoDurationSec || videoDurationSec <= 0) return 0;
                 const fullMins = Math.floor(videoDurationSec / 60);
                 const remSec = videoDurationSec % 60;
@@ -2880,6 +2887,10 @@ Format strictly as JSON ONLY:
                     auto_blur_caption: autoBlurCaption,
                     manual_blur_box: manualBlurBox,
                     blur_intensity: blurIntensity,
+                    filter_id: (FILTERS.find(f => f.css === activeFilter)?.id || 'none'),
+                    brightness: manualAdjust.b,
+                    contrast: manualAdjust.c,
+                    saturation: manualAdjust.s,
                     auto_caption: autoCaption,
                     caption_color: captionColor,
                     stroke_color: strokeColor,
@@ -3465,6 +3476,10 @@ Format strictly as JSON ONLY:
             own_key_rate_per_min: globalSettings.own_key_rate_per_min || '20',
             own_key_first_two_rate: globalSettings.own_key_first_two_rate || '15',
             own_key_discount_enabled: globalSettings.own_key_discount_enabled ?? 'true',
+            unlimited_1day_price: globalSettings.unlimited_1day_price || '3000',
+            unlimited_1month_price: globalSettings.unlimited_1month_price || '25000',
+            unlimited_2month_price: globalSettings.unlimited_2month_price || '45000',
+            unlimited_3month_price: globalSettings.unlimited_3month_price || '60000',
             free_minutes_per_day: globalSettings.free_minutes_per_day,
             tts_mode: globalSettings.tts_mode,
             tts_chars_per_credit: globalSettings.tts_chars_per_credit,
@@ -3576,12 +3591,13 @@ Format strictly as JSON ONLY:
                 setIsUploadingPayment(true);
                 const formData = new FormData();
                 formData.append("email", user.email);
-                formData.append("amount", selectedPkg);
+                formData.append("amount", String(selectedPkg));
+                formData.append("plan_type", selectedPlanType || "credits");
                 formData.append("file", paymentProof);
                 try {
                     const res = await fetch('/api/buy-credits', { method: 'POST', body: formData });
                     const data = await res.json();
-                    alert(data.message || "ဝယ်ယူအားပေးမှုကို အထူးကျေးဇူးတင်ရှိပါသည်။ Admin မှ စစ်ဆေးအတည်ပြုပေးသည်အထိ ခေတ္တစောင့်ဆိုင်းပေးပါခင်ဗျာ။");
+                    alert(data.message || "ငွေလွှဲပြေစာ ပေးပို့ပြီးပါပြီ။ Admin မှ အမြန်ဆုံး အတည်ပြုပေးပါမည်ခင်ဗျာ။");
                 } catch (e) {
                     alert("ငွေလွှဲပြေစာ ပေးပို့ရာတွင် အဆင်မပြေဖြစ်သွားပါသည်။");
                 }
@@ -4162,67 +4178,246 @@ Format strictly as JSON ONLY:
                             </div>
                         )}
 
-                        {buyModalOpen && (
-                            <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-[9999]">
-                                <div className={`w-full max-w-lg p-6 rounded-3xl ${neoClass}`}>
-                                    <div className="flex justify-between items-center mb-6">
-                                        <div>
-                                            <h2 className="text-2xl font-black text-indigo-500">Credit Top Up</h2>
-                                            <p className="text-[11px] opacity-70">ပက်ကေ့ဂျ်ရွေးပြီး ငွေလွှဲပြေစာ ပေးပို့ပါ</p>
-                                        </div>
-                                        <button onClick={() => setBuyModalOpen(false)} className={`p-2 rounded-xl ${neoBtnClass}`}><XIcon className="w-5 h-5"/></button>
-                                    </div>
+                        {buyModalOpen && (() => {
+                            const unlimitedPlans = [
+                                {
+                                    id: 'unlimited_1day',
+                                    tag: 'Daily Pass',
+                                    title: '1 Day Unlimited',
+                                    badge: '24 HOURS',
+                                    price: parseInt(globalSettings.unlimited_1day_price || '3000'),
+                                    dayCard: 'lux-card-blue',
+                                    dayBadge: 'bg-sky-500 text-white'
+                                },
+                                {
+                                    id: 'unlimited_1month',
+                                    tag: '1 Month Plan',
+                                    title: '30 Days Unlimited',
+                                    badge: '30 DAYS',
+                                    price: parseInt(globalSettings.unlimited_1month_price || '25000'),
+                                    dayCard: 'lux-card-teal',
+                                    dayBadge: 'bg-teal-500 text-white'
+                                },
+                                {
+                                    id: 'unlimited_2month',
+                                    tag: '2 Months Plan',
+                                    title: '60 Days Unlimited',
+                                    badge: 'POPULAR',
+                                    price: parseInt(globalSettings.unlimited_2month_price || '45000'),
+                                    dayCard: 'lux-card-purple',
+                                    dayBadge: 'bg-purple-600 text-white'
+                                },
+                                {
+                                    id: 'unlimited_3month',
+                                    tag: '3 Months Plan',
+                                    title: '90 Days Unlimited',
+                                    badge: '👑 BEST VALUE',
+                                    price: parseInt(globalSettings.unlimited_3month_price || '60000'),
+                                    dayCard: 'lux-card-gold',
+                                    dayBadge: 'lux-gold-cta'
+                                }
+                            ];
 
-                                    <div className="grid grid-cols-3 gap-3 mb-6">
-                                        {PACKAGES.map(amt => (
-                                            <button key={amt} onClick={() => { setSelectedPkg(amt); setPaymentProof(null); }} className={`p-3 rounded-2xl font-black text-center transition-all ${selectedPkg === amt ? 'bg-indigo-600 text-white shadow-lg scale-105' : neoPressedClass}`}>
-                                                <span className="text-base">{amt.toLocaleString()}</span><br/><span className="text-[10px] opacity-80">MMK</span>
+                            const activePlanObj = unlimitedPlans.find(p => p.id === selectedPlanType);
+                            const selectedLabel = selectedPlanType === 'credits'
+                                ? `${Number(selectedPkg || 0).toLocaleString()} Credits Package`
+                                : (activePlanObj ? `${activePlanObj.title} (${activePlanObj.tag})` : '');
+
+                            let paymentAccounts = [];
+                            try { paymentAccounts = JSON.parse(globalSettings.admin_payment_accounts || '[]'); } catch (e) {}
+
+                            return (
+                                <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 z-[9999]">
+                                    <div className={`w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-[28px] p-5 sm:p-6 space-y-5 shadow-2xl border ${isDark ? 'mingala-glass border-[#D9AD55]/45' : 'mingala-light-bg border-[#D9AD55]/55 text-slate-800'}`}>
+
+                                        {/* Modal Header + Balance Pill */}
+                                        <div className="flex items-start justify-between gap-3">
+                                            <div className="space-y-1.5">
+                                                <div className="flex items-center gap-2">
+                                                    <span className="text-lg">👑</span>
+                                                    <h2 className={`text-lg sm:text-xl font-black tracking-wide ${isDark ? 'mingala-gold-text' : 'text-slate-900'}`}>
+                                                        MINGALA Plans &amp; Top-Up
+                                                    </h2>
+                                                </div>
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black font-mono ${isDark ? 'lux-pill-dark text-[#F6DC93]' : 'lux-pill text-slate-800'}`}>
+                                                        <span>🪙</span>
+                                                        <span>{Number(userData?.credits || 0).toLocaleString()} Credits</span>
+                                                    </span>
+                                                    {userData?.is_unlimited && (
+                                                        <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-[11px] font-black lux-gold-cta">
+                                                            👑 Unlimited {userData?.unlimited_remaining_text ? `(${userData.unlimited_remaining_text})` : 'Active'}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => setBuyModalOpen(false)}
+                                                className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition hover:scale-105 ${isDark ? 'lux-pill-dark text-[#F6DC93]' : 'lux-pill text-slate-700'}`}
+                                            >
+                                                <XIcon className="w-4 h-4" />
                                             </button>
-                                        ))}
-                                    </div>
-
-                                    {selectedPkg && (
-                                        <div className={`p-5 rounded-2xl mb-6 space-y-4 text-sm ${neoPressedClass}`}>
-                                            <div className="flex justify-between items-center border-b border-current/10 pb-2">
-                                                <span className="opacity-70 font-bold">ကျသင့်ငွေပမာဏ:</span>
-                                                <span className="text-xl font-black text-yellow-500">{selectedPkg.toLocaleString()} MMK</span>
-                                            </div>
-                                            
-                                            <div className="space-y-2">
-                                                <p className="text-xs font-bold opacity-80">ငွေလွှဲရန် အကောင့်များ (နံပါတ်ကိုနှိပ်၍ Copy ယူပါ):</p>
-                                                {(() => {
-                                                    try {
-                                                        const accounts = JSON.parse(globalSettings.admin_payment_accounts || '[]');
-                                                        return accounts.map((acc, idx) => (
-                                                            <div key={idx} onClick={() => { 
-                                                                navigator.clipboard.writeText(acc.number); 
-                                                                alert(`Copied: ${acc.number}`); 
-                                                            }} className={`p-3 rounded-xl flex justify-between items-center cursor-pointer hover:border-indigo-500 border border-transparent ${neoClass}`}>
-                                                                <div>
-                                                                    <span className="font-bold text-indigo-400 text-xs">{acc.provider}</span>
-                                                                    <p className="font-mono font-black text-base">{acc.number}</p>
-                                                                    <p className="text-[10px] opacity-70">အမည်: {acc.holder}</p>
-                                                                </div>
-                                                                <Copy className="w-4 h-4 opacity-50"/>
-                                                            </div>
-                                                        ));
-                                                    } catch(e) { return null; }
-                                                })()}
-                                            </div>
-
-                                            <div className="pt-2">
-                                                <label className="text-xs font-bold opacity-80 block mb-2">ငွေလွှဲပြေစာ Screenshot ထည့်သွင်းပါ:</label>
-                                                <input type="file" accept="image/*" onChange={(e) => setPaymentProof(e.target.files[0])} className="w-full p-2 border border-dashed rounded-xl text-xs" />
-                                            </div>
                                         </div>
-                                    )}
 
-                                    <button onClick={submitPayment} disabled={!paymentProof || !selectedPkg || isUploadingPayment} className={`w-full py-4 rounded-xl font-black text-white shadow-lg ${paymentProof && selectedPkg ? 'bg-indigo-600 hover:bg-indigo-700' : 'bg-gray-600 cursor-not-allowed'}`}>
-                                        {isUploadingPayment ? 'ပေးပို့နေပါသည်...' : 'ငွေလွှဲပြေစာ ပေးပို့မည်'}
-                                    </button>
+                                        {/* Segmented Toggle (Unlimited Plans vs Credit Top-Up) */}
+                                        <div className={`p-1.5 rounded-full grid grid-cols-2 gap-1.5 border ${isDark ? 'bg-[#040818]/90 border-[#D9AD55]/35' : 'bg-white/90 border-[#D9AD55]/50 shadow-inner'}`}>
+                                            <button
+                                                type="button"
+                                                onClick={() => { setTopupTab('unlimited'); setSelectedPlanType('unlimited_1month'); setSelectedPkg(parseInt(globalSettings.unlimited_1month_price || '25000')); setPaymentProof(null); }}
+                                                className={`py-2.5 rounded-full text-xs font-black transition-all ${topupTab === 'unlimited' ? 'lux-gold-cta' : (isDark ? 'text-slate-300' : 'text-slate-600')}`}
+                                            >
+                                                👑 Unlimited Plans
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => { setTopupTab('credits'); setSelectedPlanType('credits'); setSelectedPkg(PACKAGES[0]); setPaymentProof(null); }}
+                                                className={`py-2.5 rounded-full text-xs font-black transition-all ${topupTab === 'credits' ? 'lux-gold-cta' : (isDark ? 'text-slate-300' : 'text-slate-600')}`}
+                                            >
+                                                🪙 Credit Top-Up
+                                            </button>
+                                        </div>
+
+                                        {/* TAB 1: UNLIMITED PLANS (4 Tiers) */}
+                                        {topupTab === 'unlimited' && (
+                                            <div className="space-y-2.5">
+                                                <div className="flex items-center justify-between px-1">
+                                                    <span className={`text-[11px] font-black uppercase tracking-wider ${isDark ? 'text-[#F6DC93]/80' : 'text-slate-600'}`}>
+                                                        Premium Unlimited Plans
+                                                    </span>
+                                                    <span className="text-[10px] opacity-70">Plan ရွေးပြီး ငွေလွှဲနိုင်ပါသည်</span>
+                                                </div>
+
+                                                {unlimitedPlans.map(plan => {
+                                                    const isSelected = selectedPlanType === plan.id && Number(selectedPkg) === plan.price;
+                                                    return (
+                                                        <div
+                                                            key={plan.id}
+                                                            onClick={() => { setSelectedPlanType(plan.id); setSelectedPkg(plan.price); setPaymentProof(null); }}
+                                                            className={`p-4 rounded-2xl cursor-pointer transition-all relative ${isDark ? 'lux-card-dark' : plan.dayCard} ${isSelected ? 'ring-2 ring-[#D9AD55] scale-[1.01] shadow-lg' : 'opacity-90 hover:opacity-100'}`}
+                                                        >
+                                                            <div className="flex items-start justify-between gap-2">
+                                                                <div>
+                                                                    <div className={`text-[11px] font-bold ${isDark ? 'text-[#F6DC93]/80' : 'text-slate-500'}`}>{plan.tag}</div>
+                                                                    <div className={`text-base font-black leading-tight mt-0.5 ${isDark ? 'text-white' : 'text-slate-900'}`}>{plan.title}</div>
+                                                                </div>
+                                                                <div className="text-right">
+                                                                    <span className={`inline-block text-[9px] font-black px-2.5 py-0.5 rounded-full mb-1 ${plan.dayBadge}`}>
+                                                                        {plan.badge}
+                                                                    </span>
+                                                                    <div className={`text-base sm:text-lg font-black font-mono ${isDark ? 'text-[#F6DC93]' : 'text-slate-900'}`}>
+                                                                        {plan.price.toLocaleString()} <span className="text-[11px] font-bold">MMK</span>
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+                                                            <div className={`flex flex-wrap items-center justify-between gap-2 mt-2.5 pt-2 border-t text-[10px] font-bold ${isDark ? 'border-white/10 text-slate-300' : 'border-slate-900/10 text-slate-600'}`}>
+                                                                <div className="flex flex-wrap gap-x-3 gap-y-1">
+                                                                    <span>✓ 0 Credit Cost</span>
+                                                                    <span>✓ All Premium Tools</span>
+                                                                    <span>✓ No Watermark</span>
+                                                                </div>
+                                                                {isSelected && <span className="text-[10px] font-black px-2 py-0.5 rounded-full lux-gold-cta">✓ Selected</span>}
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        )}
+
+                                        {/* TAB 2: CREDIT TOP-UP PACKAGES */}
+                                        {topupTab === 'credits' && (
+                                            <div className="space-y-2.5">
+                                                <div className={`text-[11px] font-black uppercase tracking-wider px-1 ${isDark ? 'text-[#F6DC93]/80' : 'text-slate-600'}`}>
+                                                    Select Credit Package
+                                                </div>
+                                                <div className="grid grid-cols-3 gap-2.5">
+                                                    {PACKAGES.map(amt => {
+                                                        const isSelected = selectedPlanType === 'credits' && Number(selectedPkg) === amt;
+                                                        return (
+                                                            <button
+                                                                key={amt}
+                                                                type="button"
+                                                                onClick={() => { setSelectedPlanType('credits'); setSelectedPkg(amt); setPaymentProof(null); }}
+                                                                className={`p-3 rounded-2xl text-center transition-all relative border ${isSelected ? 'lux-gold-cta scale-[1.03]' : (isDark ? 'bg-[#081230] border-[#D9AD55]/30 text-slate-100 hover:border-[#D9AD55]' : 'bg-white border-[#D9AD55]/45 text-slate-800 shadow-sm hover:border-[#C19137]')}`}
+                                                            >
+                                                                {isSelected && <span className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-emerald-500 text-white text-[10px] font-black flex items-center justify-center shadow">✓</span>}
+                                                                <div className="text-sm sm:text-base font-black font-mono">{amt.toLocaleString()}</div>
+                                                                <div className="text-[10px] font-bold opacity-80">MMK</div>
+                                                                <div className={`text-[9px] font-bold mt-1 ${isSelected ? 'text-stone-900' : 'text-amber-600 dark:text-[#F6DC93]'}`}>+{amt.toLocaleString()} Cr</div>
+                                                            </button>
+                                                        );
+                                                    })}
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {/* CHECKOUT & RECEIPT UPLOAD SECTION */}
+                                        {selectedPkg && (
+                                            <div className={`p-4 rounded-2xl space-y-4 border ${isDark ? 'bg-[#040818]/90 border-[#D9AD55]/30' : 'bg-white/95 border-[#D9AD55]/50 shadow-sm'}`}>
+                                                <div className={`flex items-center justify-between pb-2.5 border-b ${isDark ? 'border-white/10' : 'border-amber-200/70'}`}>
+                                                    <div>
+                                                        <div className="text-[10px] font-bold opacity-65 uppercase">Selected Order</div>
+                                                        <div className="text-xs sm:text-sm font-black">{selectedLabel}</div>
+                                                    </div>
+                                                    <div className={`text-lg font-black font-mono ${isDark ? 'text-[#F6DC93]' : 'text-amber-700'}`}>
+                                                        {Number(selectedPkg).toLocaleString()} MMK
+                                                    </div>
+                                                </div>
+
+                                                <div className="space-y-2">
+                                                    <div className="text-[11px] font-black opacity-80">PAYMENT METHOD &amp; ACCOUNTS</div>
+                                                    {paymentAccounts.map((acc, idx) => (
+                                                        <div
+                                                            key={idx}
+                                                            onClick={() => { navigator.clipboard.writeText(acc.number); alert(`Copied ${acc.provider}: ${acc.number}`); }}
+                                                            className={`p-3 rounded-xl flex items-center justify-between gap-2 cursor-pointer border transition ${isDark ? 'bg-[#0E1838] border-white/10 hover:border-[#D9AD55]' : 'bg-[#FDF8EC] border-[#E8CE95] hover:border-[#C19137]'}`}
+                                                        >
+                                                            <div className="min-w-0">
+                                                                <div className="flex items-center gap-2">
+                                                                    <span className={`text-[10px] font-black px-2 py-0.5 rounded-md ${String(acc.provider).toLowerCase().includes('wave') ? 'bg-yellow-400 text-slate-900' : 'bg-blue-600 text-white'}`}>
+                                                                        {acc.provider}
+                                                                    </span>
+                                                                    <span className="font-mono font-black text-sm">{acc.number}</span>
+                                                                </div>
+                                                                <div className="text-[10px] opacity-70 mt-0.5">အမည်: {acc.holder}</div>
+                                                            </div>
+                                                            <span className={`px-3 py-1.5 rounded-lg text-[10px] font-black shrink-0 ${isDark ? 'lux-gold-cta' : 'lux-navy-cta'}`}>
+                                                                Copy
+                                                            </span>
+                                                        </div>
+                                                    ))}
+                                                </div>
+
+                                                <div className="space-y-1.5">
+                                                    <div className="text-[11px] font-black opacity-80">UPLOAD RECEIPT SCREENSHOT</div>
+                                                    <label className={`block p-4 rounded-2xl border-2 border-dashed text-center cursor-pointer transition ${paymentProof ? 'border-emerald-500 bg-emerald-500/10' : (isDark ? 'border-[#D9AD55]/45 bg-white/5 hover:bg-white/10' : 'border-[#D9AD55]/70 bg-[#FDF8EC] hover:bg-amber-50')}`}>
+                                                        <input type="file" accept="image/*" onChange={(e) => setPaymentProof(e.target.files[0])} className="hidden" />
+                                                        <Upload className={`w-6 h-6 mx-auto mb-1 ${paymentProof ? 'text-emerald-500' : 'text-amber-500'}`} />
+                                                        {paymentProof ? (
+                                                            <p className="text-xs font-black text-emerald-500 truncate">✅ {paymentProof.name}</p>
+                                                        ) : (
+                                                            <div>
+                                                                <p className="text-xs font-bold">ငွေလွှဲပြေစာ Screenshot တင်ရန် နှိပ်ပါ</p>
+                                                                <p className="text-[10px] opacity-60 mt-0.5">PNG, JPG ငွေလွှဲစလစ်ပုံ ရွေးချယ်ပါ</p>
+                                                            </div>
+                                                        )}
+                                                    </label>
+                                                </div>
+
+                                                <button
+                                                    type="button"
+                                                    onClick={submitPayment}
+                                                    disabled={!paymentProof || !selectedPkg || isUploadingPayment}
+                                                    className={`w-full py-3.5 rounded-2xl font-black text-sm tracking-wide transition-all ${paymentProof && selectedPkg && !isUploadingPayment ? 'lux-gold-cta hover:scale-[1.01]' : 'bg-slate-600/50 text-slate-400 cursor-not-allowed'}`}
+                                                >
+                                                    {isUploadingPayment ? 'ပေးပို့နေပါသည်...' : 'CONFIRM & SUBMIT →'}
+                                                </button>
+                                            </div>
+                                        )}
+                                    </div>
                                 </div>
-                            </div>
-                        )}
+                            );
+                        })()}
 
                         {/* ================= HOME VIEW ================= */}
                                 {currentView === 'home' && (
@@ -4971,21 +5166,58 @@ Format strictly as JSON ONLY:
                                                 </div>
                                                 <div className="space-y-2.5 max-h-[460px] overflow-y-auto pr-1">
                                                     {serverJobs.map(j => {
-                                                        const pct = j.total_chunks > 0 ? Math.round((j.completed_chunks / j.total_chunks) * 100) : 0;
+                                                        const isDone = j.status === 'completed';
+                                                        const isFail = String(j.status || '').includes('fail');
+                                                        const sttPct = isDone ? 100 : (j.transcribe_pct ?? 0);
+                                                        const trPct = isDone ? 100 : (j.translate_pct ?? 0);
+                                                        const voPct = isDone ? 100 : (j.voice_pct ?? 0);
+                                                        const vidPct = isDone ? 100 : (j.video_pct ?? (j.total_chunks > 0 ? Math.round((j.completed_chunks / j.total_chunks) * 100) : 0));
+                                                        const activeStage = j.active_stage || j.status || 'queued';
+
+                                                        const stages = [
+                                                            { key: 'transcribing', label: '🎙️ Transcribing', pct: sttPct },
+                                                            { key: 'translating', label: '📝 Translating Script', pct: trPct },
+                                                            { key: 'voicing', label: '🔊 Voiceover', pct: voPct },
+                                                            { key: 'rendering', label: '🎬 Creating Video', pct: vidPct }
+                                                        ];
+
                                                         return (
-                                                            <div key={j.job_id} className="p-3.5 rounded-2xl bg-[#040818] border border-white/10 text-xs space-y-2">
-                                                                <div className="flex justify-between items-center">
-                                                                    <span className="font-bold truncate max-w-[200px]">{j.filename}</span>
-                                                                    <span className={`text-[10px] font-black uppercase ${j.status === 'completed' ? 'text-emerald-400' : j.status.includes('fail') ? 'text-rose-400' : 'text-[#F6DC93]'}`}>{j.status}</span>
+                                                            <div key={j.job_id} className="p-3.5 rounded-2xl bg-[#040818] border border-white/10 text-xs space-y-2.5">
+                                                                <div className="flex justify-between items-center gap-2">
+                                                                    <span className="font-bold truncate max-w-[210px] text-white">{j.filename}</span>
+                                                                    <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${isDone ? 'bg-emerald-500/20 text-emerald-400' : isFail ? 'bg-rose-500/20 text-rose-400' : 'bg-amber-500/20 text-[#F6DC93]'}`}>
+                                                                        {isDone ? 'COMPLETED' : isFail ? 'FAILED' : (j.stage_text || activeStage)}
+                                                                    </span>
                                                                 </div>
-                                                                <div className="text-[11px] text-slate-300">
-                                                                    {j.status === 'completed' ? 'အောင်မြင်စွာ ပြီးဆုံးပါပြီ (48h Storage Ready)' : j.status.includes('fail') ? 'လုပ်ဆောင်မှု မအောင်မြင်ပါ' : 'MINGALA AI မှ စီမံဆောင်ရွက်နေပါသည်...'}
-                                                                </div>
-                                                                <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
-                                                                    <div className="h-full mingala-gold-btn transition-all duration-300" style={{ width: `${j.status === 'completed' ? 100 : pct}%` }}></div>
-                                                                </div>
-                                                                {j.status === 'completed' && j.result_url && (
-                                                                    <div className="pt-2 space-y-2">
+
+                                                                {!isDone && !isFail && (
+                                                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                                                                        {stages.map(st => {
+                                                                            const isCur = activeStage === st.key || (st.key === 'rendering' && activeStage === 'merging');
+                                                                            return (
+                                                                                <div key={st.key} className={`p-2 rounded-xl border ${isCur ? 'border-[#D9AD55] bg-[#D9AD55]/10' : 'border-white/10 bg-white/5'}`}>
+                                                                                    <div className="flex justify-between items-center text-[11px] mb-1">
+                                                                                        <span className={isCur ? 'font-black text-[#F6DC93]' : 'text-slate-300'}>{st.label}</span>
+                                                                                        <span className="font-mono font-black text-[#F6DC93]">{st.pct}%</span>
+                                                                                    </div>
+                                                                                    <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                                                                                        <div
+                                                                                            className={`h-full transition-all duration-300 ${st.pct >= 100 ? 'bg-emerald-400' : 'mingala-gold-btn'}`}
+                                                                                            style={{ width: `${Math.min(100, Math.max(0, st.pct))}%` }}
+                                                                                        />
+                                                                                    </div>
+                                                                                </div>
+                                                                            );
+                                                                        })}
+                                                                    </div>
+                                                                )}
+
+                                                                {isFail && (
+                                                                    <div className="text-[11px] text-rose-400 font-bold">{j.error || 'လုပ်ဆောင်မှု မအောင်မြင်ပါ'}</div>
+                                                                )}
+
+                                                                {isDone && j.result_url && (
+                                                                    <div className="pt-1 space-y-2">
                                                                         <video src={j.result_url} controls playsInline preload="metadata" className="w-full max-h-60 rounded-xl bg-black border border-white/10" />
                                                                         <button
                                                                             onClick={() => triggerActionWithVideoAd(() => handleDownloadWithAds(j.result_url, null, j.video_id))}
@@ -5820,6 +6052,21 @@ Format strictly as JSON ONLY:
                                                                 <button onClick={() => { setAdminEditCreditModal(u); setAdminNewCreditVal(u.credits); }} className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-black rounded-lg font-bold text-[11px] shadow ml-1.5">
                                                                 Edit Credit
                                                                 </button>
+                                                                <button
+                                                                    onClick={async () => {
+                                                                        const nextVal = !u.manual_premium;
+                                                                        await apiFetch('/api/admin/toggle-premium', {
+                                                                            method: 'POST',
+                                                                            headers: { 'Content-Type': 'application/json' },
+                                                                            body: JSON.stringify({ email: u.email, enable: nextVal })
+                                                                        });
+                                                                        loadAdminData();
+                                                                    }}
+                                                                    className={`px-2.5 py-1.5 rounded-lg font-bold text-[11px] shadow ml-1.5 ${u.manual_premium ? 'bg-emerald-500 text-black' : (u.is_premium ? 'bg-amber-500/20 text-amber-400 border border-amber-400/40' : 'bg-slate-600 text-white')}`}
+                                                                    title="Manual Premium ဖွင့်/ပိတ်ရန်"
+                                                                >
+                                                                    {u.manual_premium ? '👑 Prem: ON' : (u.unlimited_remaining_text ? `⚡ ${u.unlimited_remaining_text}` : 'Prem: OFF')}
+                                                                </button>
                                                             </td>
                                                         </tr>
                                                     ))}
@@ -6466,7 +6713,31 @@ Format strictly as JSON ONLY:
                                                     <span>ပထမ ၂ မိနစ် လျှော့စျေး စနစ်ကို ဖွင့်ထားမည်</span>
                                                 </label>
                                             </div>
-
+                                            {/* 👑 Unlimited Plans Pricing (Admin Editable) */}
+                                            <div className={`p-4 rounded-2xl ${neoPressedClass} col-span-full space-y-3 border border-amber-500/40`}>
+                                                <div>
+                                                    <h4 className="text-xs font-black text-amber-400">👑 Unlimited Plans ဈေးနှုန်းများ သတ်မှတ်ရန် (MMK)</h4>
+                                                    <p className="text-[10px] opacity-70">ဤနေရာတွင် ဈေးပြင်ပြီး Save Settings နှိပ်ပါက User Top-Up Modal တွင် ချက်ချင်းပြောင်းလဲပေးပါမည်။</p>
+                                                </div>
+                                                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                                                    <div>
+                                                        <label className="text-[11px] font-bold opacity-80 block mb-1">⚡ 1 Day Unlimited:</label>
+                                                        <input type="number" value={globalSettings.unlimited_1day_price || '3000'} onChange={e=>setGlobalSettings({...globalSettings, unlimited_1day_price: e.target.value})} className={`w-full p-2.5 rounded-xl outline-none font-mono font-bold ${neoClass}`} />
+                                                    </div>
+                                                    <div>
+                                                        <label className="text-[11px] font-bold opacity-80 block mb-1">👑 1 Month (30 Days):</label>
+                                                        <input type="number" value={globalSettings.unlimited_1month_price || '25000'} onChange={e=>setGlobalSettings({...globalSettings, unlimited_1month_price: e.target.value})} className={`w-full p-2.5 rounded-xl outline-none font-mono font-bold ${neoClass}`} />
+                                                    </div>
+                                                    <div>
+                                                        <label className="text-[11px] font-bold opacity-80 block mb-1">👑 2 Months (60 Days):</label>
+                                                        <input type="number" value={globalSettings.unlimited_2month_price || '45000'} onChange={e=>setGlobalSettings({...globalSettings, unlimited_2month_price: e.target.value})} className={`w-full p-2.5 rounded-xl outline-none font-mono font-bold ${neoClass}`} />
+                                                    </div>
+                                                    <div>
+                                                        <label className="text-[11px] font-bold opacity-80 block mb-1">👑 3 Months (90 Days):</label>
+                                                        <input type="number" value={globalSettings.unlimited_3month_price || '60000'} onChange={e=>setGlobalSettings({...globalSettings, unlimited_3month_price: e.target.value})} className={`w-full p-2.5 rounded-xl outline-none font-mono font-bold ${neoClass}`} />
+                                                    </div>
+                                                </div>
+                                            </div>
                                             {/* Free Minutes Setting */}
                                             <div className={`p-4 rounded-2xl ${neoPressedClass}`}>
                                                 <label className="text-xs font-bold opacity-70 block mb-1">တစ်နေ့တာ Free ပေးမည့် မိနစ် (0 ထားပါက အခမဲ့မပေးပါ):</label>
@@ -6558,7 +6829,39 @@ Format strictly as JSON ONLY:
                                         <div className="space-y-3">
                                             {transactions.map(t => (
                                                 <div key={t.id} className={`p-4 rounded-2xl flex justify-between items-center ${neoPressedClass}`}>
-                                                    <div><p className="font-bold">{t.email}</p><p className="text-xs text-yellow-500 font-bold">{t.amount?.toLocaleString()} Ks</p>{t.proof && <a href={t.proof} target="_blank" className="text-xs text-indigo-400 underline">ပြေစာကြည့်မည်</a>}</div>
+                                                    <div key={t.id} className={`p-4 rounded-2xl flex flex-wrap justify-between items-center gap-3 ${neoPressedClass}`}>
+                                                    <div>
+                                                        <p className="font-bold">{t.email}</p>
+                                                        <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                                                            <span className="text-xs text-yellow-500 font-black">{t.amount?.toLocaleString()} MMK</span>
+                                                            {t.plan_label && (
+                                                                <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${String(t.plan_type || '').startsWith('unlimited_') ? 'lux-gold-cta' : 'bg-indigo-500/20 text-indigo-300'}`}>
+                                                                    {t.plan_label}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        {t.proof && <a href={t.proof} target="_blank" className="text-xs text-indigo-400 underline block mt-1">ပြေစာကြည့်မည်</a>}
+                                                    </div>
+                                                    <div className="flex items-center gap-2">
+                                                        {!String(t.plan_type || '').startsWith('unlimited_') && (
+                                                            <>
+                                                                <input type="number" defaultValue="30" id={`days_${t.id}`} className={`w-16 p-2 rounded-xl text-xs outline-none text-center ${neoClass}`} title="သက်တမ်းရက်" />
+                                                                <span className="text-[10px] opacity-70">ရက်</span>
+                                                            </>
+                                                        )}
+                                                        <button onClick={async ()=>{
+                                                            const valid_days = document.getElementById(`days_${t.id}`)?.value || 30;
+                                                            await apiFetch('/api/admin/approve', {
+                                                                method:'POST',
+                                                                headers:{'Content-Type':'application/json'},
+                                                                body:JSON.stringify({id:t.id, valid_days})
+                                                            });
+                                                            loadAdminData();
+                                                        }} className="px-4 py-2 bg-green-600 text-white font-bold rounded-xl text-xs shadow">
+                                                            {String(t.plan_type || '').startsWith('unlimited_') ? 'Approve Unlimited' : 'Approve'}
+                                                        </button>
+                                                    </div>
+                                                </div>
                                                     <div className="flex items-center gap-2">
                                                         <input type="number" defaultValue="30" id={`days_${t.id}`} className={`w-16 p-2 rounded-xl text-xs outline-none text-center ${neoClass}`} title="သက်တမ်းရက်" />
                                                         <span className="text-[10px] opacity-70">ရက်</span>
@@ -6657,6 +6960,37 @@ Format strictly as JSON ONLY:
                                         } catch(e){ alert(e.message); }
                                     }} className="w-full py-3 bg-purple-600 text-white font-bold rounded-xl shadow-lg">
                                         Save Changes (သိမ်းဆည်းမည်)
+                                        <div className="pt-3 border-t border-current/10 space-y-2">
+                                        <p className="text-[11px] font-bold text-amber-400">👑 Unlimited Plan တိုက်ရိုက်ပေးရန် / ပိတ်ရန်:</p>
+                                        <div className="grid grid-cols-5 gap-1.5 text-[10px] font-black">
+                                            {[
+                                                { label: '1 Day', hours: 24, days: 0 },
+                                                { label: '30D', hours: 0, days: 30 },
+                                                { label: '60D', hours: 0, days: 60 },
+                                                { label: '90D', hours: 0, days: 90 },
+                                                { label: 'Off', hours: 0, days: 0 }
+                                            ].map(opt => (
+                                                <button
+                                                    key={opt.label}
+                                                    type="button"
+                                                    onClick={async () => {
+                                                        const r = await apiFetch('/api/admin/grant-unlimited', {
+                                                            method: 'POST',
+                                                            headers: { 'Content-Type': 'application/json' },
+                                                            body: JSON.stringify({ email: adminEditCreditModal.email, hours: opt.hours, days: opt.days })
+                                                        });
+                                                        const d = await r.json();
+                                                        alert(d.message || 'Done');
+                                                        setAdminEditCreditModal(null);
+                                                        loadAdminData();
+                                                    }}
+                                                    className={`py-2 rounded-lg ${opt.label === 'Off' ? 'bg-red-500/20 text-red-400' : 'lux-gold-cta'}`}
+                                                >
+                                                    {opt.label}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
                                     </button>
                                 </div>
                             </div>

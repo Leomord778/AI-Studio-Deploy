@@ -721,6 +721,7 @@ async def transcribe_video_5min_blocks_groq(
     chunks_dir: Path,
     groq_keys: List[str],
     gemini_keys: Optional[List[str]] = None,
+    on_block_done: Optional[Callable[[int, int], None]] = None,
 ) -> tuple[List[List[Dict[str, Any]]], List[List[Dict[str, Any]]], int]:
     """Smart 5-Minute Parallel Groq Word-Level STT Pool (Millisecond-Accurate Hybrid Seek)"""
     num_blocks = compute_smart_5min_block_count(total_dur)
@@ -746,6 +747,8 @@ async def transcribe_video_5min_blocks_groq(
     extract_sem = asyncio.Semaphore(MAX_AUDIO_EXTRACT_CONCURRENT)
     block_chunk_results: Dict[int, List[Dict[str, Any]]] = {}
     abort_err: Optional[Exception] = None
+    stt_done_count = 0
+    stt_lock = asyncio.Lock()
 
     async def _stt_worker():
         nonlocal abort_err
@@ -784,6 +787,10 @@ async def transcribe_video_5min_blocks_groq(
                 block_chunk_results[b_idx] = pack_block_into_render_chunks(
                     utts, b_start, b_end, target_chunk_sec=RENDER_CHUNK_TARGET_SEC
                 )
+                async with stt_lock:
+                    stt_done_count += 1
+                    if on_block_done:
+                        on_block_done(stt_done_count, num_blocks)
             except Exception as exc:
                 abort_err = exc
                 break
@@ -872,10 +879,19 @@ def write_timeline_ass_subtitle(
     th: int,
     settings: Dict[str, Any],
 ) -> bool:
-    primary_col = hex_to_ass_color(settings.get("caption_color", "#eab308"))
+    sub_opacity = max(0.3, min(1.0, float(settings.get("sub_opacity", 1.0))))
+    alpha_hex = f"{int(round((1.0 - sub_opacity) * 255)):02X}"
+    primary_col = "&H" + alpha_hex + hex_to_ass_color(settings.get("caption_color", "#eab308"))[4:]
     stroke = settings.get("stroke_color", "#000000")
-    outline_col = "&H00000000" if stroke == "none" else hex_to_ass_color(stroke)
+    outline_col = "&H00000000" if stroke == "none" else ("&H" + alpha_hex + hex_to_ass_color(stroke)[4:])
     outline_size = 0 if stroke == "none" else 2.6
+    bg_raw = str(settings.get("sub_bg_color", "transparent")).lower()
+    if "14,24,56" in bg_raw:
+        border_style, back_col = 3, "&H4038180E"
+    elif "0,0,0" in bg_raw:
+        border_style, back_col = 3, "&H70000000"
+    else:
+        border_style, back_col = 1, "&H80000000"
     sub_scale = float(settings.get("sub_size", 1.0))
     auto_blur = bool(settings.get("auto_blur_caption", False))
     box = settings.get("manual_blur_box") or {}
@@ -930,7 +946,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Noto Sans Myanmar,{base_font},{primary_col},&H000000FF,{outline_col},&H80000000,-1,0,0,0,100,100,0,0,1,{outline_size},1,5,24,24,24,1
+Style: Default,Noto Sans Myanmar,{base_font},{primary_col},&H000000FF,{outline_col},{back_col},-1,0,0,0,100,100,0,0,{border_style},{outline_size},1,5,24,24,24,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1013,7 +1029,7 @@ def _build_translation_prompts(
             "- ACCURATE MEANING FIRST: Translate everyday verbs and idioms faithfully. NEVER invent unrelated words or places like ရန်ကုန် or လက်ယာ.\n"
             "- LIP-SYNC DURATION MATCH: Match the exact duration in seconds shown on each line (~5 to 6 Burmese syllables per second). Keep short lines punchy and concise so dubbed speech matches the video frame-for-frame.\n"
             "- Translate EVERY single line faithfully to its OWN input meaning. NEVER copy or repeat a previous line's translation onto another ID.\n"
-            "- NEVER use Romanized Burmese and NEVER leave lines in English (except proper acronyms like NASCAR, FBI, AI).\n"
+            "- ABSOLUTELY ZERO ENGLISH / LATIN WORDS: Transliterate ALL character names, places, and titles into Myanmar Unicode script (e.g., Blanca -> ဘလန်ကာ, Fahai -> ဖာဟိုင်း, Xu Xian -> ရှူရှန်, Green Snake -> မြွေစိမ်း, Sheriff Lee -> ရှဲရစ်လီ). NEVER output English sentences or English words.\n"
             "- NEVER use literary/bookish Burmese words (NO သည်, ၏, ၌, ၍, သော, မှ, မည်, ဖြစ်သည်, လိမ့်မည်, သော်လည်း).\n"
             "- ALWAYS use natural colloquial endings/connectors (တယ်, နေတယ်, တာပါ, ပေါ့, လေ, မယ်, သွားပြီ, လိုက်တယ်, က, မှာ, နဲ့, ဒါပေမဲ့, အဲ့ဒါကြောင့်).\n"
             "- NEVER repeat the same phrase twice inside a line or across multiple lines.\n\n"
@@ -1133,9 +1149,12 @@ def _is_corrupted_translation(
             if counts[gram] >= 3:
                 return True
 
-    if _is_burmese_target(target_lang) and len(compact) >= 8:
+    if _is_burmese_target(target_lang) and len(compact) >= 6:
         mm_chars = len(re.findall(r"[\u1000-\u109F]", compact))
-        if (mm_chars / len(compact)) < 0.40:
+        latin_words = re.findall(r"[A-Za-z]{2,}", t)
+        if len(latin_words) >= 2:
+            return True
+        if (mm_chars / len(compact)) < 0.65:
             return True
 
     return False
@@ -1447,13 +1466,28 @@ async def run_5min_block_parallel_translator(
     on_lines_translated: Optional[Callable[[List[int]], None]] = None,
 ):
     num_blocks = len(block_utterances)
-    primary_cfg = deps["get_primary_ai_config"]() if "get_primary_ai_config" in deps else None
-    p_base = (primary_cfg or {}).get("base_url", "").strip()
-    p_model = (primary_cfg or {}).get("model", "").strip()
-    unique_p_keys = list(dict.fromkeys(k.strip() for k in ((primary_cfg or {}).get("keys") or []) if (k or "").strip()))
-    clean_gemini = list(dict.fromkeys(k.strip() for k in (gemini_keys or []) if (k or "").strip()))
-    fallback_ai = deps["call_universal_ai"]
-    fallback_supports_skip = "skip_primary" in inspect.signature(fallback_ai).parameters
+    key_mode = str(settings.get("key_mode", "server")).strip().lower()
+    user_own_keys = list(dict.fromkeys(
+        str(k).strip() for k in (settings.get("user_gemini_keys") or []) if isinstance(k, str) and str(k).strip()
+    ))
+    use_own_only = (key_mode == "own")
+
+    if use_own_only:
+        # User ကိုယ်ပိုင် Gemini API Key ဖြင့်သာ သီးသန့်ဘာသာပြန်မည် (Admin Server Key Pool ကို လုံးဝမထိပါ)
+        p_base = ""
+        p_model = ""
+        unique_p_keys = []
+        clean_gemini = user_own_keys
+        fallback_ai = None
+        fallback_supports_skip = False
+    else:
+        primary_cfg = deps["get_primary_ai_config"]() if "get_primary_ai_config" in deps else None
+        p_base = (primary_cfg or {}).get("base_url", "").strip()
+        p_model = (primary_cfg or {}).get("model", "").strip()
+        unique_p_keys = list(dict.fromkeys(k.strip() for k in ((primary_cfg or {}).get("keys") or []) if (k or "").strip()))
+        clean_gemini = list(dict.fromkeys(k.strip() for k in (gemini_keys or []) if (k or "").strip()))
+        fallback_ai = deps["call_universal_ai"]
+        fallback_supports_skip = "skip_primary" in inspect.signature(fallback_ai).parameters
 
     target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
     glossary_text = await extract_character_glossary(block_utterances, target_lang, clean_gemini)
@@ -1521,7 +1555,7 @@ async def run_5min_block_parallel_translator(
                     todo_items, prev_ctx, settings, clean_gemini, glossary_text=glossary_text
                 )
             except Exception as ge:
-                if len(todo_items) > 4:
+                if len(todo_items) > 2:
                     try:
                         mid = len(todo_items) // 2
                         r1 = await _call_direct_gemini_structured_batch(
@@ -1536,7 +1570,10 @@ async def run_5min_block_parallel_translator(
                             return merged
                     except Exception:
                         pass
-                print(f"[Gemini Backup Warn] Block {b_idx + 1}: {type(ge).__name__}: {str(ge)[:120]} -> Universal Fallback")
+                print(f"[Gemini Backup Warn] Block {b_idx + 1}: {type(ge).__name__}: {str(ge)[:120]}")
+
+        if use_own_only or fallback_ai is None:
+            raise RuntimeError("User Gemini API Key ဘာသာပြန်မှု မအောင်မြင်ပါ (Key Quota သို့မဟုတ် Key မှန်/မမှန် စစ်ဆေးပါ)")
 
         async def _safe_univ(msgs: List[Dict[str, str]], temperature: float = 0.20) -> str:
             if fallback_supports_skip:
@@ -1556,19 +1593,23 @@ async def run_5min_block_parallel_translator(
         except Exception as e:
             print(f"[Rescue Batch Err] Block {b_idx + 1}: {str(e)[:100]}")
 
+        # ကျန်နေသေးသော စာကြောင်းများကို ၁ ကြောင်းချင်း သီးသန့် Retry ပြန်ဘာသာပြန်ခြင်း (English Leak 0%)
         still_left = [it for it in missing if it["id"] not in translated_map]
-        if still_left and len(still_left) > 1 and clean_gemini:
-            for k in range(0, len(still_left), 2):
-                mini = still_left[k:k + 2]
+        for item in still_left:
+            for _ in range(2):
                 try:
-                    res_m = await _call_backup_page(b_idx, mini, prev_ctx)
-                    await _commit_lines(res_m)
+                    res_one = await _call_backup_page(b_idx, [item], prev_ctx)
+                    if res_one:
+                        await _commit_lines(res_one)
+                        break
                 except Exception:
-                    break
+                    await asyncio.sleep(0.8)
 
+        # လုံးဝမရတော့သည့် ရှားပါးစာကြောင်းကို မူရင်း English အသံထွက်မသွားစေရန် အသံတိတ် "" ထားမည်
         final_left = [it for it in missing if it["id"] not in translated_map]
         if final_left:
-            await _commit_lines({it["id"]: it["text"] for it in final_left})
+            is_mm = _is_burmese_target(target_lang)
+            await _commit_lines({it["id"]: ("" if is_mm else it["text"]) for it in final_left})
 
     async def _finish_block_via_backup(b_idx: int):
         pages = _split_balanced_pages(block_speech_items[b_idx], TRANSLATION_PAGE_SIZE)
@@ -1940,7 +1981,149 @@ async def render_timeline_chunk_on_instabox(
             await asyncio.sleep(2.0)
     raise RuntimeError(f"RENDER_SEG #{idx}: {last_err}")
 
+def build_video_color_vf(settings: Dict[str, Any]) -> str:
+    """Step 4 Filters (Original/Cinematic/Grayscale/Warm/Vintage/Sepia/Contrast/Cool) + B/C/S -> FFmpeg vf"""
+    parts: List[str] = []
+    fid = str(settings.get("filter_id", "none") or "none").strip().lower()
+    b = max(30, min(200, int(settings.get("brightness", 100))))
+    c = max(30, min(200, int(settings.get("contrast", 100))))
+    s = max(0, min(300, int(settings.get("saturation", 100))))
 
+    if b != 100 or c != 100 or s != 100:
+        b_val = round((b - 100) / 200.0, 3)
+        c_val = round(c / 100.0, 3)
+        s_val = round(s / 100.0, 3)
+        parts.append(f"eq=brightness={b_val}:contrast={c_val}:saturation={s_val}")
+
+    if fid == "cinematic":
+        parts.append("eq=contrast=1.10:saturation=1.18,colorbalance=rs=0.04:gs=0.01:bs=-0.04")
+    elif fid == "grayscale":
+        parts.append("hue=s=0")
+    elif fid == "sepia":
+        parts.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131")
+    elif fid == "contrast":
+        parts.append("eq=contrast=1.40")
+    elif fid == "warm":
+        parts.append("eq=saturation=1.22,colorbalance=rs=0.08:gs=0.02:bs=-0.08")
+    elif fid == "vintage":
+        parts.append("eq=contrast=1.12:brightness=-0.03:saturation=0.80,colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131")
+    elif fid == "cool":
+        parts.append("eq=saturation=1.10,colorbalance=rs=-0.06:gs=0.02:bs=0.08")
+    return ",".join(parts)
+
+
+async def build_dramatic_hook_chunk(
+    block_utterances: List[List[Dict[str, Any]]],
+    total_dur: float,
+    chunks_dir: Path,
+    settings: Dict[str, Any],
+    deps: Dict[str, Any],
+    voice_id: str,
+    effective_voice_speed: float,
+) -> Optional[Dict[str, Any]]:
+    """Step 8 Dramatic Hook — ဗီဒီယို၏ အစိတ်လှုပ်ရှားဆုံး Highlight (3-5s) + အဖွင့်စကား Chunk ဖန်တီးခြင်း"""
+    hook_sec = max(2.0, min(6.0, float(settings.get("hook_seconds", 3))))
+    if total_dur < hook_sec + 4.0:
+        return None
+
+    target_lang = settings.get("target_lang", "မြန်မာ (Myanmar)")
+    is_mm = _is_burmese_target(target_lang)
+    all_lines = []
+    for b_utts in block_utterances:
+        for u in b_utts:
+            t = (u.get("src_text") or "").strip()
+            if t:
+                all_lines.append(f"[{u['start']:.1f}-{u['end']:.1f}] {t}")
+
+    hook_start = max(1.0, min(total_dur - hook_sec - 0.5, round(total_dur * 0.42, 2)))
+    hook_text = (
+        "ဒီဇာတ်လမ်းရဲ့ မယုံနိုင်စရာ အလှည့်အပြောင်းကို ကြည့်လိုက်ပါ"
+        if is_mm else "Watch what happens next!"
+    )
+
+    if all_lines:
+        sample = "\n".join(all_lines[:60])[:3200]
+        prompt = (
+            f"Analyze this video transcript and pick ONE suspenseful climax timestamp lasting {hook_sec:.0f}s.\n"
+            f"Write ONE short curiosity hook line (max 9 words) strictly in natural spoken {target_lang}.\n"
+            + ("Use ONLY Myanmar Unicode script (က-အ), ZERO English letters.\n" if is_mm else "")
+            + f"Return ONLY valid JSON: {{\"start\": float, \"hook_text\": \"string\"}}\n\n{sample}"
+        )
+        raw_reply = ""
+        key_mode = str(settings.get("key_mode", "server")).lower()
+        user_keys = [str(k).strip() for k in (settings.get("user_gemini_keys") or []) if str(k).strip()]
+        g_keys = user_keys if key_mode == "own" else (deps["get_gemini_keys"]() if "get_gemini_keys" in deps else [])
+
+        if key_mode != "own" and "call_universal_ai" in deps:
+            try:
+                raw_reply = await deps["call_universal_ai"](
+                    [{"role": "system", "content": "Return ONLY valid JSON."}, {"role": "user", "content": prompt}],
+                    temperature=0.3,
+                )
+            except Exception:
+                raw_reply = ""
+
+        if not raw_reply and g_keys:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                for gk in g_keys[:3]:
+                    try:
+                        r = await client.post(
+                            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gk}",
+                            json={
+                                "contents": [{"parts": [{"text": prompt}]}],
+                                "generationConfig": {"temperature": 0.3, "responseMimeType": "application/json"},
+                            },
+                        )
+                        if r.status_code == 200:
+                            raw_reply = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                            break
+                    except Exception:
+                        continue
+
+        if raw_reply:
+            try:
+                clean_j = re.sub(r"^```(?:json)?\n?|\n?```$", "", raw_reply.strip(), flags=re.IGNORECASE)
+                parsed = json.loads(clean_j)
+                cand_s = float(parsed.get("start", hook_start))
+                if 0.5 <= cand_s <= (total_dur - hook_sec - 0.5):
+                    hook_start = round(cand_s, 3)
+                cand_t = str(parsed.get("hook_text") or "").strip()
+                if cand_t and (not is_mm or len(re.findall(r"[\u1000-\u109F]", cand_t)) >= 4):
+                    hook_text = cand_t
+            except Exception:
+                pass
+
+    hook_mp3 = chunks_dir / "hook_tts.mp3"
+    await synthesize_mingala_voice(hook_text, voice_id, hook_mp3, speed_mult=effective_voice_speed)
+    if not hook_mp3.exists() or hook_mp3.stat().st_size < 100:
+        return None
+    await trim_tts_silence(hook_mp3)
+    info_h = await get_media_info(str(hook_mp3))
+    tts_d = float(info_h.get("format", {}).get("duration", hook_sec))
+    if tts_d <= 0.15:
+        return None
+
+    target_d = round(max(hook_sec, min(hook_sec + 1.5, tts_d)), 3)
+    audio_speed = round(max(0.95, min(1.35, tts_d / target_d)), 4)
+    return {
+        "chunk_index": 0,
+        "start": hook_start,
+        "end": round(hook_start + hook_sec, 3),
+        "_timeline": [{
+            "rel_start": 0.0,
+            "raw_dur": round(hook_sec, 3),
+            "target_dur": target_d,
+            "mode": "tts",
+            "audio_idx": 0,
+            "audio_speed": audio_speed,
+            "out_start": 0.0,
+            "sub_dur": round(min(target_d, tts_d / audio_speed), 3),
+            "text": hook_text,
+        }],
+        "_sub_audio_paths": [hook_mp3],
+        "_target_dur": target_d,
+        "_wm_t0": 0.0,
+    }
 async def process_mingala_server_job(
     job_id: str,
     email: str,
@@ -2001,15 +2184,31 @@ async def process_mingala_server_job(
 
         if needs_transcript:
             est_blocks = compute_smart_5min_block_count(total_dur)
-            update_job({"stage_text": f"ဗီဒီယို {est_blocks} ပိုင်း (~၅ မိနစ်စီ) ခွဲ၍ Exact Word Timestamp ထုတ်နေသည်..."})
+            update_job({
+                "status": "transcribing",
+                "active_stage": "transcribing",
+                "transcribe_pct": 5,
+                "stage_text": "Transcribing Audio... (5%)",
+            })
+
+            def _on_stt_block_done(done_b: int, tot_b: int):
+                pct = min(100, max(5, round((done_b / max(1, tot_b)) * 100)))
+                update_job({
+                    "active_stage": "transcribing",
+                    "transcribe_pct": pct,
+                    "stage_text": f"Transcribing Audio... ({pct}%)",
+                })
+
             block_render_chunks, block_utterances, total_chunks = await transcribe_video_5min_blocks_groq(
-                input_path, total_dur, chunks_dir, groq_keys, gemini_keys
+                input_path, total_dur, chunks_dir, groq_keys, gemini_keys, on_block_done=_on_stt_block_done
             )
+            update_job({"transcribe_pct": 100})
         else:
             silent_chunks = build_silent_render_chunks(total_dur, target_chunk_sec=RENDER_CHUNK_TARGET_SEC)
             block_render_chunks = [silent_chunks]
             block_utterances = [[]]
             total_chunks = len(silent_chunks)
+            update_job({"transcribe_pct": 100, "translate_pct": 100, "voice_pct": 100})
 
         num_blocks = len(block_render_chunks)
         utt_by_id: Dict[int, Dict[str, Any]] = {}
@@ -2055,7 +2254,10 @@ async def process_mingala_server_job(
             except Exception:
                 wm_path = None
 
-        worker_settings = {k: v for k, v in settings.items() if k not in ("logo_base64", "wm_text_base64")}
+        worker_settings = {k: v for k, v in settings.items() if k not in ("logo_base64", "wm_text_base64", "user_gemini_keys")}
+        color_vf = build_video_color_vf(settings)
+        if color_vf:
+            worker_settings["color_vf"] = color_vf
         worker_settings.setdefault("video_crf", WORKER_VIDEO_CRF)
         worker_settings.setdefault("video_preset", WORKER_VIDEO_PRESET)
         worker_settings.setdefault("video_maxrate", WORKER_VIDEO_MAXRATE)
@@ -2075,15 +2277,36 @@ async def process_mingala_server_job(
         progress_lock = asyncio.Lock()
         producer_note = ""
 
-        def build_stage_text() -> str:
-            node_tag = f"MINGALA Cloud ({len(online_workers)} Nodes)" if online_workers else "MINGALA Cloud"
-            tts_tag = f"အသံ {tts_done_count}/{total_speech_utts}" if (tool == "recap" and total_speech_utts > 0) else ""
-            extras = " | ".join(x for x in (producer_note, tts_tag) if x)
-            return (
-                f"{node_tag}: {completed_count}/{total_chunks} Render | {extras}"
-                if extras
-                else f"{node_tag}: {completed_count}/{total_chunks} chunks Render နေသည်..."
-            )
+        def build_stage_payload(stage_hint: Optional[str] = None) -> Dict[str, Any]:
+            t_pct = 100 if total_speech_utts == 0 else min(100, round((len(translated_map) / total_speech_utts) * 100))
+            v_pct = 100 if (tool != "recap" or total_speech_utts == 0) else min(100, round((tts_done_count / total_speech_utts) * 100))
+            r_pct = 0 if total_chunks == 0 else min(98, round((completed_count / total_chunks) * 98))
+
+            if stage_hint:
+                cur_stage = stage_hint
+            elif completed_count > 0 or active_count > 0:
+                cur_stage = "rendering"
+            elif tool == "recap" and tts_done_count > 0 and v_pct < 100:
+                cur_stage = "voicing"
+            elif t_pct < 100:
+                cur_stage = "translating"
+            elif tool == "recap" and v_pct < 100:
+                cur_stage = "voicing"
+            else:
+                cur_stage = "rendering"
+
+            label_map = {
+                "translating": f"Translating Script... ({t_pct}%)",
+                "voicing": f"Generating Voiceover... ({v_pct}%)",
+                "rendering": f"Creating Video... ({r_pct}%)",
+            }
+            return {
+                "active_stage": cur_stage,
+                "translate_pct": t_pct,
+                "voice_pct": v_pct,
+                "video_pct": r_pct,
+                "stage_text": label_map.get(cur_stage, f"Creating Video... ({r_pct}%)"),
+            }
 
         async def _synth_and_measure_utt(u: Dict[str, Any]):
             nonlocal tts_done_count
@@ -2102,10 +2325,11 @@ async def process_mingala_server_job(
                         tts_paths_map[uid] = out_p
                         tts_durs_map[uid] = round(td, 3)
             tts_done_count += 1
-            if tts_done_count % 8 == 0 or tts_done_count == total_speech_utts:
-                update_job({"stage_text": build_stage_text()})
+            if tts_done_count % 3 == 0 or tts_done_count == total_speech_utts:
+                update_job(build_stage_payload("voicing" if completed_count == 0 else None))
 
         def _trigger_streaming_parallel_tts(new_ids: List[int]):
+            update_job(build_stage_payload("translating" if completed_count == 0 and tts_done_count == 0 else None))
             if tool != "recap":
                 return
             for uid in new_ids:
@@ -2167,7 +2391,7 @@ async def process_mingala_server_job(
 
                     async with progress_lock:
                         completed_count += 1
-                        update_job({"completed_chunks": completed_count, "stage_text": build_stage_text()})
+                        update_job({"completed_chunks": completed_count, **build_stage_payload("rendering")})
                     return {"index": c_idx, "path": str(out_mp4)}
                 finally:
                     async with progress_lock:
@@ -2182,7 +2406,7 @@ async def process_mingala_server_job(
             def _on_trans_progress(done_b: int, tot_b: int):
                 nonlocal producer_note
                 producer_note = f"ဘာသာပြန် {done_b}/{tot_b} Block ပြီး"
-                update_job({"stage_text": build_stage_text()})
+                update_job(build_stage_payload())
 
             async def _translator_supervisor():
                 nonlocal translator_error
@@ -2209,6 +2433,18 @@ async def process_mingala_server_job(
                 ev.set()
 
         cum_t = 0.0
+        hook_chunk_ready: Optional[Dict[str, Any]] = None
+        if settings.get("enable_hook") and tool == "recap":
+            hook_chunk_ready = await build_dramatic_hook_chunk(
+                block_utterances, total_dur, chunks_dir, settings, deps, voice_id, effective_voice_speed
+            )
+            if hook_chunk_ready is not None:
+                for b_list in block_render_chunks:
+                    for rc_shift in b_list:
+                        rc_shift["chunk_index"] += 1
+                total_chunks += 1
+                cum_t = float(hook_chunk_ready["_target_dur"])
+                update_job({"total_chunks": total_chunks})
         preserve_orig = bool(settings.get("preserve_original_audio", False))
 
         for b_idx in range(num_blocks):
@@ -2317,8 +2553,8 @@ async def process_mingala_server_job(
 
             if not workers_ready:
                 async with progress_lock:
-                    producer_note = "Instabox Cloud Nodes စစ်ဆေးနေသည်..."
-                    update_job({"stage_text": build_stage_text()})
+                    producer_note = "MINGALA AI Engine ချိတ်ဆက်နေပါသည်..."
+                    update_job(build_stage_payload())
                 online_workers, init_errs = await workers_init_task
                 if not online_workers:
                     raise RuntimeError(f"NODE_CONNECT: {' | '.join(init_errs)}")
@@ -2326,13 +2562,16 @@ async def process_mingala_server_job(
                 slot_sem = asyncio.Semaphore(node_capacity)
                 render_sem = asyncio.Semaphore(node_capacity)
                 workers_ready = True
+                if hook_chunk_ready is not None:
+                    render_tasks.append(asyncio.create_task(handle_one_render_chunk(hook_chunk_ready)))
+                    hook_chunk_ready = None
 
             for rc in b_rchunks:
                 render_tasks.append(asyncio.create_task(handle_one_render_chunk(rc)))
 
             async with progress_lock:
                 producer_note = f"Block {b_idx + 1}/{num_blocks} Render လွှတ်ပြီး" if b_idx < num_blocks - 1 else ""
-                update_job({"stage_text": build_stage_text()})
+                update_job(build_stage_payload())
 
         try:
             results = await asyncio.gather(*render_tasks)
@@ -2345,7 +2584,7 @@ async def process_mingala_server_job(
             raise
 
         results.sort(key=lambda x: x["index"])
-        update_job({"status": "merging", "stage_text": "Zero-Drift Sync Lock ဖြင့် Video နှင့် Audio ပြန်ပေါင်းနေသည်..."})
+        update_job({"status": "merging", "active_stage": "merging", "video_pct": 99, "stage_text": "Final Video ပေါင်းစည်းနေသည်... (99%)"})
 
         final_mp4 = work_dir / f"MINGALA_{job_id}.mp4"
         await merge_chunks_zero_drift(results, work_dir, final_mp4)
@@ -2389,6 +2628,11 @@ async def process_mingala_server_job(
         ins = video_history_col.insert_one(vid_doc)
         update_job({
             "status": "completed",
+            "active_stage": "completed",
+            "transcribe_pct": 100,
+            "translate_pct": 100,
+            "voice_pct": 100,
+            "video_pct": 100,
             "sound_notified": False,
             "qa_report": {"passed": True, "errors": [], "warnings": [], "skipped": True},
             "video_id": str(ins.inserted_id),
