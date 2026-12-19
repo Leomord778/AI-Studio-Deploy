@@ -143,7 +143,7 @@ def sanitize_public_error(raw_err: str) -> str:
     if "stt_" in low:
         return "MINGALA Audio Transcription Error (Code: AU-502) — Credit ပြန်အမ်းပေးပြီးပါပြီ။"
     if "node_connect" in low or "instabox" in low:
-        return "MINGALA Cloud Render Node ချိတ်ဆက်မှု ယာယီပြတ်တောက်နေပါသည် (Code: RN-503)။"
+        return "MINGALA AI Server ချိတ်ဆက်မှု ယာယီပြတ်တောက်နေပါသည် (Code: RN-503)။"
     if "render_seg" in low or "ffmpeg" in low:
         return "MINGALA Video Render Engine Error (Code: VE-500) — Credit ပြန်အမ်းပေးပြီးပါပြီ။"
     return "MINGALA Processing Error (Code: SY-500) — Credit ပြန်အမ်းပေးပြီးပါပြီ။"
@@ -607,7 +607,7 @@ def pack_block_into_render_chunks(
         s = max(block_start, min(block_end, float(u.get("start", block_start))))
         e = max(s + 0.14, min(block_end, float(u.get("end", s + 0.14))))
         clean_utts.append({"start": s, "end": e, "text": txt})
-        clean_utts.sort(key=lambda x: (x["start"], x["end"]))
+    clean_utts.sort(key=lambda x: (x["start"], x["end"]))
 
     # Pro Dubbing Tail/Lead Pad: မူရင်းစကားအမြီး မပေါက်စေရန် Speech ဘောင်ချဲ့ပေးခြင်း
     for idx_u, u in enumerate(clean_utts):
@@ -2160,7 +2160,7 @@ async def process_mingala_server_job(
         video_jobs_col.update_one({"job_id": job_id}, {"$set": fields})
 
     try:
-        update_job({"status": "segmenting", "stage_text": "Word-Level Dubbing Timestamp နှင့် Cloud Nodes နှိုးနေသည်..."})
+        update_job({"status": "segmenting", "stage_text": "MINGALA AI Engine စတင်ပြင်ဆင်နေပါသည်..."})
         workers_init_task = asyncio.create_task(
             init_online_instabox_workers(job_id, worker_urls, worker_secret, public_base, wake_attempts=3, wake_delay=3.5)
         )
@@ -2232,7 +2232,7 @@ async def process_mingala_server_job(
             "total_chunks": total_chunks,
             "completed_chunks": 0,
             "active_slots": 0,
-            "stage_text": f"~၅ မိနစ် Block ({num_blocks} ပိုင်း) Parallel ဘာသာပြန် + တစ်ကြောင်းချင်း Parallel အသံထုတ်နေသည်...",
+            "stage_text": "MINGALA Server ဖြင့် ဘာသာပြန်နှင့် အသံထုတ်လုပ်နေပါသည်...",
         })
 
         voice_id = settings.get("recap_voice", "aung_thu")
