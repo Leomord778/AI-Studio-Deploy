@@ -607,7 +607,16 @@ def pack_block_into_render_chunks(
         s = max(block_start, min(block_end, float(u.get("start", block_start))))
         e = max(s + 0.14, min(block_end, float(u.get("end", s + 0.14))))
         clean_utts.append({"start": s, "end": e, "text": txt})
-    clean_utts.sort(key=lambda x: (x["start"], x["end"]))
+        clean_utts.sort(key=lambda x: (x["start"], x["end"]))
+
+    # Pro Dubbing Tail/Lead Pad: မူရင်းစကားအမြီး မပေါက်စေရန် Speech ဘောင်ချဲ့ပေးခြင်း
+    for idx_u, u in enumerate(clean_utts):
+        prev_e = clean_utts[idx_u - 1]["end"] if idx_u > 0 else block_start
+        next_s = clean_utts[idx_u + 1]["start"] if idx_u + 1 < len(clean_utts) else block_end
+        new_s = max(prev_e, block_start, u["start"] - 0.08)
+        new_e = max(u["end"], min(next_s, block_end, u["end"] + 0.35))
+        u["start"] = round(min(new_s, new_e), 3)
+        u["end"] = round(min(block_end, max(u["start"] + 0.14, new_e)), 3)
 
     sub_segments: List[Dict[str, Any]] = []
     cursor = block_start
@@ -631,7 +640,7 @@ def pack_block_into_render_chunks(
     for u in clean_utts:
         s = max(cursor, u["start"])
         e = max(s + 0.12, min(block_end, u["end"]))
-        if s - cursor >= 0.10:
+        if s - cursor >= 0.70:
             _add_silent_span(cursor, s)
         else:
             if sub_segments and s > cursor:
@@ -2505,11 +2514,8 @@ async def process_mingala_server_job(
 
                         if tts_d <= raw_d:
                             target_d = raw_d
-                            if tts_d < raw_d * 0.96:
-                                audio_speed = round(max(MIN_DUB_AUDIO_SPEED, tts_d / raw_d), 4)
-                            else:
-                                audio_speed = 1.0
-                            sub_dur = round(min(target_d, tts_d / audio_speed), 3)
+                            audio_speed = 1.0
+                            sub_dur = round(min(target_d, tts_d), 3)
                         elif tts_d <= raw_d * MAX_DUB_AUDIO_SPEED:
                             target_d = raw_d
                             audio_speed = round(max(1.0, min(MAX_DUB_AUDIO_SPEED, tts_d / raw_d)), 4)
