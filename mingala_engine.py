@@ -751,7 +751,7 @@ async def transcribe_video_5min_blocks_groq(
     stt_lock = asyncio.Lock()
 
     async def _stt_worker():
-        nonlocal abort_err
+        nonlocal abort_err, stt_done_count
         while abort_err is None:
             try:
                 b_idx, b_start, b_end = stt_queue.get_nowait()
