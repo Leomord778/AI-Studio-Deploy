@@ -286,9 +286,10 @@ def init_db():
         ]),
         "ffmpeg_worker_urls": json.dumps([
             "https://8000-agre7ehpqvvsabofjlwou76mou.instabox.tech",
-            "https://8000-agre7hhyiow56u3cimxitwqqsy.instabox.tech",
             "https://8000-agrithkj3x57moomufjgunleba.instabox.tech",
+            "https://8000-agre7hhyiow56u3cimxitwqqsy.instabox.tech",
             "https://8000-agq5tsnh3wxclzq56btgwmkjva.instabox.tech",
+            "https://8000-agrhsyvizcypn4ftt7guzpxtaa.instabox.tech",
         ]),
         "ffmpeg_worker_secret": "recap-worker-secret-2026",
         "unlimited_1day_price": "3000",
@@ -3251,26 +3252,31 @@ def _get_worker_secret() -> str:
 
 
 def _get_worker_urls() -> list:
-    env_urls = os.getenv("FFMPEG_WORKER_URLS", "").strip()
-    if env_urls:
-        try:
-            parsed = json.loads(env_urls)
-            if isinstance(parsed, list):
-                return [u.strip().rstrip("/") for u in parsed if isinstance(u, str) and u.strip()]
-        except Exception:
-            return [u.strip().rstrip("/") for u in env_urls.split(",") if u.strip()]
+    merged = []
+    def _add_raw(val):
+        if not val:
+            return
+        if isinstance(val, list):
+            items = val
+        else:
+            s = str(val).strip()
+            if s.startswith("["):
+                try:
+                    items = json.loads(s)
+                except Exception:
+                    items = s.split(",")
+            else:
+                items = s.split(",")
+        for u in items:
+            clean = str(u or "").strip().rstrip("/")
+            if clean and clean not in merged:
+                merged.append(clean)
+
+    _add_raw(os.getenv("FFMPEG_WORKER_URLS", ""))
     doc = settings_col.find_one({"key": "ffmpeg_worker_urls"})
     if doc and doc.get("value"):
-        try:
-            return [u.strip().rstrip("/") for u in json.loads(doc["value"]) if u.strip()]
-        except Exception:
-            pass
-    return []
-
-
-_last_bg_wake_ts = 0.0
-
-
+        _add_raw(doc.get("value"))
+    return merged
 async def _wake_single_worker(client_http: httpx.AsyncClient, url: str, max_attempts: int = 3, delay: float = 3.5) -> Optional[str]:
     for attempt in range(1, max_attempts + 1):
         try:

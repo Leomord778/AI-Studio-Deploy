@@ -71,6 +71,9 @@ NARA_NODE_POOL = SmartNaraNodePool()
 
 DEFAULT_F5_TTS_URLS: List[str] = [
     "https://8766-agrjeeq2lk2lcpgjlr57fqsc6u.instabox.tech",
+    "https://8766-agq46hnnuknng2whikvzj5v5pa.instabox.tech",
+    "https://8766-agrjewnbddx4dlezlcy7ysdwuy.instabox.tech",
+    "https://8766-agrjezt42w6eg27j5jmba6vz3q.instabox.tech",
 ]
 
 
@@ -635,21 +638,28 @@ async def synthesize_1min_batch_studio_tts(
     chunks_dir: Path,
     speed_mult: float = 1.0,
 ) -> Dict[int, Path]:
-    """Nara Mini Pool / Edge TTS Parallel ဖြင့် ထုတ်ပေးမည်"""
+    """F5 Node Pool အရေအတွက်အတိုင်း ပြိုင်တူမျှခိုင်းပြီး Auto-Failover ဖြင့် အသံထုတ်ပေးခြင်း"""
     valid_items = [it for it in batch_items if (it.get("translated_text") or "").strip()]
     if not valid_items:
         return {}
 
-    out_map: Dict[int, Path] = {}
-    sem = asyncio.Semaphore(6)
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    preset = resolve_voice_preset(voice_id)
+    is_f5 = bool(preset.get("engine") == "f5" or str(preset.get("base_voice", "")).startswith("f5:"))
 
-    async def _one(it: Dict[str, Any]):
-        idx = it["index"]
-        out_p = chunks_dir / f"tts_{idx:04d}.mp3"
+    node_urls = F5_NODE_POOL.get_urls() if is_f5 else []
+    worker_cap = max(2, min(12, len(node_urls) * 2)) if is_f5 else 3
+    sem = asyncio.Semaphore(worker_cap)
+    results: Dict[int, Path] = {}
+
+    async def _run_one(item: Dict[str, Any]):
+        idx = int(item["index"])
+        txt = (item.get("translated_text") or "").strip()
+        out_path = chunks_dir / f"chunk_{idx:04d}.mp3"
         async with sem:
-            await synthesize_mingala_voice(it["translated_text"], voice_id, out_p, speed_mult=speed_mult)
-        if out_p.exists() and out_p.stat().st_size > 100:
-            out_map[idx] = out_p
+            await synthesize_mingala_voice(txt, voice_id, out_path, speed_mult=speed_mult)
+        if out_path.exists() and out_path.stat().st_size > 200:
+            results[idx] = out_path
 
-    await asyncio.gather(*(_one(it) for it in valid_items))
-    return out_map
+    await asyncio.gather(*(_run_one(it) for it in valid_items))
+    return results
