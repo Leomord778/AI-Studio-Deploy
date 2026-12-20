@@ -109,7 +109,38 @@ def get_user_access_status(user: Optional[dict], email: str) -> dict:
     now = current_utc()
     em = (email or "").strip().lower()
     is_admin = (em == ADMIN_EMAIL) or bool(user and user.get("role") == "admin")
-    manual_premium = bool(user and user.get("manual_premium", False))
+    manual_premium_permanent = bool(user and user.get("manual_premium", False))
+    timed_premium_active = False
+    premium_until_str = ""
+    premium_remaining_text = ""
+    p_until = user.get("manual_premium_until") if user else None
+    if isinstance(p_until, datetime):
+        if p_until.tzinfo is None:
+            p_until = p_until.replace(tzinfo=timezone.utc)
+        if p_until > now:
+            timed_premium_active = True
+            premium_until_str = format_mmt_time(p_until, "%Y-%m-%d %I:%M %p")
+            rem_p = max(60, int((p_until - now).total_seconds()))
+            p_years = rem_p // (365 * 86400)
+            rem_p %= (365 * 86400)
+            p_months = rem_p // (30 * 86400)
+            rem_p %= (30 * 86400)
+            p_days = rem_p // 86400
+            p_hours = (rem_p % 86400) // 3600
+            p_mins = (rem_p % 3600) // 60
+            p_parts = []
+            if p_years > 0:
+                p_parts.append(f"{p_years} နှစ်")
+            if p_months > 0:
+                p_parts.append(f"{p_months} လ")
+            if p_days > 0 and p_years == 0:
+                p_parts.append(f"{p_days} ရက်")
+            if p_hours > 0 and p_years == 0 and p_months == 0:
+                p_parts.append(f"{p_hours} နာရီ")
+            if not p_parts:
+                p_parts.append(f"{max(1, p_mins)} မိနစ်")
+            premium_remaining_text = " ".join(p_parts) + "ကျန်"
+    manual_premium = bool(manual_premium_permanent or timed_premium_active)
 
     is_unlimited = is_admin
     unlimited_until_str = ""
@@ -138,6 +169,9 @@ def get_user_access_status(user: Optional[dict], email: str) -> dict:
     return {
         "is_admin": is_admin,
         "manual_premium": manual_premium,
+        "manual_premium_permanent": manual_premium_permanent,
+        "premium_until": premium_until_str,
+        "premium_remaining_text": premium_remaining_text,
         "is_unlimited": is_unlimited,
         "unlimited_until": unlimited_until_str,
         "unlimited_remaining_text": unlimited_remaining_text,
@@ -1550,7 +1584,10 @@ async def admin_get_users(request: Request):
             "credits_expire_at": exp_date_str,
             "remaining_days": rem_days,
             "is_premium": get_user_access_status(u, u_email)["is_premium"],
-            "manual_premium": bool(u.get("manual_premium", False)),
+            "manual_premium": get_user_access_status(u, u_email)["manual_premium"],
+            "manual_premium_permanent": get_user_access_status(u, u_email)["manual_premium_permanent"],
+            "premium_until": get_user_access_status(u, u_email)["premium_until"],
+            "premium_remaining_text": get_user_access_status(u, u_email)["premium_remaining_text"],
             "unlimited_remaining_text": get_user_access_status(u, u_email)["unlimited_remaining_text"],
             "total_spent_mmk": total_spent_mmk,
             "total_videos": total_vids,
@@ -2062,17 +2099,29 @@ async def voice_clone_proxy(
     request: Request,
     background_tasks: BackgroundTasks,
     text: str = Form(...),
-    reference_audio: UploadFile = File(...)
+    reference_audio: UploadFile = File(...),
+    ref_text: str = Form(""),
 ):
     email = get_request_email(request)
     enabled_setting = settings_col.find_one({"key": "voice_clone_enabled"})
-    if not enabled_setting or enabled_setting.get("value") != "true":
+    if enabled_setting and enabled_setting.get("value") == "false":
         raise HTTPException(status_code=403, detail="Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်")
 
     urls_setting = settings_col.find_one({"key": "voice_clone_colab_urls"})
-    colab_urls = json.loads(urls_setting.get("value", "[]")) if urls_setting else []
-    if not colab_urls:
-        raise HTTPException(status_code=503, detail="ချိတ်ဆက်ထားသော Colab Server မရှိသေးပါ")
+    try:
+        custom_urls = json.loads(urls_setting.get("value", "[]")) if urls_setting else []
+    except Exception:
+        custom_urls = []
+
+    from mingala_voice import F5_NODE_POOL
+    candidate_urls = []
+    for u in list(custom_urls or []) + list(F5_NODE_POOL.get_urls()):
+        clean_u = str(u or "").strip().rstrip("/")
+        if clean_u and clean_u not in candidate_urls:
+            candidate_urls.append(clean_u)
+
+    if not candidate_urls:
+        raise HTTPException(status_code=503, detail="Voice Clone Engine ချိတ်ဆက်ထားခြင်း မရှိသေးပါ")
 
     tts_mode_setting = settings_col.find_one({"key": "voice_clone_tts_mode"})
     tts_mode = tts_mode_setting.get("value", "credits") if tts_mode_setting else "credits"
@@ -2089,27 +2138,35 @@ async def voice_clone_proxy(
     audio_bytes = await reference_audio.read()
     last_error = ""
 
-    async with httpx.AsyncClient(timeout=45.0) as client_http:
-        for base_url in colab_urls:
-            if not base_url.strip(): continue
-            target_url = base_url.rstrip("/") + "/clone"
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0), verify=False) as client_http:
+        for base_url in candidate_urls:
+            target_url = base_url + "/clone"
             try:
-                files = {"audio": (reference_audio.filename or "ref.wav", audio_bytes, "audio/wav")}
-                res = await client_http.post(target_url, data={"text": text}, files=files)
-                if res.status_code == 200:
-                    tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-                    tmp_file.write(res.content)
-                    tmp_file.close()
-                    background_tasks.add_task(os.remove, tmp_file.name)
-                    return FileResponse(tmp_file.name, media_type="audio/wav")
-                last_error = f"Colab responded status: {res.status_code}"
+                for wake_try in range(3):
+                    files = {"audio": (reference_audio.filename or "ref.wav", audio_bytes, reference_audio.content_type or "audio/wav")}
+                    form_data = {"text": text}
+                    if ref_text and ref_text.strip():
+                        form_data["ref_text"] = ref_text.strip()
+                    res = await client_http.post(target_url, data=form_data, files=files)
+                    if res.status_code == 200 and len(res.content) > 500:
+                        tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+                        tmp_file.write(res.content)
+                        tmp_file.close()
+                        background_tasks.add_task(os.remove, tmp_file.name)
+                        return FileResponse(tmp_file.name, media_type="audio/wav")
+                    body_low = (res.text or "").lower()
+                    if res.status_code in (502, 503) and ("waking" in body_low or "retry-after" in [k.lower() for k in res.headers.keys()]):
+                        await asyncio.sleep(5)
+                        continue
+                    last_error = f"Engine status {res.status_code}"
+                    break
             except Exception as e:
-                last_error = str(e)
+                last_error = type(e).__name__
                 continue
 
     if cost > 0 and email != ADMIN_EMAIL:
         users_col.update_one({"email": email}, {"$inc": {"credits": cost}})
-    raise HTTPException(status_code=502, detail=f"Colab Server အားလုံး ပိတ်နေပါသည် သို့မဟုတ် လင့်ခ်ပျက်နေပါသည်: {last_error}")
+    raise HTTPException(status_code=502, detail=f"Voice Clone Engine ခေတ္တမအားသေးပါ ({last_error})")
 
 from mingala_voice import synthesize_mingala_voice, get_public_voice_list
 
@@ -2980,17 +3037,105 @@ async def admin_adjust_user_credits(request: Request, data: dict):
 async def admin_toggle_premium(request: Request, data: dict):
     require_admin(request)
     target_email = (data.get("email") or "").strip().lower()
-    enable = bool(data.get("enable", True))
     if not target_email:
         raise HTTPException(status_code=400, detail="User Email လိုအပ်ပါသည်")
-    users_col.update_one({"email": target_email}, {"$set": {"manual_premium": enable}})
+
+    mode = str(data.get("mode") or "").strip().lower()
+    raw_amount = data.get("amount", data.get("duration_value", 0))
+    try:
+        amount = int(raw_amount or 0)
+    except Exception:
+        amount = 0
+    unit = str(data.get("unit") or data.get("duration_unit") or "").strip().lower()
+    extend = bool(data.get("extend", False))
+    enable = bool(data.get("enable", True))
+
+    if not mode:
+        if not enable:
+            mode = "revoke"
+        elif amount > 0 and unit:
+            mode = "timed"
+        else:
+            mode = "permanent"
+
+    if mode == "revoke":
+        users_col.update_one(
+            {"email": target_email},
+            {"$set": {"manual_premium": False, "manual_premium_until": None}},
+        )
+        create_notification(
+            target_email,
+            "👑 Premium Status ပြောင်းလဲပြီးပါပြီ",
+            "သင့်အကောင့်၏ Manual Premium အား ပိတ်လိုက်ပါပြီ။",
+        )
+        return {"status": "success", "manual_premium": False, "mode": "revoke"}
+
+    if mode == "timed":
+        if amount <= 0:
+            raise HTTPException(status_code=400, detail="သက်တမ်း အရေအတွက် (၁ နှင့်အထက်) ထည့်ပေးပါ")
+        unit_map = {
+            "hour": ("hours", "နာရီ"),
+            "hours": ("hours", "နာရီ"),
+            "day": ("days", "ရက်"),
+            "days": ("days", "ရက်"),
+            "month": ("months", "လ"),
+            "months": ("months", "လ"),
+            "year": ("years", "နှစ်"),
+            "years": ("years", "နှစ်"),
+        }
+        if unit not in unit_map:
+            raise HTTPException(status_code=400, detail="သက်တမ်းယူနစ် မမှန်ကန်ပါ (hours/days/months/years)")
+        norm_unit, mm_label = unit_map[unit]
+        if norm_unit == "hours":
+            delta = timedelta(hours=amount)
+        elif norm_unit == "days":
+            delta = timedelta(days=amount)
+        elif norm_unit == "months":
+            delta = timedelta(days=amount * 30)
+        else:
+            delta = timedelta(days=amount * 365)
+
+        now = current_utc()
+        base_time = now
+        if extend:
+            existing = users_col.find_one({"email": target_email})
+            cur_until = existing.get("manual_premium_until") if existing else None
+            if isinstance(cur_until, datetime):
+                if cur_until.tzinfo is None:
+                    cur_until = cur_until.replace(tzinfo=timezone.utc)
+                if cur_until > now:
+                    base_time = cur_until
+
+        new_until = base_time + delta
+        until_str = format_mmt_time(new_until, "%Y-%m-%d %I:%M %p")
+        users_col.update_one(
+            {"email": target_email},
+            {"$set": {"manual_premium": False, "manual_premium_until": new_until}},
+        )
+        action_word = "သက်တမ်းတိုးပေး" if extend else "ဖွင့်ပေး"
+        create_notification(
+            target_email,
+            "👑 Premium သက်တမ်း ရရှိပါပြီ",
+            f"Admin မှ သင့်အကောင့်အား Premium ({amount} {mm_label}) {action_word}လိုက်ပါပြီ! (ကုန်ဆုံးချိန်: {until_str} MMT)",
+        )
+        return {
+            "status": "success",
+            "manual_premium": True,
+            "mode": "timed",
+            "premium_until": until_str,
+            "message": f"{target_email} အား Premium ({amount} {mm_label}) ပေးပြီးပါပြီ (ကုန်ဆုံးချိန်: {until_str})",
+        }
+
+    users_col.update_one(
+        {"email": target_email},
+        {"$set": {"manual_premium": True, "manual_premium_until": None}},
+    )
     create_notification(
         target_email,
         "👑 Premium Status ပြောင်းလဲပြီးပါပြီ",
-        "Admin မှ သင့်အကောင့်အား Premium အဆင့် ဖွင့်ပေးလိုက်ပါပြီ!" if enable else "သင့်အကောင့်၏ Manual Premium အား ပိတ်လိုက်ပါပြီ။"
+        "Admin မှ သင့်အကောင့်အား အမြဲတမ်း Premium အဆင့် ဖွင့်ပေးလိုက်ပါပြီ!",
     )
-    return {"status": "success", "manual_premium": enable}
-
+    return {"status": "success", "manual_premium": True, "mode": "permanent"}
 
 @app.post("/api/admin/grant-unlimited")
 async def admin_grant_unlimited(request: Request, data: dict):

@@ -296,6 +296,11 @@
         const EDGE_VOICES = [
             { id: "my-MM-ThihaNeural", name: "🎙️ သီဟ (မူရင်းအသံ - Standard)", gender: "Male" },
             { id: "my-MM-NilarNeural", name: "🎙️ နီလာ (မူရင်းအသံ - Standard)", gender: "Female" },
+            { id: "may_thu", name: "✨ မေသူ (သဘာဝအသံ - Studio)", gender: "Female" },
+            { id: "ko_lin", name: "✨ ကိုလင်း (တည်ငြိမ်လေးနက် - Studio)", gender: "Male" },
+            { id: "min_khant", name: "✨ မင်းခန့် (သွက်လက်ကြည်လင် - Studio)", gender: "Male" },
+            { id: "su_myat", name: "✨ စုမြတ် (နူးညံ့သဘာဝ - Studio)", gender: "Female" },
+            { id: "hnin_wai", name: "✨ နှင်းဝေ (ကြည်လင်ပြတ်သား - Studio)", gender: "Female" },
             { id: "aung_thu", name: "🎙️ အောင်သူ (နွေးထွေးတည်ငြိမ် - Movie Recap)", gender: "Male" },
             { id: "mg_mg", name: "⚡ မောင်မောင် (သွက်လက်ကြည်လင် - TikTok/Viral)", gender: "Male" },
             { id: "kyaw_gyi", name: "🌑 ကျော်ကြီး (ဩဇာပြည့်ဝ - Mystery/Horror)", gender: "Male" },
@@ -704,6 +709,11 @@
             const [leaderboardData, setLeaderboardData] = useState(null);
             const [adminEditCreditModal, setAdminEditCreditModal] = useState(null);
             const [adminNewCreditVal, setAdminNewCreditVal] = useState(0);
+            const [adminPremModal, setAdminPremModal] = useState(null);
+            const [adminPremAmount, setAdminPremAmount] = useState(1);
+            const [adminPremUnit, setAdminPremUnit] = useState('months');
+            const [adminPremExtend, setAdminPremExtend] = useState(false);
+            const [adminPremBusy, setAdminPremBusy] = useState(false);
             const [currentView, setCurrentView] = useState('home');
             const [dlUrl, setDlUrl] = useState('');
             const [dlInfo, setDlInfo] = useState(null);
@@ -797,6 +807,7 @@
             const [selectedLang, setSelectedLang] = useState(LANGUAGES[0].name);
             const [recapEngine, setRecapEngine] = useState('edge');
             const [cloneAudioFile, setCloneAudioFile] = useState(null);
+            const [cloneRefText, setCloneRefText] = useState('');
             const [isRecording, setIsRecording] = useState(false);
             const [recapVoice, setRecapVoice] = useState('aung_thu');
             const [voiceSpeed, setVoiceSpeed] = useState(1.0); 
@@ -1721,7 +1732,7 @@
             
             const performTTSGeneration = async (translatedBlocks) => {
                 setProgressStage("Voiceover ထုတ်နေပါသည်");
-                addSysLog(`${recapEngine === 'edge' ? 'Edge TTS (2 Chunks Parallel)' : 'Gemini Studio TTS'} ဖြင့် SRT Timestamps အတိုင်း အသံဖိုင် ထုတ်ယူနေပါသည်...`);
+                addSysLog(`${recapEngine === 'edge' ? 'Standard Voice Engine' : 'Studio Pro Voice Engine'} ဖြင့် SRT Timestamps အတိုင်း အသံဖိုင် ထုတ်ယူနေပါသည်...`);
                 
                 const tempAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
                 let processedChunks = [];
@@ -1736,6 +1747,7 @@
                         const fd = new FormData();
                         fd.append("text", block.text);
                         fd.append("reference_audio", cloneAudioFile);
+                        if (cloneRefText && cloneRefText.trim()) fd.append("ref_text", cloneRefText.trim());
 
                         const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd });
                         if (!res.ok) {
@@ -5275,9 +5287,9 @@ Format strictly as JSON ONLY:
                                         <h2 className="text-xl font-bold mb-6 flex items-center gap-3"><Sliders className="w-6 h-6 text-rose-500" /> အသံ ချိန်ညှိမှုများ</h2>
                                         <div className="mb-6"><label className="block text-sm font-semibold mb-3 opacity-80">🎙️ Voiceover Engine & Model</label>
                                             <div className="flex gap-3 mb-3">
-                                                <button type="button" onClick={() => { setTtsEngine('edge'); setTtsVoice('my-MM-ThihaNeural'); }} className={`flex-1 py-2 rounded-xl font-bold ${ttsEngine === 'edge' ? 'bg-rose-500 text-white' : neoPressedClass}`}>Edge TTS</button>
-                                            <button type="button" onClick={() => { setTtsEngine('gemini'); setTtsVoice('Kore'); }} className={`flex-1 py-2 rounded-xl font-bold ${ttsEngine === 'gemini' ? 'bg-rose-500 text-white' : neoPressedClass}`}>Gemini TTS</button>
-                                                {globalSettings.voice_clone_enabled === 'true' && (
+                                                <button type="button" onClick={() => { setTtsEngine('edge'); setTtsVoice('my-MM-ThihaNeural'); }} className={`flex-1 py-2 rounded-xl font-bold ${ttsEngine === 'edge' ? 'bg-rose-500 text-white' : neoPressedClass}`}>Standard Voice</button>
+                                            <button type="button" onClick={() => { setTtsEngine('gemini'); setTtsVoice('Kore'); }} className={`flex-1 py-2 rounded-xl font-bold ${ttsEngine === 'gemini' ? 'bg-rose-500 text-white' : neoPressedClass}`}>AI Studio Voice</button>
+                                                {globalSettings.voice_clone_enabled !== 'false' && (
                                                     <button type="button" onClick={() => setTtsEngine('voice_clone')} className={`flex-1 py-2 rounded-xl font-bold ${ttsEngine === 'voice_clone' ? 'bg-rose-500 text-white' : neoPressedClass}`}>🎙️ Voice Clone</button>
                                                 )}
                                             </div>
@@ -5310,6 +5322,17 @@ Format strictly as JSON ONLY:
                                                         </button>
                                                     </div>
                                                     {cloneAudioFile && <p className="text-[11px] text-green-500 font-bold">✓ အသုံးပြုမည့် အသံဖိုင်: {cloneAudioFile.name}</p>}
+                                                
+                                                    <div className="pt-1">
+                                                        <label className="text-[11px] font-bold opacity-75 block mb-1">စံနမူနာအသံထဲမှ စာသား (Optional - ထည့်ပေးပါက အသံပိုတူသည်):</label>
+                                                        <input
+                                                            type="text"
+                                                            value={cloneRefText}
+                                                            onChange={e => setCloneRefText(e.target.value)}
+                                                            placeholder="ဥပမာ - မင်္ဂလာပါခင်ဗျာ၊ ဒီနေ့တော့ ဇာတ်လမ်းလေးပြောပြမယ်..."
+                                                            className={`w-full px-3 py-2 rounded-xl text-xs outline-none ${neoClass}`}
+                                                        />
+                                                    </div>
                                                 </div>
                                             )} 
                                         </div>
@@ -5357,11 +5380,12 @@ Format strictly as JSON ONLY:
                                                     const fd = new FormData();
                                                     fd.append("text", textToSpeak);
                                                     fd.append("reference_audio", cloneAudioFile);
+                        if (cloneRefText && cloneRefText.trim()) fd.append("ref_text", cloneRefText.trim());
 
                                                     const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd });
                                                     if (!res.ok) {
                                                         const errData = await res.json();
-                                                        throw new Error(errData.detail || "Colab Voice Clone အသံထုတ်မရပါ");
+                                                        throw new Error(errData.detail || "Voice Clone အသံထုတ်မရပါ");
                                                     }
                                                     const audioBlob = await res.blob();
                                                     const tempCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -5384,7 +5408,7 @@ Format strictly as JSON ONLY:
                                                     });
                                                     if (!res.ok) {
                                                         const errData = await res.json();
-                                                        throw new Error(errData.detail || errData.error || "Edge TTS မအောင်မြင်ပါ");
+                                                        throw new Error(errData.detail || errData.error || "အသံထုတ်ယူမှု မအောင်မြင်ပါ");
                                                     }
                                                     const mp3 = await res.blob();
                                                     setTtsAudioUrl(URL.createObjectURL(mp3));
@@ -6053,19 +6077,16 @@ Format strictly as JSON ONLY:
                                                                 Edit Credit
                                                                 </button>
                                                                 <button
-                                                                    onClick={async () => {
-                                                                        const nextVal = !u.manual_premium;
-                                                                        await apiFetch('/api/admin/toggle-premium', {
-                                                                            method: 'POST',
-                                                                            headers: { 'Content-Type': 'application/json' },
-                                                                            body: JSON.stringify({ email: u.email, enable: nextVal })
-                                                                        });
-                                                                        loadAdminData();
+                                                                    onClick={() => {
+                                                                        setAdminPremModal(u);
+                                                                        setAdminPremAmount(1);
+                                                                        setAdminPremUnit('months');
+                                                                        setAdminPremExtend(Boolean(u.premium_remaining_text));
                                                                     }}
                                                                     className={`px-2.5 py-1.5 rounded-lg font-bold text-[11px] shadow ml-1.5 ${u.manual_premium ? 'bg-emerald-500 text-black' : (u.is_premium ? 'bg-amber-500/20 text-amber-400 border border-amber-400/40' : 'bg-slate-600 text-white')}`}
-                                                                    title="Manual Premium ဖွင့်/ပိတ်ရန်"
+                                                                    title={u.premium_until ? `ကုန်ဆုံးချိန်: ${u.premium_until}` : 'Premium သက်တမ်း သတ်မှတ်ရန်'}
                                                                 >
-                                                                    {u.manual_premium ? '👑 Prem: ON' : (u.unlimited_remaining_text ? `⚡ ${u.unlimited_remaining_text}` : 'Prem: OFF')}
+                                                                    {u.manual_premium_permanent ? '👑 Prem: အမြဲတမ်း' : (u.premium_remaining_text ? `👑 ${u.premium_remaining_text}` : (u.manual_premium ? '👑 Prem: ON' : (u.unlimited_remaining_text ? `⚡ ${u.unlimited_remaining_text}` : 'Prem: OFF')))}
                                                                 </button>
                                                             </td>
                                                         </tr>
@@ -6581,21 +6602,21 @@ Format strictly as JSON ONLY:
                                                     </div>
                                                     <input 
                                                         type="checkbox" 
-                                                        checked={globalSettings.voice_clone_enabled === 'true'} 
+                                                        checked={globalSettings.voice_clone_enabled !== 'false'} 
                                                         onChange={e => setGlobalSettings({ ...globalSettings, voice_clone_enabled: e.target.checked ? 'true' : 'false' })} 
                                                         className="w-5 h-5 accent-rose-500 cursor-pointer"
                                                     />
                                                 </div>
 
-                                                {globalSettings.voice_clone_enabled === 'true' && (
+                                                {globalSettings.voice_clone_enabled !== 'false' && (
                                                     <div className="space-y-3 pt-2 border-t border-current/10">
                                                         <div>
                                                             <div className="flex justify-between items-center mb-1">
-                                                                <label className="text-xs font-bold opacity-80">Colab API URLs:</label>
+                                                                <label className="text-xs font-bold opacity-80">Extra Voice Clone Server URLs (Optional):</label>
                                                                 <button type="button" onClick={() => {
                                                                     const cur = JSON.parse(globalSettings.voice_clone_colab_urls || '[]');
                                                                     setGlobalSettings({ ...globalSettings, voice_clone_colab_urls: JSON.stringify([...cur, '']) });
-                                                                }} className="px-2.5 py-1 bg-rose-500 text-white rounded-lg text-[10px] font-bold">+ Add Colab URL</button>
+                                                                }} className="px-2.5 py-1 bg-rose-500 text-white rounded-lg text-[10px] font-bold">+ Add Server URL</button>
                                                             </div>
                                                             {(() => {
                                                                 const urls = JSON.parse(globalSettings.voice_clone_colab_urls || '[""]');
@@ -6927,6 +6948,182 @@ Format strictly as JSON ONLY:
                             </div>
                         )}
                         {/* 🛠️ Admin Direct Credit Edit Modal */}
+                        {adminPremModal && (
+                            <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-[99999]">
+                                <div className={`w-full max-w-md p-6 rounded-3xl space-y-4 ${neoClass}`}>
+                                    <div className="flex justify-between items-center border-b border-current/10 pb-2">
+                                        <h3 className="font-bold text-sm text-emerald-400">👑 Premium သက်တမ်း သတ်မှတ်ရန်</h3>
+                                        <button type="button" onClick={() => setAdminPremModal(null)}><XIcon className="w-5 h-5"/></button>
+                                    </div>
+
+                                    <div className="space-y-1">
+                                        <p className="text-xs font-mono break-all">{adminPremModal.email}</p>
+                                        <p className="text-[11px] font-bold opacity-80">
+                                            လက်ရှိအခြေအနေ:{' '}
+                                            <span className={adminPremModal.manual_premium ? 'text-emerald-400' : 'text-slate-400'}>
+                                                {adminPremModal.manual_premium_permanent
+                                                    ? '👑 အမြဲတမ်း Premium'
+                                                    : (adminPremModal.premium_remaining_text
+                                                        ? `👑 ${adminPremModal.premium_remaining_text} (ကုန်ဆုံး: ${adminPremModal.premium_until || '-'})`
+                                                        : 'Free / OFF')}
+                                            </span>
+                                        </p>
+                                    </div>
+
+                                    <div>
+                                        <label className="text-[11px] font-bold opacity-70 block mb-1.5">အမြန်ရွေးရန် (Quick Presets):</label>
+                                        <div className="grid grid-cols-4 gap-1.5">
+                                            {[
+                                                { label: '6 နာရီ', amount: 6, unit: 'hours' },
+                                                { label: '24 နာရီ', amount: 24, unit: 'hours' },
+                                                { label: '3 ရက်', amount: 3, unit: 'days' },
+                                                { label: '7 ရက်', amount: 7, unit: 'days' },
+                                                { label: '1 လ', amount: 1, unit: 'months' },
+                                                { label: '3 လ', amount: 3, unit: 'months' },
+                                                { label: '6 လ', amount: 6, unit: 'months' },
+                                                { label: '1 နှစ်', amount: 1, unit: 'years' },
+                                            ].map((p) => (
+                                                <button
+                                                    key={p.label}
+                                                    type="button"
+                                                    onClick={() => { setAdminPremAmount(p.amount); setAdminPremUnit(p.unit); }}
+                                                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition ${adminPremAmount === p.amount && adminPremUnit === p.unit ? 'bg-emerald-500 text-black shadow' : neoPressedClass}`}
+                                                >
+                                                    {p.label}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-2 gap-3">
+                                        <div>
+                                            <label className="text-[11px] font-bold opacity-70 block mb-1">အရေအတွက်:</label>
+                                            <input
+                                                type="number"
+                                                min="1"
+                                                value={adminPremAmount}
+                                                onChange={(e) => setAdminPremAmount(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                                                className={`w-full p-2.5 rounded-xl font-bold font-mono text-sm outline-none ${neoPressedClass}`}
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="text-[11px] font-bold opacity-70 block mb-1">သက်တမ်းယူနစ်:</label>
+                                            <select
+                                                value={adminPremUnit}
+                                                onChange={(e) => setAdminPremUnit(e.target.value)}
+                                                className={`w-full p-2.5 rounded-xl font-bold text-sm outline-none ${neoPressedClass}`}
+                                            >
+                                                <option value="hours">နာရီ (Hours)</option>
+                                                <option value="days">ရက် (Days)</option>
+                                                <option value="months">လ (Months)</option>
+                                                <option value="years">နှစ် (Years)</option>
+                                            </select>
+                                        </div>
+                                    </div>
+
+                                    {adminPremModal.premium_remaining_text && (
+                                        <label className="flex items-center gap-2 text-xs font-bold cursor-pointer select-none">
+                                            <input
+                                                type="checkbox"
+                                                checked={adminPremExtend}
+                                                onChange={(e) => setAdminPremExtend(e.target.checked)}
+                                                className="w-4 h-4 accent-emerald-500"
+                                            />
+                                            <span>လက်ကျန်သက်တမ်းပေါ် ထပ်ပေါင်းတိုးမည် (Extend)</span>
+                                        </label>
+                                    )}
+
+                                    <button
+                                        type="button"
+                                        disabled={adminPremBusy}
+                                        onClick={async () => {
+                                            setAdminPremBusy(true);
+                                            try {
+                                                const r = await apiFetch('/api/admin/toggle-premium', {
+                                                    method: 'POST',
+                                                    headers: { 'Content-Type': 'application/json' },
+                                                    body: JSON.stringify({
+                                                        email: adminPremModal.email,
+                                                        mode: 'timed',
+                                                        amount: Math.max(1, parseInt(adminPremAmount, 10) || 1),
+                                                        unit: adminPremUnit,
+                                                        extend: adminPremExtend
+                                                    })
+                                                });
+                                                const d = await r.json();
+                                                if (!r.ok) throw new Error(d.detail || 'Premium ပေးမရပါ');
+                                                alert(d.message || 'Premium သက်တမ်း ပေးပြီးပါပြီ');
+                                                setAdminPremModal(null);
+                                                loadAdminData();
+                                            } catch (e) {
+                                                alert(e.message);
+                                            } finally {
+                                                setAdminPremBusy(false);
+                                            }
+                                        }}
+                                        className="w-full py-3 bg-emerald-500 hover:bg-emerald-400 text-black font-bold rounded-xl shadow-lg text-sm disabled:opacity-50"
+                                    >
+                                        {adminPremBusy ? 'သိမ်းနေသည်...' : '👑 သတ်မှတ်သက်တမ်းဖြင့် Premium ပေးမည်'}
+                                    </button>
+
+                                    <div className="grid grid-cols-2 gap-2 pt-1">
+                                        <button
+                                            type="button"
+                                            disabled={adminPremBusy}
+                                            onClick={async () => {
+                                                setAdminPremBusy(true);
+                                                try {
+                                                    const r = await apiFetch('/api/admin/toggle-premium', {
+                                                        method: 'POST',
+                                                        headers: { 'Content-Type': 'application/json' },
+                                                        body: JSON.stringify({ email: adminPremModal.email, mode: 'permanent' })
+                                                    });
+                                                    const d = await r.json();
+                                                    if (!r.ok) throw new Error(d.detail || 'Error');
+                                                    alert('အမြဲတမ်း Premium ဖွင့်ပေးပြီးပါပြီ');
+                                                    setAdminPremModal(null);
+                                                    loadAdminData();
+                                                } catch (e) {
+                                                    alert(e.message);
+                                                } finally {
+                                                    setAdminPremBusy(false);
+                                                }
+                                            }}
+                                            className="py-2.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-400 border border-amber-400/40 font-bold rounded-xl text-xs"
+                                        >
+                                            ♾️ အမြဲတမ်း Premium
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={adminPremBusy}
+                                            onClick={async () => {
+                                                setAdminPremBusy(true);
+                                                try {
+                                                    const r = await apiFetch('/api/admin/toggle-premium', {
+                                                        method: 'POST',
+                                                        headers: { 'Content-Type': 'application/json' },
+                                                        body: JSON.stringify({ email: adminPremModal.email, mode: 'revoke' })
+                                                    });
+                                                    const d = await r.json();
+                                                    if (!r.ok) throw new Error(d.detail || 'Error');
+                                                    alert('Manual Premium ပိတ်ပြီးပါပြီ');
+                                                    setAdminPremModal(null);
+                                                    loadAdminData();
+                                                } catch (e) {
+                                                    alert(e.message);
+                                                } finally {
+                                                    setAdminPremBusy(false);
+                                                }
+                                            }}
+                                            className="py-2.5 bg-rose-500/20 hover:bg-rose-500/30 text-rose-400 border border-rose-400/40 font-bold rounded-xl text-xs"
+                                        >
+                                            🚫 Premium ပိတ်မည်
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
                         {adminEditCreditModal && (
                             <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-[99999]">
                                 <div className={`w-full max-w-sm p-6 rounded-3xl space-y-4 ${neoClass}`}>

@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 import edge_tts
 import httpx
+import random
+import re
 
 # Nara Mini v1 Server များ (Altare Env Var `NARA_TTS_URLS` တွင် ကော်မာခံ၍ ၂ လုံး/၃ လုံး ထည့်သုံးနိုင်သည်)
 # ဥပမာ: https://8765-server1.instabox.tech,https://8765-server2.instabox.tech
@@ -14,6 +16,7 @@ DEFAULT_NARA_TTS_URLS: List[str] = [
 ]
 NARA_BASE_VOICES = ("shoon", "thazin", "ko-banyar", "htet-myat")
 MAX_CONCURRENT_PER_NARA_NODE = 3  # Server ၁ လုံးလျှင် ၃ ခုပြိုင် (၂ လုံးဖွင့်ထားလျှင် ၆ ခုပြိုင် ဖြစ်သွားမည်)
+_EDGE_TTS_SEM: Optional[asyncio.Semaphore] = None
 
 
 class SmartNaraNodePool:
@@ -65,6 +68,25 @@ class SmartNaraNodePool:
 
 
 NARA_NODE_POOL = SmartNaraNodePool()
+
+DEFAULT_F5_TTS_URLS: List[str] = [
+    "https://8766-agrjeeq2lk2lcpgjlr57fqsc6u.instabox.tech",
+]
+
+
+class SmartF5NodePool(SmartNaraNodePool):
+    def __init__(self, max_per_node: int = 1):
+        super().__init__(max_per_node=max_per_node)
+
+    def get_urls(self) -> List[str]:
+        raw = (os.getenv("F5_TTS_URLS") or os.getenv("F5_TTS_URL") or "").strip()
+        urls = [u.strip().rstrip("/") for u in raw.split(",") if u.strip()]
+        if not urls:
+            urls = [u.strip().rstrip("/") for u in DEFAULT_F5_TTS_URLS if u.strip()]
+        return list(dict.fromkeys(urls))
+
+
+F5_NODE_POOL = SmartF5NodePool(max_per_node=1)
 
 # မူရင်း သီဟ/နီလာ (၂) မျိုး + Nara Mini v1 Base (၄) မျိုးမှ
 # လူသားသဘာဝအတိုင်း Formant-Safe Pitch & Studio EQ Timbre ဖြင့် ပွားထားသော အသံမော်ဒယ် (၁၂) မျိုး
@@ -222,6 +244,75 @@ LEGACY_VOICE_MAP: Dict[str, str] = {
 _HAS_RUBBERBAND: Optional[bool] = None
 
 
+MINGALA_VOICE_MODELS.update({
+    "may_thu": {
+        "id": "may_thu",
+        "name": "✨ မေသူ (သဘာဝအသံ - Studio)",
+        "gender": "female",
+        "engine": "f5",
+        "base_voice": "f5:default",
+        "f5_voice": "default",
+        "fallback_neural": "my-MM-NilarNeural",
+        "semitones": 0.0,
+        "tempo": 1.0,
+        "eq": "",
+        "raw_passthrough": True,
+    },
+    "ko_lin": {
+        "id": "ko_lin",
+        "name": "✨ ကိုလင်း (တည်ငြိမ်လေးနက် - Studio)",
+        "gender": "male",
+        "engine": "f5",
+        "base_voice": "f5:ko_lin",
+        "f5_voice": "ko_lin",
+        "fallback_neural": "my-MM-ThihaNeural",
+        "semitones": 0.0,
+        "tempo": 1.0,
+        "eq": "",
+        "raw_passthrough": True,
+    },
+    "min_khant": {
+        "id": "min_khant",
+        "name": "✨ မင်းခန့် (သွက်လက်ကြည်လင် - Studio)",
+        "gender": "male",
+        "engine": "f5",
+        "base_voice": "f5:min_khant",
+        "f5_voice": "min_khant",
+        "fallback_neural": "my-MM-ThihaNeural",
+        "semitones": 0.0,
+        "tempo": 1.0,
+        "eq": "",
+        "raw_passthrough": True,
+    },
+    "su_myat": {
+        "id": "su_myat",
+        "name": "✨ စုမြတ် (နူးညံ့သဘာဝ - Studio)",
+        "gender": "female",
+        "engine": "f5",
+        "base_voice": "f5:su_myat",
+        "f5_voice": "su_myat",
+        "fallback_neural": "my-MM-NilarNeural",
+        "semitones": 0.0,
+        "tempo": 1.0,
+        "eq": "",
+        "raw_passthrough": True,
+    },
+    "hnin_wai": {
+        "id": "hnin_wai",
+        "name": "✨ နှင်းဝေ (ကြည်လင်ပြတ်သား - Studio)",
+        "gender": "female",
+        "engine": "f5",
+        "base_voice": "f5:hnin_wai",
+        "f5_voice": "hnin_wai",
+        "fallback_neural": "my-MM-NilarNeural",
+        "semitones": 0.0,
+        "tempo": 1.0,
+        "eq": "",
+        "raw_passthrough": True,
+    },
+})
+
+
 def get_public_voice_list() -> List[Dict[str, str]]:
     """User UI တွင် ပြသရန် Voice Model (၁၄) မျိုး စာရင်း (Edge 2 + Nara Mini 12)"""
     return [
@@ -321,6 +412,60 @@ async def _call_nara_mini_remote_api(text: str, base_voice: str, out_wav: Path) 
                 await NARA_NODE_POOL.release(node_url, healthy=node_healthy, cooldown_sec=60.0)
 
 
+async def _call_f5_tts_remote_api(
+    text: str, f5_voice: str, out_wav: Path, speed: float = 1.0, nfe_step: int = 20
+) -> bool:
+    """F5-Myanmar-TTS Server Pool မှ အသံထုတ်ယူခြင်း"""
+    tried: set = set()
+    timeout_cfg = httpx.Timeout(120.0, connect=20.0)
+
+    async with httpx.AsyncClient(timeout=timeout_cfg, verify=False) as client:
+        while True:
+            node_url = await F5_NODE_POOL.acquire(tried)
+            if not node_url:
+                return False
+            tried.add(node_url)
+            node_tag = node_url.replace("https://", "").replace("http://", "").split(".")[0]
+            node_healthy = True
+            try:
+                for wake_try in range(1, 4):
+                    resp = await client.post(
+                        f"{node_url}/tts",
+                        json={
+                            "text": text,
+                            "voice": f5_voice or "default",
+                            "speed": float(speed),
+                            "steps": int(nfe_step),
+                            "nfe_step": int(nfe_step),
+                        },
+                    )
+                    if resp.status_code == 200 and len(resp.content) > 500:
+                        out_wav.write_bytes(resp.content)
+                        print(f"[F5-TTS OK] node={node_tag} voice={f5_voice} bytes={len(resp.content)}")
+                        return True
+                    if resp.status_code == 500:
+                        print(f"[F5-TTS Err 500] node={node_tag}: {resp.text[:120]}")
+                        return False
+                    body_low = (resp.text or "").lower()
+                    if resp.status_code in (502, 503) and ("waking" in body_low or "retry-after" in [k.lower() for k in resp.headers.keys()]):
+                        try:
+                            wait_s = float(resp.headers.get("Retry-After", "5"))
+                        except Exception:
+                            wait_s = 5.0
+                        wait_s = max(2.0, min(15.0, wait_s))
+                        print(f"[F5-TTS Waking Up] node={node_tag} ({wake_try}/3) -> {wait_s:.0f}s စောင့်မည်")
+                        await asyncio.sleep(wait_s)
+                        continue
+                    print(f"[F5-TTS Node Unavailable HTTP {resp.status_code}] node={node_tag}")
+                    node_healthy = False
+                    break
+            except Exception as exc:
+                print(f"[F5-TTS Node Err] node={node_tag} ({type(exc).__name__})")
+                node_healthy = False
+            finally:
+                await F5_NODE_POOL.release(node_url, healthy=node_healthy, cooldown_sec=60.0)
+
+
 async def _synthesize_base_audio(
     text: str,
     preset: Dict[str, Any],
@@ -330,12 +475,24 @@ async def _synthesize_base_audio(
     """Base Voice (Nara Mini Server Pool သို့မဟုတ် Edge Neural) မှ အခြေခံအသံ ထုတ်ယူခြင်း"""
     base_voice = preset.get("base_voice", "")
 
+    if preset.get("engine") == "f5" or str(base_voice).startswith("f5:"):
+        f5_voice = preset.get("f5_voice") or str(base_voice).split(":", 1)[-1] or "default"
+        wav_path = raw_out_path.with_suffix(".wav")
+        ok = await _call_f5_tts_remote_api(text, f5_voice, wav_path)
+        if ok and wav_path.exists() and wav_path.stat().st_size > 500:
+            return wav_path
+        print(f"[F5-TTS Fallback -> Edge] voice={preset.get('id')} text={text[:40]}...")
+
     if base_voice in NARA_BASE_VOICES and not preset.get("raw_passthrough"):
         wav_path = raw_out_path.with_suffix(".wav")
         ok = await _call_nara_mini_remote_api(text, base_voice, wav_path)
         if ok and wav_path.exists() and wav_path.stat().st_size > 500:
             return wav_path
         print(f"[Nara Mini Fallback -> Edge] voice={preset.get('id')} text={text[:40]}...")
+
+    global _EDGE_TTS_SEM
+    if _EDGE_TTS_SEM is None:
+        _EDGE_TTS_SEM = asyncio.Semaphore(2)  # တစ်ပြိုင်နက် ၂ ခုပဲခေါ်မည် (1006 Rate Limit ကာကွယ်ရန်)
 
     neural_voice = preset.get("fallback_neural", "my-MM-ThihaNeural")
     if preset.get("raw_passthrough"):
@@ -344,9 +501,42 @@ async def _synthesize_base_audio(
     else:
         rate_str = "+0%"
 
-    comm = edge_tts.Communicate(text, neural_voice, rate=rate_str, pitch="+0Hz")
-    await comm.save(str(raw_out_path))
-    return raw_out_path
+    # Edge TTS မဖတ်နိုင်သော XML / Control စာလုံးများ ရှင်းထုတ်ခြင်း
+    clean_text = re.sub(r"[<>&\x00-\x1f]+", " ", str(text or "")).strip()
+    clean_text = re.sub(r"\s+", " ", clean_text)
+    if not clean_text or not re.search(r"[\w\u1000-\u109F]", clean_text):
+        await _run_ffmpeg([
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+            "-t", "0.35", "-c:a", "libmp3lame", "-b:a", "64k", str(raw_out_path),
+        ])
+        return raw_out_path
+
+    alt_voice = "my-MM-NilarNeural" if "Thiha" in neural_voice else "my-MM-ThihaNeural"
+    attempts = [
+        (neural_voice, rate_str),
+        (neural_voice, rate_str),
+        (neural_voice, "+0%"),
+        (alt_voice, "+0%"),
+        (neural_voice, "+0%"),
+    ]
+    last_err: Optional[Exception] = None
+    for idx_try, (v_name, v_rate) in enumerate(attempts):
+        try:
+            async with _EDGE_TTS_SEM:
+                if idx_try > 0:
+                    await asyncio.sleep(min(5.0, 1.0 * (idx_try + 1)) + random.uniform(0.2, 0.7))
+                else:
+                    await asyncio.sleep(random.uniform(0.10, 0.25))
+                comm = edge_tts.Communicate(clean_text, v_name, rate=v_rate, pitch="+0Hz")
+                await asyncio.wait_for(comm.save(str(raw_out_path)), timeout=35.0)
+            if raw_out_path.exists() and raw_out_path.stat().st_size > 200:
+                return raw_out_path
+            raise RuntimeError("Edge TTS returned empty audio")
+        except Exception as e:
+            last_err = e
+            print(f"[Edge TTS Retry {idx_try + 1}/{len(attempts)} | {v_name}]: {e}")
+
+    raise RuntimeError(f"Edge TTS failed after {len(attempts)} retries: {last_err}")
 
 
 async def apply_human_voice_sculpting(
@@ -414,7 +604,17 @@ async def synthesize_mingala_voice(
     preset = resolve_voice_preset(voice_id)
 
     if preset.get("raw_passthrough"):
-        await _synthesize_base_audio(clean_text, preset, out_mp3, direct_speed=speed_mult)
+        actual_raw = await _synthesize_base_audio(clean_text, preset, out_mp3, direct_speed=speed_mult)
+        if actual_raw is not None and actual_raw != out_mp3 and actual_raw.exists():
+            try:
+                spd = max(0.7, min(1.6, float(speed_mult or 1.0)))
+                cmd = ["ffmpeg", "-y", "-i", str(actual_raw)]
+                if abs(spd - 1.0) > 0.01:
+                    cmd += ["-filter:a", f"atempo={spd:.3f}"]
+                cmd += ["-c:a", "libmp3lame", "-b:a", "128k", str(out_mp3)]
+                await _run_ffmpeg(cmd)
+            finally:
+                actual_raw.unlink(missing_ok=True)
         return
 
     tmp_raw = out_mp3.with_suffix(".raw.mp3")
