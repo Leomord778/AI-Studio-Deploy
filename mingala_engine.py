@@ -2435,7 +2435,7 @@ async def process_mingala_server_job(
                 c_norm, _, _ = await run_cmd([
                     "ffmpeg", "-y", "-threads", "1",
                     "-i", str(raw_cp),
-                    "-vn", "-ac", "1", "-ar", "24000", "-af", "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-40dB", "-t", "6",
+                    "-vn", "-ac", "1", "-ar", "24000", "-t", "14",
                     "-c:a", "pcm_s16le", str(norm_cp),
                 ])
                 raw_cp.unlink(missing_ok=True)

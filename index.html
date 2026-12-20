@@ -809,6 +809,106 @@
             const [cloneAudioFile, setCloneAudioFile] = useState(null);
             const [cloneRefText, setCloneRefText] = useState('');
             const [isRecording, setIsRecording] = useState(false);
+            const [cloneSampleText, setCloneSampleText] = useState('မင်္ဂလာပါခင်ဗျာ၊ ဒါကတော့ သင့်အသံနဲ့ Clone လုပ်ထားတဲ့ နမူနာအသံ ဖြစ်ပါတယ်။');
+            const [cloneRefPreviewUrl, setCloneRefPreviewUrl] = useState('');
+            const [cloneSampleUrl, setCloneSampleUrl] = useState('');
+            const [cloneSampleLoading, setCloneSampleLoading] = useState(false);
+            const [cloneSampleError, setCloneSampleError] = useState('');
+            const cloneMicStreamRef = useRef(null);
+            const cloneSampleAbortRef = useRef(null);
+            const cloneSampleAudioRef = useRef(null);
+
+            const runAutoCloneSample = async (fileObj, refTxtOverride = null, sampleTxtOverride = null) => {
+                const targetFile = fileObj || cloneAudioFile;
+                if (!targetFile) return;
+                if (cloneSampleAbortRef.current) {
+                    try { cloneSampleAbortRef.current.abort(); } catch (e) {}
+                }
+                const controller = new AbortController();
+                cloneSampleAbortRef.current = controller;
+
+                setCloneSampleLoading(true);
+                setCloneSampleError('');
+                setCloneSampleUrl(prev => { if (prev) { try { URL.revokeObjectURL(prev); } catch (e) {} } return ''; });
+
+                try {
+                    const txtToSpeak = ((sampleTxtOverride !== null ? sampleTxtOverride : cloneSampleText) || 'မင်္ဂလာပါခင်ဗျာ၊ ဒါကတော့ Voice Clone နမူနာအသံ ဖြစ်ပါတယ်။').trim();
+                    const refTxt = (refTxtOverride !== null ? refTxtOverride : cloneRefText || '').trim();
+                    if (!refTxt) {
+                        setCloneSampleError('⚠️ အသံကြည်လင်စေရန် မူရင်းအသံထဲမှာ ပြောထားတဲ့ မြန်မာစာသားအပြည့်အစုံ အရင်ထည့်ပြီး "🔄 ပြန်စမ်း" ကို နှိပ်ပါ');
+                        setCloneSampleLoading(false);
+                        return;
+                    }
+                    const fd = new FormData();
+                    fd.append('text', txtToSpeak);
+                    fd.append('reference_audio', targetFile);
+                    fd.append('is_sample', 'true');
+                    if (refTxt) fd.append('ref_text', refTxt);
+
+                    const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd, signal: controller.signal });
+                    if (!res.ok) {
+                        const rawErr = await res.text();
+                        let msg = 'Voice Clone Sample ထုတ်၍ မရပါ';
+                        try { msg = JSON.parse(rawErr).detail || msg; } catch (e) { if (rawErr) msg = rawErr.slice(0, 140); }
+                        throw new Error(msg);
+                    }
+                    const wavBlob = new Blob([await res.arrayBuffer()], { type: 'audio/wav' });
+                    if (controller.signal.aborted) return;
+                    const sampleUrl = URL.createObjectURL(wavBlob);
+                    setCloneSampleUrl(sampleUrl);
+                    setTimeout(() => {
+                        if (cloneSampleAudioRef.current) {
+                            cloneSampleAudioRef.current.currentTime = 0;
+                            cloneSampleAudioRef.current.play().catch(() => { setCloneSampleError('▶ ဖုန်း Autoplay ပိတ်ထားသဖြင့် အောက်က Play ခလုတ်ကို နှိပ်နားထောင်ပါ'); });
+                        }
+                    }, 120);
+                } catch (err) {
+                    if (err && err.name === 'AbortError') return;
+                    setCloneSampleError(err?.message || 'Voice Clone Sample မအောင်မြင်ပါ');
+                } finally {
+                    if (cloneSampleAbortRef.current === controller) {
+                        setCloneSampleLoading(false);
+                    }
+                }
+            };
+
+            const handleCloneFileSelected = (fileObj) => {
+                if (!fileObj) return;
+                setCloneAudioFile(fileObj);
+                setCloneRefPreviewUrl(prev => { if (prev) { try { URL.revokeObjectURL(prev); } catch (e) {} } return URL.createObjectURL(fileObj); });
+                runAutoCloneSample(fileObj, cloneRefText, cloneSampleText);
+            };
+
+            const toggleCloneMicRecording = async () => {
+                if (isRecording) {
+                    try { window.mediaRecorderRef?.stop(); } catch (e) {}
+                    setIsRecording(false);
+                    return;
+                }
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    cloneMicStreamRef.current = stream;
+                    const mr = new MediaRecorder(stream);
+                    const chunks = [];
+                    mr.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+                    const activeScript = (cloneRefText && cloneRefText.trim()) ? cloneRefText.trim() : 'မင်္ဂလာပါခင်ဗျာ။ ဒီနေ့တော့ စိတ်ဝင်စားစရာ ဇာတ်လမ်းလေးတစ်ပုဒ်ကို အားလုံးအတွက် တင်ဆက်ပေးသွားပါမယ်။';
+                    if (!cloneRefText || !cloneRefText.trim()) setCloneRefText(activeScript);
+                    mr.onstop = () => {
+                        try { stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+                        cloneMicStreamRef.current = null;
+                        const mime = mr.mimeType || 'audio/webm';
+                        const ext = mime.includes('wav') ? 'wav' : mime.includes('mp4') ? 'm4a' : 'webm';
+                        const blob = new Blob(chunks, { type: mime });
+                        const recFile = new File([blob], `mic_record.${ext}`, { type: mime });
+                        setCloneAudioFile(recFile); setCloneRefPreviewUrl(prev => { if (prev) { try { URL.revokeObjectURL(prev); } catch (e) {} } return URL.createObjectURL(recFile); }); runAutoCloneSample(recFile, activeScript, cloneSampleText);
+                    };
+                    mr.start();
+                    window.mediaRecorderRef = mr;
+                    setIsRecording(true);
+                } catch (err) {
+                    alert('Mic အသုံးပြုခွင့် (Permission) ဖွင့်ပေးပါ: ' + (err?.message || ''));
+                }
+            };
             const [recapVoice, setRecapVoice] = useState('aung_thu');
             const [voiceSpeed, setVoiceSpeed] = useState(1.0); 
             const [freezeInterval, setFreezeInterval] = useState(0); 
@@ -897,6 +997,8 @@
             const [finalVideoUrl, setFinalVideoUrl] = useState('');
             const [lastRenderedMeta, setLastRenderedMeta] = useState(null);
             const [previewingAudio, setPreviewingAudio] = useState(false);
+            const [voicePreviewUrl, setVoicePreviewUrl] = useState('');
+            const [voicePreviewErr, setVoicePreviewErr] = useState('');
 
             const [socialContent, setSocialContent] = useState(null);
             const [activeSocialTab, setActiveSocialTab] = useState('youtube');
@@ -2883,6 +2985,11 @@ Format strictly as JSON ONLY:
                 setUploadPercent(0);
                 setProgressStage('Server Engine သို့ ချိတ်ဆက်နေပါသည်');
 
+                if (recapEngine === 'voice_clone' && (!cloneRefText || !cloneRefText.trim())) {
+                    alert("📝 Voice Clone အသံပီသစေရန် Step 3 တွင် စံနမူနာအသံထဲက စာသားအပြည့်အစုံ ထည့်ပေးပါ။");
+                    setIsProcessing(false);
+                    return;
+                }
                 if (recapEngine === 'voice_clone' && !cloneAudioFile) {
                     alert("🎙️ Voice Clone အသုံးပြုရန် Step 3 တွင် စံနမူနာ အသံဖိုင် ထည့်ပေးပါ။");
                     setIsProcessing(false);
@@ -3312,26 +3419,37 @@ Format strictly as JSON ONLY:
                         if (cloneRefText && cloneRefText.trim()) fd.append("ref_text", cloneRefText.trim());
                         const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd });
                         if (!res.ok) { const e = await res.json().catch(()=>({})); throw new Error(e.detail || "Voice Clone Preview မအောင်မြင်ပါ"); }
-                        const wavBlob = await res.blob();
+                        const wavBlob = new Blob([await res.arrayBuffer()], { type: 'audio/wav' });
                         const audio = new Audio(URL.createObjectURL(wavBlob));
                         previewAudioObjRef.current = audio;
                         audio.play();
                         audio.onended = () => setPreviewingAudio(false);
                     } else if (recapEngine === 'edge') {
+                        setVoicePreviewErr('');
+                        setVoicePreviewUrl('');
                         const response = await apiFetch('/api/tts', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ 
-    text: `မင်္ဂလာပါ။ ဒါကတော့ အသံနမူနာဖြစ်ပါတယ်။`, 
-    voice: recapVoice, 
-    rate: `${Math.round((voiceSpeed * 1.2 - 1.0) * 100) >= 0 ? '+' : ''}${Math.round((voiceSpeed * 1.2 - 1.0) * 100)}%` 
-})
+                            body: JSON.stringify({
+                                text: `မင်္ဂလာပါ။ ဒါကတော့ အသံနမူနာဖြစ်ပါတယ်။`,
+                                voice: recapVoice,
+                                rate: `${Math.round((voiceSpeed * 1.08 - 1.0) * 100) >= 0 ? '+' : ''}${Math.round((voiceSpeed * 1.08 - 1.0) * 100)}%`
+                            })
                         });
-                        const mp3 = await response.blob();
-                        const audio = new Audio(URL.createObjectURL(mp3));
+                        if (!response.ok) {
+                            const errTxt = await response.text();
+                            throw new Error(errTxt.slice(0, 120) || `HTTP ${response.status}`);
+                        }
+                        const mp3 = new Blob([await response.arrayBuffer()], { type: 'audio/mpeg' });
+                        const url = URL.createObjectURL(mp3);
+                        setVoicePreviewUrl(url);
+                        const audio = new Audio(url);
                         previewAudioObjRef.current = audio;
-                        audio.play();
                         audio.onended = () => setPreviewingAudio(false);
+                        audio.play().catch(() => {
+                            setPreviewingAudio(false);
+                            setVoicePreviewErr('▶ ဖုန်း Autoplay ပိတ်ထားလို့ အောက်က Play ခလုတ်ကို နှိပ်နားထောင်ပါ');
+                        });
                     } else {
                         await executeWithApiLogic("Voice Preview", async (apiKey) => {
                             const payload = {
@@ -3360,6 +3478,7 @@ Format strictly as JSON ONLY:
                         });
                     }
                 } catch (err) {
+                    setVoicePreviewErr(err?.message || 'Preview အသံထုတ်မရပါ');
                     setPreviewingAudio(false);
                 }
             };
@@ -4700,42 +4819,70 @@ Format strictly as JSON ONLY:
 
                                                 {recapEngine === 'voice_clone' ? (
                                                     <div className="p-4 rounded-2xl bg-[#040818] border border-[#D9AD55]/40 space-y-3">
-                                                        <label className="text-xs font-bold text-[#F6DC93] block">🎙️ စံနမူနာ အသံဖိုင် (Reference Audio 10-15s)</label>
+                                                        <label className="text-xs font-bold text-[#F6DC93] block">🎙️ စံနမူနာ အသံဖိုင် (8-12s ထည့်/သွင်းပြီးတာနဲ့ Sample Auto Clone ပေးမည်)</label>
+                                                        <div className="p-2.5 rounded-xl bg-amber-500/10 border border-[#D9AD55]/35 space-y-1.5">
+                                                            <div className="flex items-center justify-between gap-2">
+                                                                <span className="text-[10px] font-black text-[#F6DC93]">💡 Mic နှိပ်ပြီး အောက်ကစာကြောင်းအတိအကျ ဖတ်သွင်းပါ (6-7s):</span>
+                                                                <button type="button" onClick={() => setCloneRefText('မင်္ဂလာပါခင်ဗျာ။ ဒီနေ့တော့ စိတ်ဝင်စားစရာ ဇာတ်လမ်းလေးတစ်ပုဒ်ကို အားလုံးအတွက် တင်ဆက်ပေးသွားပါမယ်။')} className="px-2 py-0.5 rounded-lg bg-[#D9AD55] text-black text-[10px] font-black shrink-0">စာသားထည့်မည်</button>
+                                                            </div>
+                                                            <p className="text-[11px] text-slate-200 leading-relaxed">"မင်္ဂလာပါခင်ဗျာ။ ဒီနေ့တော့ စိတ်ဝင်စားစရာ ဇာတ်လမ်းလေးတစ်ပုဒ်ကို အားလုံးအတွက် တင်ဆက်ပေးသွားပါမယ်။"</p>
+                                                        </div>
                                                         <div className="flex flex-wrap gap-2 items-center">
-                                                            <input type="file" accept="audio/*" onChange={e => setCloneAudioFile(e.target.files[0])} className="text-xs flex-1 text-slate-200" />
-                                                            <button type="button" onClick={async () => {
-                                                                if (isRecording) {
-                                                                    window.mediaRecorderRef?.stop();
-                                                                    setIsRecording(false);
-                                                                } else {
-                                                                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                                                                    const mr = new MediaRecorder(stream);
-                                                                    const chunks = [];
-                                                                    mr.ondataavailable = e => chunks.push(e.data);
-                                                                    mr.onstop = () => {
-                                                                        const blob = new Blob(chunks, { type: 'audio/wav' });
-                                                                        setCloneAudioFile(new File([blob], 'mic_record.wav', { type: 'audio/wav' }));
-                                                                    };
-                                                                    mr.start();
-                                                                    window.mediaRecorderRef = mr;
-                                                                    setIsRecording(true);
-                                                                }
-                                                            }} className={`px-3 py-2 rounded-xl font-bold text-xs ${isRecording ? 'bg-red-500 text-white animate-pulse' : 'bg-white/10 text-[#F6DC93]'}`}>
-                                                                {isRecording ? '⏹ Stop' : '🎤 Record Mic'}
+                                                            <input type="file" accept="audio/*" onChange={e => handleCloneFileSelected(e.target.files?.[0])} className="text-xs flex-1 text-slate-200" />
+                                                            <button type="button" onClick={toggleCloneMicRecording} className={`px-3 py-2 rounded-xl font-bold text-xs ${isRecording ? 'bg-red-500 text-white animate-pulse' : 'bg-white/10 text-[#F6DC93]'}`}>
+                                                                {isRecording ? '⏹ Stop & Auto Clone' : '🎤 Record Mic'}
                                                             </button>
                                                         </div>
-                                                        {cloneAudioFile && <p className="text-[11px] text-emerald-400 font-bold">✓ အသုံးပြုမည့် အသံဖိုင်: {cloneAudioFile.name}</p>}
-                                                        <input
-                                                            type="text"
-                                                            value={cloneRefText}
-                                                            onChange={e => setCloneRefText(e.target.value)}
-                                                            placeholder="စံနမူနာအသံထဲက စာသား (Optional - ထည့်ရင် ပိုတူသည်)"
-                                                            className="w-full px-3 py-2.5 rounded-xl bg-white/5 border border-white/15 text-xs outline-none"
-                                                        />
-                                                        <button type="button" onClick={playVoicePreview} disabled={previewingAudio || !cloneAudioFile} className="w-full py-2.5 rounded-xl bg-sky-500/20 border border-sky-400/50 text-sky-300 font-bold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40">
-                                                            {previewingAudio ? <Loader2 className="w-4 h-4 animate-spin" /> : <Volume2 className="w-4 h-4" />}
-                                                            <span>Voice Clone နမူနာနားထောင်မည်</span>
-                                                        </button>
+
+                                                        {cloneAudioFile && (
+                                                            <div className="p-2.5 rounded-xl bg-white/5 border border-white/10 space-y-1.5">
+                                                                <p className="text-[11px] text-emerald-400 font-bold truncate">✓ မူရင်းအသံ: {cloneAudioFile.name}</p>
+                                                                {cloneRefPreviewUrl && <audio src={cloneRefPreviewUrl} controls className="w-full h-8" />}
+                                                            </div>
+                                                        )}
+
+                                                        <div className="space-y-2">
+                                                            <input
+                                                                type="text"
+                                                                value={cloneRefText}
+                                                                onChange={e => setCloneRefText(e.target.value)}
+                                                                placeholder="မူရင်းအသံထဲက စာသားအပြည့်အစုံ (Optional - မသေချာရင် ဗလာထားပါ)"
+                                                                className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/15 text-xs outline-none"
+                                                            />
+                                                            <div className="flex gap-2">
+                                                                <input
+                                                                    type="text"
+                                                                    value={cloneSampleText}
+                                                                    onChange={e => setCloneSampleText(e.target.value)}
+                                                                    placeholder="Sample စမ်းနားထောင်မည့် စာသား..."
+                                                                    className="flex-1 px-3 py-2 rounded-xl bg-white/5 border border-white/15 text-xs outline-none"
+                                                                />
+                                                                <button type="button" onClick={() => runAutoCloneSample(cloneAudioFile, cloneRefText, cloneSampleText)} disabled={cloneSampleLoading || !cloneAudioFile} className="px-3 py-2 rounded-xl bg-sky-500/20 border border-sky-400/50 text-sky-300 font-bold text-xs shrink-0 disabled:opacity-40">
+                                                                    {cloneSampleLoading ? '⏳' : '🔄 ပြန်စမ်း'}
+                                                                </button>
+                                                            </div>
+                                                        </div>
+
+                                                        {cloneSampleLoading && (
+                                                            <div className="p-3 rounded-xl bg-amber-500/10 border border-[#D9AD55]/40 text-[#F6DC93] text-xs font-bold flex items-center gap-2">
+                                                                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                                                                <span>🧬 သင့်အသံကို Sample Clone ထုတ်နေပါသည်... ခေတ္တစောင့်ပါ</span>
+                                                            </div>
+                                                        )}
+                                                        {cloneSampleError && (
+                                                            <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/40 text-red-300 text-[11px] font-bold">
+                                                                ⚠️ {cloneSampleError}
+                                                            </div>
+                                                        )}
+                                                        {cloneSampleUrl && !cloneSampleLoading && (
+                                                            <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-400/40 space-y-2">
+                                                                <div className="text-[11px] font-black text-emerald-300 flex items-center justify-between">
+                                                                    <span>✨ Cloned Sample Output (ထွက်လာမည့်အသံ နမူနာ)</span>
+                                                                    <a href={cloneSampleUrl} download="cloned_sample.wav" className="underline text-[#F6DC93]">Download</a>
+                                                                </div>
+                                                                <audio ref={cloneSampleAudioRef} src={cloneSampleUrl} controls className="w-full h-9" />
+                                                            </div>
+                                                        )}
                                                     </div>
                                                 ) : (
                                                 <>
@@ -4786,6 +4933,8 @@ Format strictly as JSON ONLY:
                                                             <span>Preview</span>
                                                         </button>
                                                     </div>
+                                                    {voicePreviewErr && <p className="text-[11px] text-amber-300 font-bold mt-2">{voicePreviewErr}</p>}
+                                                    {voicePreviewUrl && <audio src={voicePreviewUrl} controls playsInline className="w-full h-10 mt-2" />}
                                                 </div>
 
                                                 </>
@@ -5382,45 +5531,65 @@ Format strictly as JSON ONLY:
                                                 <select value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} className={`w-full px-5 py-4 rounded-xl outline-none font-medium ${neoPressedClass}`}>{(ttsEngine === 'edge' ? EDGE_VOICES : GEMINI_VOICES).map(v => <option key={v.id} value={v.id}>{v.name || v.id} - ({v.gender})</option>)}</select>
                                             ) : (
                                                 <div className={`p-4 rounded-2xl space-y-3 ${neoPressedClass}`}>
-                                                    <label className="text-xs font-bold opacity-80 block">စံနမူနာ အသံဖိုင် (Reference Voice 10-15s):</label>
-                                                    <div className="flex gap-2 items-center">
-                                                        <input type="file" accept="audio/*" onChange={e => setCloneAudioFile(e.target.files[0])} className="text-xs flex-1" />
-                                                        <button type="button" onClick={async () => {
-                                                            if (isRecording) {
-                                                                window.mediaRecorderRef?.stop();
-                                                                setIsRecording(false);
-                                                            } else {
-                                                                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                                                                const mr = new MediaRecorder(stream);
-                                                                const chunks = [];
-                                                                mr.ondataavailable = e => chunks.push(e.data);
-                                                                mr.onstop = () => {
-                                                                    const blob = new Blob(chunks, { type: 'audio/wav' });
-                                                                    setCloneAudioFile(new File([blob], 'mic_record.wav', { type: 'audio/wav' }));
-                                                                };
-                                                                mr.start();
-                                                                window.mediaRecorderRef = mr;
-                                                                setIsRecording(true);
-                                                            }
-                                                        }} className={`px-3 py-2 rounded-xl font-bold text-xs ${isRecording ? 'bg-red-500 text-white animate-pulse' : neoBtnClass}`}>
-                                                            {isRecording ? "Stop Recording" : "🎤 Record Mic"}
+                                                    <label className="text-xs font-bold opacity-80 block">🎙️ စံနမူနာ အသံဖိုင် (8-12s ထည့်/သွင်းပြီးတာနဲ့ Sample Auto Clone ပေးမည်):</label>
+                                                    <div className="flex flex-wrap gap-2 items-center">
+                                                        <input type="file" accept="audio/*" onChange={e => handleCloneFileSelected(e.target.files?.[0])} className="text-xs flex-1" />
+                                                        <button type="button" onClick={toggleCloneMicRecording} className={`px-3 py-2 rounded-xl font-bold text-xs ${isRecording ? 'bg-red-500 text-white animate-pulse' : neoBtnClass}`}>
+                                                            {isRecording ? "⏹ Stop & Auto Clone" : "🎤 Record Mic"}
                                                         </button>
                                                     </div>
-                                                    {cloneAudioFile && <p className="text-[11px] text-green-500 font-bold">✓ အသုံးပြုမည့် အသံဖိုင်: {cloneAudioFile.name}</p>}
-                                                
-                                                    <div className="pt-1">
-                                                        <label className="text-[11px] font-bold opacity-75 block mb-1">စံနမူနာအသံထဲမှ စာသား (Optional - ထည့်ပေးပါက အသံပိုတူသည်):</label>
+
+                                                    {cloneAudioFile && (
+                                                        <div className="space-y-1.5">
+                                                            <p className="text-[11px] text-green-500 font-bold truncate">✓ မူရင်းအသံ: {cloneAudioFile.name}</p>
+                                                            {cloneRefPreviewUrl && <audio src={cloneRefPreviewUrl} controls className="w-full h-8" />}
+                                                        </div>
+                                                    )}
+
+                                                    <div className="space-y-2 pt-1">
                                                         <input
                                                             type="text"
                                                             value={cloneRefText}
                                                             onChange={e => setCloneRefText(e.target.value)}
-                                                            placeholder="ဥပမာ - မင်္ဂလာပါခင်ဗျာ၊ ဒီနေ့တော့ ဇာတ်လမ်းလေးပြောပြမယ်..."
+                                                            placeholder="မူရင်းအသံထဲက စာသားအပြည့်အစုံ (Optional - မသေချာရင် ဗလာထားပါ)"
                                                             className={`w-full px-3 py-2 rounded-xl text-xs outline-none ${neoClass}`}
                                                         />
+                                                        <div className="flex gap-2">
+                                                            <input
+                                                                type="text"
+                                                                value={cloneSampleText}
+                                                                onChange={e => setCloneSampleText(e.target.value)}
+                                                                placeholder="Sample စမ်းနားထောင်မည့် စာသား..."
+                                                                className={`flex-1 px-3 py-2 rounded-xl text-xs outline-none ${neoClass}`}
+                                                            />
+                                                            <button type="button" onClick={() => runAutoCloneSample(cloneAudioFile, cloneRefText, cloneSampleText)} disabled={cloneSampleLoading || !cloneAudioFile} className="px-3 py-2 rounded-xl bg-rose-500 text-white font-bold text-xs shrink-0 disabled:opacity-40">
+                                                                {cloneSampleLoading ? '⏳' : '🔄 ပြန်စမ်း'}
+                                                            </button>
+                                                        </div>
                                                     </div>
+
+                                                    {cloneSampleLoading && (
+                                                        <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 text-xs font-bold flex items-center gap-2">
+                                                            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                                                            <span>🧬 Sample Clone အသံ ထုတ်နေပါသည်...</span>
+                                                        </div>
+                                                    )}
+                                                    {cloneSampleError && (
+                                                        <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/30 text-red-400 text-[11px] font-bold">
+                                                            ⚠️ {cloneSampleError}
+                                                        </div>
+                                                    )}
+                                                    {cloneSampleUrl && !cloneSampleLoading && (
+                                                        <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2">
+                                                            <div className="text-[11px] font-black text-emerald-500 flex items-center justify-between">
+                                                                <span>✨ Cloned Sample Output</span>
+                                                                <a href={cloneSampleUrl} download="cloned_sample.wav" className="underline">Download</a>
+                                                            </div>
+                                                            <audio ref={cloneSampleAudioRef} src={cloneSampleUrl} controls className="w-full h-9" />
+                                                        </div>
+                                                    )}
                                                 </div>
-                                            )} 
-                                        </div>
+                                            )}</div>
                                         {/* TTS Speed Slider */}
                                         <div className={`p-4 rounded-2xl mb-6 ${neoPressedClass}`}>
                                             <div className="flex justify-between items-center mb-2">

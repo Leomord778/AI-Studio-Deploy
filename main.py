@@ -568,7 +568,7 @@ class SafeGZipMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = scope.get("path", "")
-            if path.startswith(("/media/", "/api/video/stream/", "/api/mingala/internal/")):
+            if path.startswith(("/media/", "/api/video/stream/", "/api/mingala/internal/", "/api/tts", "/api/voice-clone/")):
                 await self.app(scope, receive, send)
                 return
         await self.gzip(scope, receive, send)
@@ -2148,7 +2148,7 @@ async def voice_clone_proxy(
         wav_out_p = raw_in_p + ".wav"
         proc_vc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-threads", "1", "-i", raw_in_p,
-            "-vn", "-ac", "1", "-ar", "24000", "-af", "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-40dB", "-t", "6", "-c:a", "pcm_s16le", wav_out_p,
+            "-vn", "-ac", "1", "-ar", "24000", "-t", "14", "-c:a", "pcm_s16le", wav_out_p,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         )
         await proc_vc.communicate()
@@ -2186,16 +2186,16 @@ async def voice_clone_proxy(
             try:
                 for wake_try in range(3):
                     files = {"audio": ("ref.wav", audio_bytes, "audio/wav")}
-                    form_data = {"text": text, "nfe_step": "14", "steps": "14"}
+                    form_data = {"text": text, "steps": "16"}
                     if ref_text and ref_text.strip():
                         form_data["ref_text"] = ref_text.strip()
                     res = await client_http.post(target_url, data=form_data, files=files)
                     if res.status_code == 200 and len(res.content) > 500:
-                        tmp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-                        tmp_file.write(res.content)
-                        tmp_file.close()
-                        background_tasks.add_task(os.remove, tmp_file.name)
-                        return FileResponse(tmp_file.name, media_type="audio/wav")
+                        return Response(
+                            content=res.content,
+                            media_type="audio/wav",
+                            headers={"Accept-Ranges": "bytes", "Cache-Control": "no-store"},
+                        )
                     body_low = (res.text or "").lower()
                     if res.status_code in (502, 503) and ("waking" in body_low or "retry-after" in [k.lower() for k in res.headers.keys()]):
                         await asyncio.sleep(5)
