@@ -2435,13 +2435,32 @@ async def process_mingala_server_job(
                 c_norm, _, _ = await run_cmd([
                     "ffmpeg", "-y", "-threads", "1",
                     "-i", str(raw_cp),
-                    "-vn", "-ac", "1", "-ar", "24000", "-t", "12",
+                    "-vn", "-ac", "1", "-ar", "24000", "-af", "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-40dB", "-t", "6",
                     "-c:a", "pcm_s16le", str(norm_cp),
                 ])
                 raw_cp.unlink(missing_ok=True)
                 if c_norm == 0 and norm_cp.exists() and norm_cp.stat().st_size > 1000:
                     clone_ref_path = norm_cp
                     clone_ref_gender = await detect_single_audio_gender(clone_ref_path)
+                    if not clone_ref_text and groq_keys:
+                        try:
+                            _rb = clone_ref_path.read_bytes()
+                            async with httpx.AsyncClient(timeout=20.0) as _gc:
+                                for _gk in groq_keys[:3]:
+                                    _gr = await _gc.post(
+                                        "https://api.groq.com/openai/v1/audio/transcriptions",
+                                        headers={"Authorization": f"Bearer {_gk.strip()}"},
+                                        files={"file": ("ref.wav", _rb, "audio/wav")},
+                                        data={"model": "whisper-large-v3-turbo"},
+                                    )
+                                    if _gr.status_code == 200:
+                                        _rt = (_gr.json().get("text") or "").strip()
+                                        if _rt:
+                                            clone_ref_text = _rt
+                                            print(f"[Voice Clone Auto ref_text OK] {clone_ref_text[:60]}")
+                                            break
+                        except Exception as _re:
+                            print(f"[Voice Clone Auto ref_text Warn]: {_re}")
                     asyncio.create_task(F5_NODE_POOL.wake_all())
                     print(f"[Voice Clone Ready] normalized 24kHz WAV ({norm_cp.stat().st_size} bytes) gender={clone_ref_gender}")
             except Exception as ce:

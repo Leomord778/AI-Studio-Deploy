@@ -2101,6 +2101,7 @@ async def voice_clone_proxy(
     text: str = Form(...),
     reference_audio: UploadFile = File(...),
     ref_text: str = Form(""),
+    is_sample: str = Form("false"),
 ):
     email = get_request_email(request)
     enabled_setting = settings_col.find_one({"key": "voice_clone_enabled"})
@@ -2126,7 +2127,10 @@ async def voice_clone_proxy(
     tts_mode_setting = settings_col.find_one({"key": "voice_clone_tts_mode"})
     tts_mode = tts_mode_setting.get("value", "credits") if tts_mode_setting else "credits"
     cost = 0
-    if tts_mode == "credits" and email != ADMIN_EMAIL:
+    is_sample_req = str(is_sample).strip().lower() in ("1", "true", "yes")
+    if is_sample_req:
+        text = text.strip()[:120]
+    if tts_mode == "credits" and email != ADMIN_EMAIL and not is_sample_req:
         rate_setting = settings_col.find_one({"key": "voice_clone_tts_chars_per_credit"})
         chars_per_credit = int(rate_setting.get("value", "50")) if rate_setting else 50
         cost = max(1, math.ceil(len(text) / chars_per_credit))
@@ -2144,7 +2148,7 @@ async def voice_clone_proxy(
         wav_out_p = raw_in_p + ".wav"
         proc_vc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-threads", "1", "-i", raw_in_p,
-            "-vn", "-ac", "1", "-ar", "24000", "-t", "12", "-c:a", "pcm_s16le", wav_out_p,
+            "-vn", "-ac", "1", "-ar", "24000", "-af", "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-40dB", "-t", "6", "-c:a", "pcm_s16le", wav_out_p,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         )
         await proc_vc.communicate()
@@ -2156,6 +2160,25 @@ async def voice_clone_proxy(
     except Exception:
         pass
     last_error = ""
+    if not (ref_text and ref_text.strip()):
+        try:
+            _gkeys = list(dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS))
+            if _gkeys:
+                async with httpx.AsyncClient(timeout=20.0) as _gc:
+                    for _gk in _gkeys[:3]:
+                        _gr = await _gc.post(
+                            "https://api.groq.com/openai/v1/audio/transcriptions",
+                            headers={"Authorization": f"Bearer {_gk.strip()}"},
+                            files={"file": ("ref.wav", audio_bytes, "audio/wav")},
+                            data={"model": "whisper-large-v3-turbo"},
+                        )
+                        if _gr.status_code == 200:
+                            _rt = (_gr.json().get("text") or "").strip()
+                            if _rt:
+                                ref_text = _rt
+                                break
+        except Exception:
+            pass
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0), verify=False) as client_http:
         for base_url in candidate_urls:
@@ -2163,7 +2186,7 @@ async def voice_clone_proxy(
             try:
                 for wake_try in range(3):
                     files = {"audio": ("ref.wav", audio_bytes, "audio/wav")}
-                    form_data = {"text": text}
+                    form_data = {"text": text, "nfe_step": "14", "steps": "14"}
                     if ref_text and ref_text.strip():
                         form_data["ref_text"] = ref_text.strip()
                     res = await client_http.post(target_url, data=form_data, files=files)

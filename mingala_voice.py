@@ -744,7 +744,7 @@ async def synthesize_mingala_clone_voice(
                 try:
                     for wake_try in range(1, 4):
                         files = {"audio": ("ref.wav", audio_bytes, "audio/wav")}
-                        form_data = {"text": clean_text}
+                        form_data = {"text": clean_text, "nfe_step": "14", "steps": "14"}
                         if ref_text and ref_text.strip():
                             form_data["ref_text"] = ref_text.strip()
                         resp = await client.post(f"{node_url}/clone", data=form_data, files=files)
