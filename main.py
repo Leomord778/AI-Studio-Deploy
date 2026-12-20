@@ -578,8 +578,7 @@ app.add_middleware(SafeGZipMiddleware, minimum_size=1000)
 @app.middleware("http")
 async def add_cross_origin_isolation_headers(request: Request, call_next):
     response = await call_next(request)
-    response.headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups"
-    response.headers["Cross-Origin-Embedder-Policy"] = "credentialless"
+    response.headers["Cross-Origin-Opener-Policy"] = "unsafe-none"
     response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
     return response
 
