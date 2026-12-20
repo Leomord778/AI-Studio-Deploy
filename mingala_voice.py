@@ -88,6 +88,48 @@ class SmartF5NodePool(SmartNaraNodePool):
             urls = [u.strip().rstrip("/") for u in DEFAULT_F5_TTS_URLS if u.strip()]
         return list(dict.fromkeys(urls))
 
+    async def acquire(self, exclude: set, wait_timeout: float = 240.0) -> Optional[str]:
+        urls = self.get_urls()
+        if not urls:
+            return None
+
+        deadline = time.time() + wait_timeout
+        while time.time() < deadline:
+            wait_sleep = 0.25
+            async with self._lock:
+                now = time.time()
+                candidates = [u for u in urls if u not in exclude]
+                if not candidates:
+                    return None
+                healthy = [u for u in candidates if now >= self._cooldown_until.get(u, 0.0)]
+                if healthy:
+                    under_cap = [u for u in healthy if self._active.get(u, 0) < self._max_per_node]
+                    if under_cap:
+                        chosen = min(under_cap, key=lambda u: self._active.get(u, 0))
+                        self._active[chosen] = self._active.get(chosen, 0) + 1
+                        return chosen
+                else:
+                    soonest = min(self._cooldown_until.get(u, now) for u in candidates)
+                    wait_sleep = max(0.3, min(3.0, soonest - now))
+            await asyncio.sleep(wait_sleep)
+        return None
+
+    async def wake_all(self):
+        urls = self.get_urls()
+        if not urls:
+            return
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            async def _ping(u: str):
+                for _ in range(2):
+                    try:
+                        r = await client.get(f"{u}/health")
+                        if r.status_code == 200:
+                            return
+                    except Exception:
+                        pass
+                    await asyncio.sleep(2.0)
+            await asyncio.gather(*(_ping(u) for u in urls), return_exceptions=True)
+
 
 F5_NODE_POOL = SmartF5NodePool(max_per_node=1)
 
@@ -523,7 +565,7 @@ async def _synthesize_base_audio(
         (neural_voice, rate_str),
         (neural_voice, rate_str),
         (neural_voice, "+0%"),
-        (alt_voice, "+0%"),
+        (neural_voice, "+0%"),
         (neural_voice, "+0%"),
     ]
     last_err: Optional[Exception] = None
@@ -674,47 +716,67 @@ async def synthesize_mingala_clone_voice(
     out_mp3: Path,
     ref_text: str = "",
     speed_mult: float = 1.0,
+    fallback_gender: str = "male",
 ) -> bool:
-    """F5 Node Pool 4 လုံးပေါ်မှာ Parallel + Auto-Failover ဖြင့် Voice Clone ထုတ်ပေးခြင်း"""
+    """F5 Node Pool 4 လုံးပေါ်မှာ Queue-Safe Voice Clone (Fail ဖြစ်ပါက Edge TTS တိတ်တဆိတ်မပြောင်းဘဲ Error ပြမည်)"""
     clean_text = (text or "").strip()
     if not clean_text or not ref_audio_path.exists():
-        return False
+        raise RuntimeError("VOICE_CLONE_FAIL: reference audio missing")
 
     audio_bytes = ref_audio_path.read_bytes()
-    tried: set = set()
     tmp_wav = out_mp3.with_suffix(".clone.wav")
     ok = False
+    last_err = "no healthy F5 nodes"
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0), verify=False) as client:
-        while True:
-            node_url = await F5_NODE_POOL.acquire(tried)
-            if not node_url:
-                break
-            tried.add(node_url)
-            node_healthy = True
-            try:
-                for wake_try in range(1, 4):
-                    files = {"audio": (ref_audio_path.name, audio_bytes, "audio/wav")}
-                    form_data = {"text": clean_text}
-                    if ref_text and ref_text.strip():
-                        form_data["ref_text"] = ref_text.strip()
-                    resp = await client.post(f"{node_url}/clone", data=form_data, files=files)
-                    if resp.status_code == 200 and len(resp.content) > 500:
-                        tmp_wav.write_bytes(resp.content)
-                        ok = True
+    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=25.0), verify=False) as client:
+        for _round in range(2):
+            tried: set = set()
+            while True:
+                try:
+                    node_url = await F5_NODE_POOL.acquire(tried, wait_timeout=240.0)
+                except TypeError:
+                    node_url = await F5_NODE_POOL.acquire(tried)
+                if not node_url:
+                    break
+                tried.add(node_url)
+                node_tag = node_url.replace("https://", "").replace("http://", "").split(".")[0]
+                node_healthy = True
+                try:
+                    for wake_try in range(1, 4):
+                        files = {"audio": ("ref.wav", audio_bytes, "audio/wav")}
+                        form_data = {"text": clean_text}
+                        if ref_text and ref_text.strip():
+                            form_data["ref_text"] = ref_text.strip()
+                        resp = await client.post(f"{node_url}/clone", data=form_data, files=files)
+                        if resp.status_code == 200 and len(resp.content) > 500:
+                            tmp_wav.write_bytes(resp.content)
+                            print(f"[F5-Clone OK] node={node_tag} bytes={len(resp.content)}")
+                            ok = True
+                            break
+                        body_txt = (resp.text or "")[:200]
+                        if resp.status_code in (502, 503, 504) and wake_try < 3:
+                            await asyncio.sleep(5.0)
+                            continue
+                        last_err = f"{node_tag} HTTP {resp.status_code}: {body_txt}"
+                        print(f"[F5-Clone Err] {last_err}")
+                        # 400/422/500 ဆိုရင် Server မပျက်တာမို့ တခြား F5 တွေကို Cooldown မပိတ်ဘဲ ရပ်မည်
+                        if resp.status_code in (400, 422):
+                            raise RuntimeError(f"VOICE_CLONE_FAIL: {last_err}")
+                        node_healthy = False
                         break
-                    body_low = (resp.text or "").lower()
-                    if resp.status_code in (502, 503) and ("waking" in body_low or "retry-after" in [k.lower() for k in resp.headers.keys()]):
-                        await asyncio.sleep(5)
-                        continue
+                    if ok:
+                        break
+                except RuntimeError:
+                    raise
+                except Exception as exc:
+                    last_err = f"{node_tag} {type(exc).__name__}: {str(exc)[:100]}"
+                    print(f"[F5-Clone NetErr] {last_err}")
                     node_healthy = False
-                    break
-                if ok:
-                    break
-            except Exception:
-                node_healthy = False
-            finally:
-                await F5_NODE_POOL.release(node_url, healthy=node_healthy, cooldown_sec=60.0)
+                finally:
+                    await F5_NODE_POOL.release(node_url, healthy=node_healthy, cooldown_sec=10.0)
+            if ok:
+                break
+            await asyncio.sleep(2.0)
 
     if ok and tmp_wav.exists() and tmp_wav.stat().st_size > 500:
         try:
@@ -726,8 +788,8 @@ async def synthesize_mingala_clone_voice(
             await _run_ffmpeg(cmd)
         finally:
             tmp_wav.unlink(missing_ok=True)
-        return out_mp3.exists() and out_mp3.stat().st_size > 200
+        if out_mp3.exists() and out_mp3.stat().st_size > 200:
+            return True
 
     tmp_wav.unlink(missing_ok=True)
-    await synthesize_mingala_voice(clean_text, "f5_may_thu", out_mp3, speed_mult=speed_mult)
-    return out_mp3.exists() and out_mp3.stat().st_size > 200
+    raise RuntimeError(f"VOICE_CLONE_FAIL: {last_err}")

@@ -2136,6 +2136,25 @@ async def voice_clone_proxy(
         users_col.update_one({"email": email}, {"$inc": {"credits": -cost}})
 
     audio_bytes = await reference_audio.read()
+    # Normalize any uploaded/mic audio (WebM/M4A/MP3) to real 24kHz Mono PCM WAV (max 12s)
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".raw") as f_in:
+            f_in.write(audio_bytes)
+            raw_in_p = f_in.name
+        wav_out_p = raw_in_p + ".wav"
+        proc_vc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-threads", "1", "-i", raw_in_p,
+            "-vn", "-ac", "1", "-ar", "24000", "-t", "12", "-c:a", "pcm_s16le", wav_out_p,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc_vc.communicate()
+        if proc_vc.returncode == 0 and os.path.exists(wav_out_p) and os.path.getsize(wav_out_p) > 1000:
+            audio_bytes = Path(wav_out_p).read_bytes()
+        for _p in (raw_in_p, wav_out_p):
+            try: os.remove(_p)
+            except Exception: pass
+    except Exception:
+        pass
     last_error = ""
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0), verify=False) as client_http:
@@ -2143,7 +2162,7 @@ async def voice_clone_proxy(
             target_url = base_url + "/clone"
             try:
                 for wake_try in range(3):
-                    files = {"audio": (reference_audio.filename or "ref.wav", audio_bytes, reference_audio.content_type or "audio/wav")}
+                    files = {"audio": ("ref.wav", audio_bytes, "audio/wav")}
                     form_data = {"text": text}
                     if ref_text and ref_text.strip():
                         form_data["ref_text"] = ref_text.strip()

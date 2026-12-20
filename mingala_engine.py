@@ -1,3 +1,4 @@
+import array as _array
 import asyncio
 import base64
 import inspect
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 import httpx
 
-from mingala_voice import synthesize_mingala_voice, synthesize_mingala_clone_voice
+from mingala_voice import synthesize_mingala_voice, synthesize_mingala_clone_voice, resolve_voice_preset, F5_NODE_POOL
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -136,6 +137,8 @@ _GEMINI_BACKUP_RR = 0
 
 def sanitize_public_error(raw_err: str) -> str:
     low = (raw_err or "").lower()
+    if "voice_clone_fail" in low:
+        return "Voice Clone အသံထုတ်မရပါ (Reference Audio / Server စစ်ဆေးပါ) — Credit ပြန်အမ်းပေးပြီးပါပြီ။"
     if "stt_auth" in low or "401" in low or "invalid api key" in low:
         return "MINGALA Audio Engine Authentication Error (Code: AU-401) — Admin ထံ အကြောင်းကြားပြီးပါပြီ။"
     if "stt_rate" in low or "429" in low:
@@ -593,6 +596,149 @@ async def groq_stt_block_verbose(
     raise RuntimeError(last_err)
 
 
+def _yin_median_f0_from_pcm(pcm_bytes: bytes, sr: int = 4000, rel_s: float = 0.0, rel_e: Optional[float] = None) -> Optional[float]:
+    if not pcm_bytes or len(pcm_bytes) < sr // 2:
+        return None
+    samples = _array.array("h")
+    samples.frombytes(pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % 2)])
+    n_total = len(samples)
+    win = 120
+    tau_min = 13
+    tau_max = 53
+
+    s_idx = max(0, int(rel_s * sr))
+    e_idx = n_total if rel_e is None else min(n_total, int(rel_e * sr))
+    span = e_idx - s_idx
+    if span < win + tau_max + 8:
+        return None
+
+    def _f0_at(offset: int) -> Optional[float]:
+        if offset < 0 or offset + win + tau_max >= n_total:
+            return None
+        seg = samples[offset : offset + win + tau_max]
+        energy = sum(v * v for v in seg[:win]) / win
+        if energy < 6000.0:
+            return None
+        cmnd = [1.0] * (tau_max + 1)
+        running_sum = 0.0
+        for tau in range(1, tau_max + 1):
+            diff = 0.0
+            for j in range(win):
+                d = seg[j] - seg[j + tau]
+                diff += d * d
+            running_sum += diff
+            cmnd[tau] = (diff * tau / running_sum) if running_sum > 1e-9 else 1.0
+        best_tau = -1
+        for tau in range(tau_min, tau_max):
+            if cmnd[tau] < 0.26 and cmnd[tau] <= cmnd[tau - 1] and cmnd[tau] <= cmnd[tau + 1]:
+                best_tau = tau
+                break
+        if best_tau < 0:
+            min_v = min(cmnd[tau_min : tau_max + 1])
+            if min_v < 0.36:
+                best_tau = cmnd.index(min_v, tau_min, tau_max + 1)
+        if best_tau < tau_min:
+            return None
+        return sr / float(best_tau)
+
+    num_probes = min(14, max(4, span // 240))
+    step = max(1, (span - win - tau_max) // max(1, num_probes))
+    f0s = []
+    for k in range(num_probes):
+        f0 = _f0_at(s_idx + k * step)
+        if f0 is not None and 78.0 <= f0 <= 300.0:
+            f0s.append(f0)
+    if len(f0s) < 2:
+        return None
+    f0s.sort()
+    return f0s[len(f0s) // 2]
+
+
+async def _extract_bandpass_4k_pcm(audio_path: Path) -> bytes:
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-threads", "1",
+        "-i", str(audio_path),
+        "-vn", "-ac", "1", "-ar", "4000",
+        "-af", "highpass=f=85,lowpass=f=320",
+        "-f", "s16le", "pipe:1",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    pcm_bytes, _ = await proc.communicate()
+    return pcm_bytes if proc.returncode == 0 else b""
+
+
+async def detect_single_audio_gender(audio_path: Path) -> str:
+    try:
+        pcm = await _extract_bandpass_4k_pcm(audio_path)
+        med = await asyncio.to_thread(_yin_median_f0_from_pcm, pcm, 4000, 0.0, None)
+        if med is not None:
+            return "female" if med > 175.0 else "male"
+    except Exception:
+        pass
+    return "male"
+
+
+async def detect_utterances_speaker_gender(
+    audio_path: Path,
+    utterances: List[Dict[str, Any]],
+    block_start: float,
+) -> None:
+    if not utterances or not audio_path.exists():
+        return
+    try:
+        pcm = await _extract_bandpass_4k_pcm(audio_path)
+        if not pcm:
+            return
+
+        def _classify_all():
+            counts = {"male": 0, "female": 0, "unknown": 0}
+            for u in utterances:
+                rel_s = max(0.0, float(u.get("start", block_start)) - block_start)
+                rel_e = max(rel_s + 0.12, float(u.get("end", rel_s + 0.12)) - block_start)
+                med = _yin_median_f0_from_pcm(pcm, 4000, rel_s, rel_e)
+                if med is None:
+                    g = "unknown"
+                elif med < 162.0:
+                    g = "male"
+                elif med > 178.0:
+                    g = "female"
+                else:
+                    g = "unknown"
+                u["speaker_gender"] = g
+                if med is not None:
+                    u["speaker_f0"] = round(med, 1)
+                counts[g] += 1
+            return counts
+
+        counts = await asyncio.to_thread(_classify_all)
+        print(f"[Acoustic Speaker Gender] male={counts['male']} female={counts['female']} unknown={counts['unknown']}")
+    except Exception as e:
+        print(f"[Acoustic Speaker Gender Warn]: {e}")
+
+
+def enforce_burmese_speaker_pronouns(text: str, speaker_gender: str, settings: Dict[str, Any]) -> str:
+    t = (text or "").strip()
+    if not t or not _is_burmese_target(settings.get("target_lang", "မြန်မာ (Myanmar)")):
+        return t
+    tool = settings.get("tool", "recap")
+    mode = "original" if tool == "subtitle" else settings.get("recap_mode", "original")
+    if mode != "original":
+        return t
+
+    g = (speaker_gender or "unknown").lower()
+    if g == "male":
+        t = t.replace("ကျွန်မရဲ့", "ကျွန်တော့်")
+        t = t.replace("ကျွန်မ", "ကျွန်တော်")
+        t = t.replace("ကျမရဲ့", "ကျွန်တော့်")
+        t = re.sub(r"(?<![က-အ္])ကျမ(?!ယ်|လား|လဲ|ဘူး|သေး|နေ|တော့|မှာ|ပါ|ပေ)", "ကျွန်တော်", t)
+    elif g == "female":
+        t = t.replace("ကျွန်တော့်ရဲ့", "ကျွန်မရဲ့")
+        t = t.replace("ကျွန်တော့်", "ကျွန်မရဲ့")
+        t = t.replace("ကျွန်တော်", "ကျွန်မ")
+    return t
+
+
 def pack_block_into_render_chunks(
     utterances: List[Dict[str, Any]],
     block_start: float,
@@ -606,7 +752,7 @@ def pack_block_into_render_chunks(
             continue
         s = max(block_start, min(block_end, float(u.get("start", block_start))))
         e = max(s + 0.14, min(block_end, float(u.get("end", s + 0.14))))
-        clean_utts.append({"start": s, "end": e, "text": txt})
+        clean_utts.append({"start": s, "end": e, "text": txt, "speaker_gender": u.get("speaker_gender", "unknown")})
     clean_utts.sort(key=lambda x: (x["start"], x["end"]))
 
     # Pro Dubbing Tail/Lead Pad: မူရင်းစကားအမြီး မပေါက်စေရန် Speech ဘောင်ချဲ့ပေးခြင်း
@@ -654,6 +800,7 @@ def pack_block_into_render_chunks(
                 "start": round(s, 3),
                 "end": round(e, 3),
                 "src_text": u["text"],
+                "speaker_gender": u.get("speaker_gender", "unknown"),
                 "utt_id": -1,
             })
             cursor = e
@@ -793,6 +940,7 @@ async def transcribe_video_5min_blocks_groq(
                 utts = await groq_stt_block_verbose(
                     str(mp3_path), b_idx, num_blocks, b_start, b_end, unique_groq, clean_gemini
                 )
+                await detect_utterances_speaker_gender(mp3_path, utts, b_start)
                 block_chunk_results[b_idx] = pack_block_into_render_chunks(
                     utts, b_start, b_end, target_chunk_sec=RENDER_CHUNK_TARGET_SEC
                 )
@@ -1065,6 +1213,15 @@ def _build_translation_prompts(
             "- Translate EVERY line faithfully to its own input meaning. NEVER repeat phrases or copy outputs across IDs.\n"
         )
 
+    if is_mm:
+        style_block += (
+            "\nACOUSTIC SPEAKER TAG RULE (MANDATORY — NEVER VIOLATE):\n"
+            "- Every line with [SPEAKER: MALE] is spoken by a MAN -> ALWAYS use ကျွန်တော် / ကျွန်တော့် or ငါ / ငါ့. NEVER write ကျွန်မ or ကျမ.\n"
+            "- Every line with [SPEAKER: FEMALE] is spoken by a WOMAN -> ALWAYS use ကျွန်မ / ကျွန်မရဲ့ or ငါ / ငါ့. NEVER write ကျွန်တော်.\n"
+            "- If speaker gender is unknown, track character gender from dialogue/glossary; NEVER blindly guess ကျွန်မ — omit pronoun naturally or use ကျွန်တော်/ငါ.\n"
+            "- NEVER translate 'Mr. Name' as 'Name ခင်ဗျား' — ALWAYS write 'မစ္စတာ + Name' (e.g., Mr. Chandler -> မစ္စတာချန်ဒလာ).\n"
+        )
+
     role_line = (
         f"You are a captivating Movie Recap storyteller narrating smoothly in natural 3rd-person spoken {target_lang}."
         if mode == "own"
@@ -1102,13 +1259,15 @@ def _build_translation_prompts(
     lines = []
     if prev_context:
         lines.append("PREVIOUS CONTEXT (FOR STORY CONTINUITY ONLY — DO NOT TRANSLATE):")
-        for pc in prev_context[-2:]:
+        for pc in prev_context[-4:]:
             lines.append(f"- {pc}")
         lines.append("")
     lines.append("LINES TO TRANSLATE:")
     for it in items:
         dur_s = round(float(it.get("dur", 2.5)), 1)
-        lines.append(f"[{it['id']} | {dur_s}s] {it['text']}")
+        g_tag = str(it.get("gender", "unknown")).upper()
+        g_str = f" | SPEAKER: {g_tag}" if g_tag in ("MALE", "FEMALE") else ""
+        lines.append(f"[{it['id']} | {dur_s}s{g_str}] {it['text']}")
 
     temp = 0.25 if mode == "own" else 0.15
     return sys_p, "\n".join(lines), temp
@@ -1515,6 +1674,7 @@ async def run_5min_block_parallel_translator(
                 "id": int(u["utt_id"]),
                 "text": u["src_text"].strip(),
                 "dur": max(0.3, round(float(u["end"]) - float(u["start"]), 2)),
+                "gender": str(u.get("speaker_gender", "unknown")),
             }
             for u in b_utts
             if (u.get("src_text") or "").strip() and u.get("utt_id") is not None
@@ -1524,7 +1684,7 @@ async def run_5min_block_parallel_translator(
         prev_ctx: List[str] = []
         if b_idx > 0:
             prev_speech = [u["src_text"].strip() for u in block_utterances[b_idx - 1] if (u.get("src_text") or "").strip()]
-            prev_ctx = prev_speech[-2:]
+            prev_ctx = prev_speech[-4:]
         block_initial_ctx[b_idx] = prev_ctx
 
         if not speech_items:
@@ -1634,7 +1794,7 @@ async def run_5min_block_parallel_translator(
                 missing = [it for it in todo if it["id"] not in translated_map]
                 if missing:
                     await _rescue_missing_lines(b_idx, missing, prev_ctx)
-            prev_ctx = [it["text"] for it in page[-2:]]
+            prev_ctx = [it["text"] for it in page[-4:]]
         await _mark_block_done(b_idx, "Gemini/Backup")
 
     if p_base and p_model and unique_p_keys:
@@ -1683,7 +1843,7 @@ async def run_5min_block_parallel_translator(
                     for p_num, page in enumerate(pages, start=1):
                         rem_todo = [it for it in page if it["id"] not in translated_map]
                         if not rem_todo:
-                            prev_ctx = [it["text"] for it in page[-2:]]
+                            prev_ctx = [it["text"] for it in page[-4:]]
                             continue
 
                         last_reason = ""
@@ -1792,7 +1952,7 @@ async def run_5min_block_parallel_translator(
                             )
                             await _rescue_missing_lines(b_idx, missing, prev_ctx)
 
-                        prev_ctx = [it["text"] for it in page[-2:]]
+                        prev_ctx = [it["text"] for it in page[-4:]]
 
                     consec_fails = 0
                     await _mark_block_done(b_idx, label)
@@ -2264,15 +2424,28 @@ async def process_mingala_server_job(
                 wm_path = None
 
         clone_ref_path: Optional[Path] = None
+        clone_ref_gender: str = "male"
         clone_ref_text: str = str(settings.get("clone_ref_text") or "").strip()
         if settings.get("recap_engine") == "voice_clone" and settings.get("clone_audio_base64"):
             try:
                 raw_cb64 = str(settings["clone_audio_base64"]).split(",", 1)[-1]
-                cp = work_dir / "clone_ref.wav"
-                cp.write_bytes(base64.b64decode(raw_cb64))
-                if cp.exists() and cp.stat().st_size > 200:
-                    clone_ref_path = cp
-            except Exception:
+                raw_cp = work_dir / "clone_ref_raw"
+                norm_cp = work_dir / "clone_ref.wav"
+                raw_cp.write_bytes(base64.b64decode(raw_cb64))
+                c_norm, _, _ = await run_cmd([
+                    "ffmpeg", "-y", "-threads", "1",
+                    "-i", str(raw_cp),
+                    "-vn", "-ac", "1", "-ar", "24000", "-t", "12",
+                    "-c:a", "pcm_s16le", str(norm_cp),
+                ])
+                raw_cp.unlink(missing_ok=True)
+                if c_norm == 0 and norm_cp.exists() and norm_cp.stat().st_size > 1000:
+                    clone_ref_path = norm_cp
+                    clone_ref_gender = await detect_single_audio_gender(clone_ref_path)
+                    asyncio.create_task(F5_NODE_POOL.wake_all())
+                    print(f"[Voice Clone Ready] normalized 24kHz WAV ({norm_cp.stat().st_size} bytes) gender={clone_ref_gender}")
+            except Exception as ce:
+                print(f"[Voice Clone Decode Err]: {ce}")
                 clone_ref_path = None
 
         worker_settings = {k: v for k, v in settings.items() if k not in ("logo_base64", "wm_text_base64", "user_gemini_keys", "clone_audio_base64")}
@@ -2285,7 +2458,7 @@ async def process_mingala_server_job(
         worker_settings.setdefault("video_bufsize", WORKER_VIDEO_BUFSIZE)
         worker_settings.setdefault("audio_bitrate", MASTER_AUDIO_BITRATE)
 
-        tts_parallel_sem = asyncio.Semaphore(MAX_PARALLEL_TTS)
+        tts_parallel_sem = asyncio.Semaphore(max(1, min(4, len(F5_NODE_POOL.get_urls()))) if clone_ref_path is not None else MAX_PARALLEL_TTS)
         tts_paths_map: Dict[int, Path] = {}
         tts_durs_map: Dict[int, float] = {}
         tts_done_count = 0
@@ -2338,7 +2511,7 @@ async def process_mingala_server_job(
             out_p = chunks_dir / f"utt_{uid:05d}.mp3"
             async with tts_parallel_sem:
                 if clone_ref_path is not None:
-                    await synthesize_mingala_clone_voice(txt, clone_ref_path, out_p, ref_text=clone_ref_text, speed_mult=effective_voice_speed)
+                    await synthesize_mingala_clone_voice(txt, clone_ref_path, out_p, ref_text=clone_ref_text, speed_mult=effective_voice_speed, fallback_gender=clone_ref_gender)
                 else:
                     await synthesize_mingala_voice(txt, voice_id, out_p, speed_mult=effective_voice_speed)
                 if out_p.exists() and out_p.stat().st_size > 100:
@@ -2362,7 +2535,7 @@ async def process_mingala_server_job(
                 u = utt_by_id[uid]
                 dur_u = max(0.3, float(u["end"]) - float(u["start"]))
                 raw_t = translated_map.get(uid, "")
-                clean_t = _sanitize_tts_text(u.get("src_text", ""), raw_t, dur_sec=dur_u)
+                clean_t = enforce_burmese_speaker_pronouns(_sanitize_tts_text(u.get("src_text", ""), raw_t, dur_sec=dur_u), u.get("speaker_gender", "unknown"), settings)
                 u["translated_text"] = clean_t
                 if clean_t:
                     tts_tasks_by_uid[uid] = asyncio.create_task(_synth_and_measure_utt(u))
@@ -2491,7 +2664,7 @@ async def process_mingala_server_job(
                     uid = int(u["utt_id"])
                     if not u.get("translated_text"):
                         dur_u = max(0.3, float(u["end"]) - float(u["start"]))
-                        u["translated_text"] = _sanitize_tts_text(u.get("src_text", ""), translated_map.get(uid, ""), dur_sec=dur_u)
+                        u["translated_text"] = enforce_burmese_speaker_pronouns(_sanitize_tts_text(u.get("src_text", ""), translated_map.get(uid, ""), dur_sec=dur_u), u.get("speaker_gender", "unknown"), settings)
                     if tool == "recap" and uid not in tts_tasks_by_uid and u.get("translated_text"):
                         missing_trigger_ids.append(uid)
                 if missing_trigger_ids:
