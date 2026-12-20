@@ -250,8 +250,8 @@ def init_db():
             {"provider": "KBZPay", "number": "09421619437", "holder": "Aung Win Thu"},
             {"provider": "WavePay", "number": "09421619437", "holder": "Aung Win Thu"}
         ]),
-        "voice_clone_enabled": "false",
-        "voice_clone_colab_urls": json.dumps(["https://your-ngrok-url.ngrok-free.app"]),
+        "voice_clone_enabled": "true",
+        "voice_clone_colab_urls": json.dumps([]),
         "voice_clone_recap_rate_per_min": "80",
         "voice_clone_tts_mode": "credits",
         "voice_clone_tts_chars_per_credit": "50",
@@ -2118,7 +2118,7 @@ async def voice_clone_proxy(
     candidate_urls = []
     for u in list(custom_urls or []) + list(F5_NODE_POOL.get_urls()):
         clean_u = str(u or "").strip().rstrip("/")
-        if clean_u and clean_u not in candidate_urls:
+        if clean_u and "your-ngrok-url" not in clean_u and clean_u not in candidate_urls:
             candidate_urls.append(clean_u)
 
     if not candidate_urls:
@@ -3308,6 +3308,9 @@ async def wake_instabox_workers(urls: Optional[list] = None, max_attempts: int =
     return awake
 
 
+_last_bg_wake_ts: float = 0.0
+
+
 def trigger_background_wake(force: bool = False):
     """Website ဖွင့်ချိန်/Upload စချိန်တွင် User ကို မစောင့်စေဘဲ Background မှ စက်အားလုံး ကြိုနှိုးပေးခြင်း"""
     global _last_bg_wake_ts
@@ -3332,7 +3335,7 @@ def _get_public_base_url(request: Request) -> str:
         return env_url
     host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip()
     if not host or host.startswith(("127.", "0.0.0.0", "localhost")):
-        return "https://mingala.go.altare.global"
+        return "https://mingala-recap.go.altare.global"
     return f"https://{host}".rstrip("/")
 
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 import httpx
 
-from mingala_voice import synthesize_mingala_voice
+from mingala_voice import synthesize_mingala_voice, synthesize_mingala_clone_voice
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -2263,7 +2263,19 @@ async def process_mingala_server_job(
             except Exception:
                 wm_path = None
 
-        worker_settings = {k: v for k, v in settings.items() if k not in ("logo_base64", "wm_text_base64", "user_gemini_keys")}
+        clone_ref_path: Optional[Path] = None
+        clone_ref_text: str = str(settings.get("clone_ref_text") or "").strip()
+        if settings.get("recap_engine") == "voice_clone" and settings.get("clone_audio_base64"):
+            try:
+                raw_cb64 = str(settings["clone_audio_base64"]).split(",", 1)[-1]
+                cp = work_dir / "clone_ref.wav"
+                cp.write_bytes(base64.b64decode(raw_cb64))
+                if cp.exists() and cp.stat().st_size > 200:
+                    clone_ref_path = cp
+            except Exception:
+                clone_ref_path = None
+
+        worker_settings = {k: v for k, v in settings.items() if k not in ("logo_base64", "wm_text_base64", "user_gemini_keys", "clone_audio_base64")}
         color_vf = build_video_color_vf(settings)
         if color_vf:
             worker_settings["color_vf"] = color_vf
@@ -2325,7 +2337,10 @@ async def process_mingala_server_job(
                 return
             out_p = chunks_dir / f"utt_{uid:05d}.mp3"
             async with tts_parallel_sem:
-                await synthesize_mingala_voice(txt, voice_id, out_p, speed_mult=effective_voice_speed)
+                if clone_ref_path is not None:
+                    await synthesize_mingala_clone_voice(txt, clone_ref_path, out_p, ref_text=clone_ref_text, speed_mult=effective_voice_speed)
+                else:
+                    await synthesize_mingala_voice(txt, voice_id, out_p, speed_mult=effective_voice_speed)
                 if out_p.exists() and out_p.stat().st_size > 100:
                     await trim_tts_silence(out_p)
                     info_a = await get_media_info(str(out_p))

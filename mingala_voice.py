@@ -248,9 +248,9 @@ _HAS_RUBBERBAND: Optional[bool] = None
 
 
 MINGALA_VOICE_MODELS.update({
-    "may_thu": {
-        "id": "may_thu",
-        "name": "✨ မေသူ (သဘာဝအသံ - Studio)",
+    "f5_may_thu": {
+        "id": "f5_may_thu",
+        "name": "✨ မေသူ (F5 Studio - သဘာဝအသံ)",
         "gender": "female",
         "engine": "f5",
         "base_voice": "f5:default",
@@ -261,9 +261,9 @@ MINGALA_VOICE_MODELS.update({
         "eq": "",
         "raw_passthrough": True,
     },
-    "ko_lin": {
-        "id": "ko_lin",
-        "name": "✨ ကိုလင်း (တည်ငြိမ်လေးနက် - Studio)",
+    "f5_ko_lin": {
+        "id": "f5_ko_lin",
+        "name": "✨ ကိုလင်း (F5 Studio - တည်ငြိမ်လေးနက်)",
         "gender": "male",
         "engine": "f5",
         "base_voice": "f5:ko_lin",
@@ -274,9 +274,9 @@ MINGALA_VOICE_MODELS.update({
         "eq": "",
         "raw_passthrough": True,
     },
-    "min_khant": {
-        "id": "min_khant",
-        "name": "✨ မင်းခန့် (သွက်လက်ကြည်လင် - Studio)",
+    "f5_min_khant": {
+        "id": "f5_min_khant",
+        "name": "✨ မင်းခန့် (F5 Studio - သွက်လက်ကြည်လင်)",
         "gender": "male",
         "engine": "f5",
         "base_voice": "f5:min_khant",
@@ -287,9 +287,9 @@ MINGALA_VOICE_MODELS.update({
         "eq": "",
         "raw_passthrough": True,
     },
-    "su_myat": {
-        "id": "su_myat",
-        "name": "✨ စုမြတ် (နူးညံ့သဘာဝ - Studio)",
+    "f5_su_myat": {
+        "id": "f5_su_myat",
+        "name": "✨ စုမြတ် (F5 Studio - နူးညံ့သဘာဝ)",
         "gender": "female",
         "engine": "f5",
         "base_voice": "f5:su_myat",
@@ -300,9 +300,9 @@ MINGALA_VOICE_MODELS.update({
         "eq": "",
         "raw_passthrough": True,
     },
-    "hnin_wai": {
-        "id": "hnin_wai",
-        "name": "✨ နှင်းဝေ (ကြည်လင်ပြတ်သား - Studio)",
+    "f5_hnin_wai": {
+        "id": "f5_hnin_wai",
+        "name": "✨ နှင်းဝေ (F5 Studio - ကြည်လင်ပြတ်သား)",
         "gender": "female",
         "engine": "f5",
         "base_voice": "f5:hnin_wai",
@@ -314,7 +314,11 @@ MINGALA_VOICE_MODELS.update({
         "raw_passthrough": True,
     },
 })
-
+LEGACY_VOICE_MAP.update({
+    "may_thu": "f5_may_thu",
+    "ko_lin": "f5_ko_lin",
+    "hnin_wai": "f5_hnin_wai",
+})
 
 def get_public_voice_list() -> List[Dict[str, str]]:
     """User UI တွင် ပြသရန် Voice Model (၁၄) မျိုး စာရင်း (Edge 2 + Nara Mini 12)"""
@@ -663,3 +667,67 @@ async def synthesize_1min_batch_studio_tts(
 
     await asyncio.gather(*(_run_one(it) for it in valid_items))
     return results
+
+async def synthesize_mingala_clone_voice(
+    text: str,
+    ref_audio_path: Path,
+    out_mp3: Path,
+    ref_text: str = "",
+    speed_mult: float = 1.0,
+) -> bool:
+    """F5 Node Pool 4 လုံးပေါ်မှာ Parallel + Auto-Failover ဖြင့် Voice Clone ထုတ်ပေးခြင်း"""
+    clean_text = (text or "").strip()
+    if not clean_text or not ref_audio_path.exists():
+        return False
+
+    audio_bytes = ref_audio_path.read_bytes()
+    tried: set = set()
+    tmp_wav = out_mp3.with_suffix(".clone.wav")
+    ok = False
+
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0), verify=False) as client:
+        while True:
+            node_url = await F5_NODE_POOL.acquire(tried)
+            if not node_url:
+                break
+            tried.add(node_url)
+            node_healthy = True
+            try:
+                for wake_try in range(1, 4):
+                    files = {"audio": (ref_audio_path.name, audio_bytes, "audio/wav")}
+                    form_data = {"text": clean_text}
+                    if ref_text and ref_text.strip():
+                        form_data["ref_text"] = ref_text.strip()
+                    resp = await client.post(f"{node_url}/clone", data=form_data, files=files)
+                    if resp.status_code == 200 and len(resp.content) > 500:
+                        tmp_wav.write_bytes(resp.content)
+                        ok = True
+                        break
+                    body_low = (resp.text or "").lower()
+                    if resp.status_code in (502, 503) and ("waking" in body_low or "retry-after" in [k.lower() for k in resp.headers.keys()]):
+                        await asyncio.sleep(5)
+                        continue
+                    node_healthy = False
+                    break
+                if ok:
+                    break
+            except Exception:
+                node_healthy = False
+            finally:
+                await F5_NODE_POOL.release(node_url, healthy=node_healthy, cooldown_sec=60.0)
+
+    if ok and tmp_wav.exists() and tmp_wav.stat().st_size > 500:
+        try:
+            spd = max(0.7, min(1.6, float(speed_mult or 1.0)))
+            cmd = ["ffmpeg", "-y", "-i", str(tmp_wav)]
+            if abs(spd - 1.0) > 0.01:
+                cmd += ["-filter:a", f"atempo={spd:.3f}"]
+            cmd += ["-c:a", "libmp3lame", "-b:a", "128k", str(out_mp3)]
+            await _run_ffmpeg(cmd)
+        finally:
+            tmp_wav.unlink(missing_ok=True)
+        return out_mp3.exists() and out_mp3.stat().st_size > 200
+
+    tmp_wav.unlink(missing_ok=True)
+    await synthesize_mingala_voice(clean_text, "f5_may_thu", out_mp3, speed_mult=speed_mult)
+    return out_mp3.exists() and out_mp3.stat().st_size > 200

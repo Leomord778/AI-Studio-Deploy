@@ -296,11 +296,11 @@
         const EDGE_VOICES = [
             { id: "my-MM-ThihaNeural", name: "🎙️ သီဟ (မူရင်းအသံ - Standard)", gender: "Male" },
             { id: "my-MM-NilarNeural", name: "🎙️ နီလာ (မူရင်းအသံ - Standard)", gender: "Female" },
-            { id: "may_thu", name: "✨ မေသူ (သဘာဝအသံ - Studio)", gender: "Female" },
-            { id: "ko_lin", name: "✨ ကိုလင်း (တည်ငြိမ်လေးနက် - Studio)", gender: "Male" },
-            { id: "min_khant", name: "✨ မင်းခန့် (သွက်လက်ကြည်လင် - Studio)", gender: "Male" },
-            { id: "su_myat", name: "✨ စုမြတ် (နူးညံ့သဘာဝ - Studio)", gender: "Female" },
-            { id: "hnin_wai", name: "✨ နှင်းဝေ (ကြည်လင်ပြတ်သား - Studio)", gender: "Female" },
+            { id: "f5_may_thu", name: "✨ မေသူ (F5 Studio - သဘာဝအသံ)", gender: "Female" },
+            { id: "f5_ko_lin", name: "✨ ကိုလင်း (F5 Studio - တည်ငြိမ်လေးနက်)", gender: "Male" },
+            { id: "f5_min_khant", name: "✨ မင်းခန့် (F5 Studio - သွက်လက်ကြည်လင်)", gender: "Male" },
+            { id: "f5_su_myat", name: "✨ စုမြတ် (F5 Studio - နူးညံ့သဘာဝ)", gender: "Female" },
+            { id: "f5_hnin_wai", name: "✨ နှင်းဝေ (F5 Studio - ကြည်လင်ပြတ်သား)", gender: "Female" },
             { id: "aung_thu", name: "🎙️ အောင်သူ (နွေးထွေးတည်ငြိမ် - Movie Recap)", gender: "Male" },
             { id: "mg_mg", name: "⚡ မောင်မောင် (သွက်လက်ကြည်လင် - TikTok/Viral)", gender: "Male" },
             { id: "kyaw_gyi", name: "🌑 ကျော်ကြီး (ဩဇာပြည့်ဝ - Mystery/Horror)", gender: "Male" },
@@ -1028,7 +1028,9 @@
             useEffect(() => {
                 if (recapEngine === 'edge') {
                     if (selectedLang.includes('မြန်မာ') || selectedLang.includes('Myanmar')) {
-                        setRecapVoice('my-MM-ThihaNeural');
+                        if (recapVoice.startsWith('en-') || recapVoice.startsWith('zh-') || recapVoice.startsWith('th-')) {
+                            setRecapVoice('f5_may_thu');
+                        }
                     } else if (selectedLang.includes('English (US)')) {
                         setRecapVoice('en-US-ChristopherNeural');
                     } else if (selectedLang.includes('English (UK)')) {
@@ -2881,8 +2883,20 @@ Format strictly as JSON ONLY:
                 setUploadPercent(0);
                 setProgressStage('Server Engine သို့ ချိတ်ဆက်နေပါသည်');
 
+                if (recapEngine === 'voice_clone' && !cloneAudioFile) {
+                    alert("🎙️ Voice Clone အသုံးပြုရန် Step 3 တွင် စံနမူနာ အသံဖိုင် ထည့်ပေးပါ။");
+                    setIsProcessing(false);
+                    return;
+                }
+                let cloneAudioB64 = '';
+                if (recapEngine === 'voice_clone' && cloneAudioFile) {
+                    setProgressStage('Voice Clone အသံဖိုင် ပြင်ဆင်နေပါသည်');
+                    cloneAudioB64 = await blobToBase64(cloneAudioFile);
+                }
                 const effectiveKeyMode = isPremiumUser ? videoKeyMode : 'own';
                 const payloadSettings = {
+                    clone_audio_base64: cloneAudioB64,
+                    clone_ref_text: cloneRefText || '', 
                     tool: currentView,
                     duration: videoDurationSec || 60,
                     key_mode: effectiveKeyMode,
@@ -2943,12 +2957,14 @@ Format strictly as JSON ONLY:
                             settings: payloadSettings
                         })
                     });
-                    const initData = await initRes.json();
-                    if (!initRes.ok) throw new Error(initData.detail || 'Upload စတင်၍ မရပါ');
+                    const initText = await initRes.text();
+                    let initData = {};
+                    try { initData = JSON.parse(initText); } catch (e) {}
+                    if (!initRes.ok) throw new Error(initData.detail || `Upload Error (HTTP ${initRes.status}): ${initText.slice(0, 120)}`);
                     const uploadId = initData.upload_id;
 
-                    // အဆင့် ၂: 20MB စီ ခွဲပြီး ၃ ပိုင်းပြိုင်တူ (Parallel 3x) တင်ခြင်း
-                    const CHUNK_SIZE = 20 * 1024 * 1024; // 20MB per chunk
+                    // အဆင့် ၂: 5MB စီ ခွဲပြီး ၃ ပိုင်းပြိုင်တူ (Parallel 3x) တင်ခြင်း
+                    const CHUNK_SIZE = 5 * 1024 * 1024; // 5MB per chunk
                     const CONCURRENCY = 3;               // တစ်ပြိုင်နက် ၃ ပိုင်း ပို့မည်
                     const totalSize = videoFile.size;
                     const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE));
@@ -3288,7 +3304,20 @@ Format strictly as JSON ONLY:
                 setPreviewingAudio(true);
                 try {
                     if (previewAudioObjRef.current) previewAudioObjRef.current.pause();
-                    if (recapEngine === 'edge') {
+                    if (recapEngine === 'voice_clone') {
+                        if (!cloneAudioFile) { alert("စံနမူနာ အသံဖိုင် အရင်တင်ပေးပါ"); setPreviewingAudio(false); return; }
+                        const fd = new FormData();
+                        fd.append("text", "မင်္ဂလာပါ။ ဒါကတော့ Voice Clone အသံနမူနာဖြစ်ပါတယ်။");
+                        fd.append("reference_audio", cloneAudioFile);
+                        if (cloneRefText && cloneRefText.trim()) fd.append("ref_text", cloneRefText.trim());
+                        const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd });
+                        if (!res.ok) { const e = await res.json().catch(()=>({})); throw new Error(e.detail || "Voice Clone Preview မအောင်မြင်ပါ"); }
+                        const wavBlob = await res.blob();
+                        const audio = new Audio(URL.createObjectURL(wavBlob));
+                        previewAudioObjRef.current = audio;
+                        audio.play();
+                        audio.onended = () => setPreviewingAudio(false);
+                    } else if (recapEngine === 'edge') {
                         const response = await apiFetch('/api/tts', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
@@ -4658,6 +4687,59 @@ Format strictly as JSON ONLY:
                                                 </div>
 
                                                 <div>
+                                                    <label className="text-xs font-bold text-[#F6DC93] block mb-2">🎛️ Voice Engine ရွေးချယ်ပါ</label>
+                                                    <div className="grid grid-cols-2 gap-2">
+                                                        <button type="button" onClick={() => setRecapEngine('edge')} className={`py-2.5 rounded-xl text-xs font-black ${recapEngine !== 'voice_clone' ? 'mingala-gold-btn' : 'bg-white/10 text-slate-300'}`}>
+                                                            🎙️ Studio Voices
+                                                        </button>
+                                                        <button type="button" onClick={() => setRecapEngine('voice_clone')} className={`py-2.5 rounded-xl text-xs font-black ${recapEngine === 'voice_clone' ? 'mingala-gold-btn' : 'bg-white/10 text-slate-300'}`}>
+                                                            🧬 Voice Clone
+                                                        </button>
+                                                    </div>
+                                                </div>
+
+                                                {recapEngine === 'voice_clone' ? (
+                                                    <div className="p-4 rounded-2xl bg-[#040818] border border-[#D9AD55]/40 space-y-3">
+                                                        <label className="text-xs font-bold text-[#F6DC93] block">🎙️ စံနမူနာ အသံဖိုင် (Reference Audio 10-15s)</label>
+                                                        <div className="flex flex-wrap gap-2 items-center">
+                                                            <input type="file" accept="audio/*" onChange={e => setCloneAudioFile(e.target.files[0])} className="text-xs flex-1 text-slate-200" />
+                                                            <button type="button" onClick={async () => {
+                                                                if (isRecording) {
+                                                                    window.mediaRecorderRef?.stop();
+                                                                    setIsRecording(false);
+                                                                } else {
+                                                                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                                                                    const mr = new MediaRecorder(stream);
+                                                                    const chunks = [];
+                                                                    mr.ondataavailable = e => chunks.push(e.data);
+                                                                    mr.onstop = () => {
+                                                                        const blob = new Blob(chunks, { type: 'audio/wav' });
+                                                                        setCloneAudioFile(new File([blob], 'mic_record.wav', { type: 'audio/wav' }));
+                                                                    };
+                                                                    mr.start();
+                                                                    window.mediaRecorderRef = mr;
+                                                                    setIsRecording(true);
+                                                                }
+                                                            }} className={`px-3 py-2 rounded-xl font-bold text-xs ${isRecording ? 'bg-red-500 text-white animate-pulse' : 'bg-white/10 text-[#F6DC93]'}`}>
+                                                                {isRecording ? '⏹ Stop' : '🎤 Record Mic'}
+                                                            </button>
+                                                        </div>
+                                                        {cloneAudioFile && <p className="text-[11px] text-emerald-400 font-bold">✓ အသုံးပြုမည့် အသံဖိုင်: {cloneAudioFile.name}</p>}
+                                                        <input
+                                                            type="text"
+                                                            value={cloneRefText}
+                                                            onChange={e => setCloneRefText(e.target.value)}
+                                                            placeholder="စံနမူနာအသံထဲက စာသား (Optional - ထည့်ရင် ပိုတူသည်)"
+                                                            className="w-full px-3 py-2.5 rounded-xl bg-white/5 border border-white/15 text-xs outline-none"
+                                                        />
+                                                        <button type="button" onClick={playVoicePreview} disabled={previewingAudio || !cloneAudioFile} className="w-full py-2.5 rounded-xl bg-sky-500/20 border border-sky-400/50 text-sky-300 font-bold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40">
+                                                            {previewingAudio ? <Loader2 className="w-4 h-4 animate-spin" /> : <Volume2 className="w-4 h-4" />}
+                                                            <span>Voice Clone နမူနာနားထောင်မည်</span>
+                                                        </button>
+                                                    </div>
+                                                ) : (
+                                                <>
+                                                <div>
                                                     <label className="text-xs font-bold text-[#F6DC93] block mb-2">👤 Voice Type (အသံအမျိုးအစား)</label>
                                                     <div className="grid grid-cols-3 gap-2">
                                                         {['All', 'Male', 'Female'].map(g => (
@@ -4705,6 +4787,9 @@ Format strictly as JSON ONLY:
                                                         </button>
                                                     </div>
                                                 </div>
+
+                                                </>
+                                                )}
 
                                                 <div>
                                                     <div className="flex justify-between text-xs font-bold mb-1"><span>Voice Speed</span><span className="text-[#F6DC93] font-mono">{voiceSpeed.toFixed(2)}x</span></div>
