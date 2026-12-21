@@ -182,9 +182,11 @@ async def trim_tts_silence(mp3_path: Path):
     tmp_out = mp3_path.with_suffix(".trim.mp3")
     try:
         af = (
-            "silenceremove=start_periods=1:start_duration=0.012:start_threshold=-38dB,"
+            "silenceremove=start_periods=1:start_duration=0.025:start_threshold=-46dB,"
+            "afade=t=in:d=0.015,"
             "areverse,"
-            "silenceremove=start_periods=1:start_duration=0.012:start_threshold=-38dB,"
+            "silenceremove=start_periods=1:start_duration=0.03:start_threshold=-46dB,"
+            "afade=t=in:d=0.025,"
             "areverse"
         )
         code, _, _ = await run_cmd([
@@ -739,6 +741,26 @@ def enforce_burmese_speaker_pronouns(text: str, speaker_gender: str, settings: D
     return t
 
 
+def _merge_choppy_utterances(utts: List[Dict[str, Any]], max_span: float = 6.0, max_gap: float = 0.45) -> List[Dict[str, Any]]:
+    if not utts:
+        return []
+    merged: List[Dict[str, Any]] = [dict(utts[0])]
+    for u in utts[1:]:
+        prev = merged[-1]
+        gap = float(u["start"]) - float(prev["end"])
+        span = float(u["end"]) - float(prev["start"])
+        same_gender = (prev.get("speaker_gender") == u.get("speaker_gender")) or ("unknown" in (prev.get("speaker_gender", "unknown"), u.get("speaker_gender", "unknown")))
+        prev_short = (float(prev["end"]) - float(prev["start"])) < 2.8
+        if same_gender and gap <= max_gap and span <= max_span and (prev_short or gap <= 0.25):
+            prev["end"] = u["end"]
+            prev["text"] = (prev["text"].rstrip() + " " + u["text"].lstrip()).strip()
+            if prev.get("speaker_gender") == "unknown":
+                prev["speaker_gender"] = u.get("speaker_gender", "unknown")
+        else:
+            merged.append(dict(u))
+    return merged
+
+
 def pack_block_into_render_chunks(
     utterances: List[Dict[str, Any]],
     block_start: float,
@@ -941,6 +963,7 @@ async def transcribe_video_5min_blocks_groq(
                     str(mp3_path), b_idx, num_blocks, b_start, b_end, unique_groq, clean_gemini
                 )
                 await detect_utterances_speaker_gender(mp3_path, utts, b_start)
+                utts = _merge_choppy_utterances(utts)
                 block_chunk_results[b_idx] = pack_block_into_render_chunks(
                     utts, b_start, b_end, target_chunk_sec=RENDER_CHUNK_TARGET_SEC
                 )
@@ -1220,6 +1243,11 @@ def _build_translation_prompts(
             "- Every line with [SPEAKER: FEMALE] is spoken by a WOMAN -> ALWAYS use ကျွန်မ / ကျွန်မရဲ့ or ငါ / ငါ့. NEVER write ကျွန်တော်.\n"
             "- If speaker gender is unknown, track character gender from dialogue/glossary; NEVER blindly guess ကျွန်မ — omit pronoun naturally or use ကျွန်တော်/ငါ.\n"
             "- NEVER translate 'Mr. Name' as 'Name ခင်ဗျား' — ALWAYS write 'မစ္စတာ + Name' (e.g., Mr. Chandler -> မစ္စတာချန်ဒလာ).\n"
+        )
+
+    if is_mm:
+        style_block += (
+            "- FLOWING PROSODY RULE: Write each Burmese sentence smoothly with natural phrasing — do NOT put spaces after every single word (only put spaces or ၊ at natural breathing pauses) so TTS speaks smoothly without choppy pauses.\n"
         )
 
     role_line = (

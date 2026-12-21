@@ -744,7 +744,7 @@ async def synthesize_mingala_clone_voice(
                 try:
                     for wake_try in range(1, 4):
                         files = {"audio": ("ref.wav", audio_bytes, "audio/wav")}
-                        form_data = {"text": clean_text, "steps": "16"}
+                        form_data = {"text": clean_text, "steps": "22", "speed": f"{max(0.85, min(1.30, float(speed_mult or 1.0))):.2f}"}
                         if ref_text and ref_text.strip():
                             form_data["ref_text"] = ref_text.strip()
                         resp = await client.post(f"{node_url}/clone", data=form_data, files=files)
@@ -780,11 +780,11 @@ async def synthesize_mingala_clone_voice(
 
     if ok and tmp_wav.exists() and tmp_wav.stat().st_size > 500:
         try:
-            spd = max(0.7, min(1.6, float(speed_mult or 1.0)))
-            cmd = ["ffmpeg", "-y", "-i", str(tmp_wav)]
-            if abs(spd - 1.0) > 0.01:
-                cmd += ["-filter:a", f"atempo={spd:.3f}"]
-            cmd += ["-c:a", "libmp3lame", "-b:a", "128k", str(out_mp3)]
+            cmd = [
+                "ffmpeg", "-y", "-i", str(tmp_wav),
+                "-af", "highpass=f=75,acompressor=threshold=-20dB:ratio=2:attack=15:release=120",
+                "-c:a", "libmp3lame", "-b:a", "128k", str(out_mp3),
+            ]
             await _run_ffmpeg(cmd)
         finally:
             tmp_wav.unlink(missing_ok=True)
