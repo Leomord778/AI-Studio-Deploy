@@ -2505,7 +2505,7 @@ async def process_mingala_server_job(
         worker_settings.setdefault("video_bufsize", WORKER_VIDEO_BUFSIZE)
         worker_settings.setdefault("audio_bitrate", MASTER_AUDIO_BITRATE)
 
-        tts_parallel_sem = asyncio.Semaphore(max(1, min(4, len(F5_NODE_POOL.get_urls()))) if clone_ref_path is not None else MAX_PARALLEL_TTS)
+        tts_parallel_sem = asyncio.Semaphore(max(1, min(12, len(F5_NODE_POOL.get_urls()))) if clone_ref_path is not None else MAX_PARALLEL_TTS)
         tts_paths_map: Dict[int, Path] = {}
         tts_durs_map: Dict[int, float] = {}
         tts_done_count = 0

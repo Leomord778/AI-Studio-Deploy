@@ -74,6 +74,7 @@ DEFAULT_F5_TTS_URLS: List[str] = [
     "https://8766-agq46hnnuknng2whikvzj5v5pa.instabox.tech",
     "https://8766-agrjewnbddx4dlezlcy7ysdwuy.instabox.tech",
     "https://8766-agrjezt42w6eg27j5jmba6vz3q.instabox.tech",
+    "https://8766-agrjnij3ml7d2cozsuq2ratrmi.instabox.tech",
 ]
 
 
