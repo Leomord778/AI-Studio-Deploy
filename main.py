@@ -199,6 +199,9 @@ def enforce_user_tier_settings(email: str, user: Optional[dict], settings: dict)
             )
         clean["key_mode"] = "own"
         # Premium Feature ၅ ခု သော့ခတ်ခြင်း
+        if str(clean.get("recap_engine") or "").strip().lower() == "voice_clone":
+            raise HTTPException(status_code=403, detail="🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။")
+        clean["clone_audio_base64"] = ""
         clean["preserve_original_audio"] = False
         clean["freeze_interval"] = 0
         clean["enable_hook"] = False
@@ -2102,8 +2105,15 @@ async def voice_clone_proxy(
     reference_audio: UploadFile = File(...),
     ref_text: str = Form(""),
     is_sample: str = Form("false"),
+    enhance: str = Form("true"),
 ):
     email = get_request_email(request)
+    vc_user = users_col.find_one({"email": email})
+    if not get_user_access_status(vc_user, email)["is_premium"]:
+        raise HTTPException(
+            status_code=403,
+            detail="🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။"
+        )
     enabled_setting = settings_col.find_one({"key": "voice_clone_enabled"})
     if enabled_setting and enabled_setting.get("value") == "false":
         raise HTTPException(status_code=403, detail="Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်")
@@ -2114,22 +2124,17 @@ async def voice_clone_proxy(
     except Exception:
         custom_urls = []
 
-    from mingala_voice import F5_NODE_POOL
-    candidate_urls = []
-    for u in list(custom_urls or []) + list(F5_NODE_POOL.get_urls()):
-        clean_u = str(u or "").strip().rstrip("/")
-        if clean_u and "your-ngrok-url" not in clean_u and clean_u not in candidate_urls:
-            candidate_urls.append(clean_u)
-
-    if not candidate_urls:
+    from mingala_voice import HOWARD_NODE_POOL, synthesize_howard_clone_wav
+    if not HOWARD_NODE_POOL.get_urls(extra_urls=custom_urls):
         raise HTTPException(status_code=503, detail="Voice Clone Engine ချိတ်ဆက်ထားခြင်း မရှိသေးပါ")
 
     tts_mode_setting = settings_col.find_one({"key": "voice_clone_tts_mode"})
     tts_mode = tts_mode_setting.get("value", "credits") if tts_mode_setting else "credits"
     cost = 0
     is_sample_req = str(is_sample).strip().lower() in ("1", "true", "yes")
+    enhance_flag = str(enhance).strip().lower() not in ("0", "false", "no")
     if is_sample_req:
-        text = text.strip()[:120]
+        text = text.strip()[:160]
     if tts_mode == "credits" and email != ADMIN_EMAIL and not is_sample_req:
         rate_setting = settings_col.find_one({"key": "voice_clone_tts_chars_per_credit"})
         chars_per_credit = int(rate_setting.get("value", "50")) if rate_setting else 50
@@ -2140,7 +2145,7 @@ async def voice_clone_proxy(
         users_col.update_one({"email": email}, {"$inc": {"credits": -cost}})
 
     audio_bytes = await reference_audio.read()
-    # Normalize any uploaded/mic audio (WebM/M4A/MP3) to real 24kHz Mono PCM WAV (max 12s)
+    # Trim uploaded/mic audio to max 14s 24kHz Mono WAV (Howard Port 8091 does FFmpeg Auto-Enhance)
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".raw") as f_in:
             f_in.write(audio_bytes)
@@ -2155,11 +2160,13 @@ async def voice_clone_proxy(
         if proc_vc.returncode == 0 and os.path.exists(wav_out_p) and os.path.getsize(wav_out_p) > 1000:
             audio_bytes = Path(wav_out_p).read_bytes()
         for _p in (raw_in_p, wav_out_p):
-            try: os.remove(_p)
-            except Exception: pass
+            try:
+                os.remove(_p)
+            except Exception:
+                pass
     except Exception:
         pass
-    last_error = ""
+
     if not (ref_text and ref_text.strip()):
         try:
             _gkeys = list(dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS))
@@ -2180,35 +2187,24 @@ async def voice_clone_proxy(
         except Exception:
             pass
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0), verify=False) as client_http:
-        for base_url in candidate_urls:
-            target_url = base_url + "/clone"
-            try:
-                for wake_try in range(3):
-                    files = {"audio": ("ref.wav", audio_bytes, "audio/wav")}
-                    form_data = {"text": text, "steps": "16"}
-                    if ref_text and ref_text.strip():
-                        form_data["ref_text"] = ref_text.strip()
-                    res = await client_http.post(target_url, data=form_data, files=files)
-                    if res.status_code == 200 and len(res.content) > 500:
-                        return Response(
-                            content=res.content,
-                            media_type="audio/wav",
-                            headers={"Accept-Ranges": "bytes", "Cache-Control": "no-store"},
-                        )
-                    body_low = (res.text or "").lower()
-                    if res.status_code in (502, 503) and ("waking" in body_low or "retry-after" in [k.lower() for k in res.headers.keys()]):
-                        await asyncio.sleep(5)
-                        continue
-                    last_error = f"Engine status {res.status_code}"
-                    break
-            except Exception as e:
-                last_error = type(e).__name__
-                continue
-
-    if cost > 0 and email != ADMIN_EMAIL:
-        users_col.update_one({"email": email}, {"$inc": {"credits": cost}})
-    raise HTTPException(status_code=502, detail=f"Voice Clone Engine ခေတ္တမအားသေးပါ ({last_error})")
+    try:
+        wav_bytes = await synthesize_howard_clone_wav(
+            text=text,
+            ref_audio_bytes=audio_bytes,
+            ref_text=ref_text,
+            enhance=enhance_flag,
+            custom_urls=custom_urls,
+            ref_filename=reference_audio.filename or "ref.wav",
+        )
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={"Accept-Ranges": "bytes", "Cache-Control": "no-store"},
+        )
+    except Exception as exc:
+        if cost > 0 and email != ADMIN_EMAIL:
+            users_col.update_one({"email": email}, {"$inc": {"credits": cost}})
+        raise HTTPException(status_code=502, detail=f"Voice Clone Engine ခေတ္တမအားသေးပါ ({str(exc)[:120]})")
 
 from mingala_voice import synthesize_mingala_voice, get_public_voice_list
 
@@ -3586,6 +3582,8 @@ async def create_mingala_job(
 
     cost, is_free, free_consumed = calculate_video_cost(email, dur_sec, is_voice_clone=is_clone, key_mode=key_mode)
     user = users_col.find_one({"email": email})
+    if is_clone and not get_user_access_status(user, email)["is_premium"]:
+        raise HTTPException(status_code=403, detail="🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။")
     deducted = 0
     if email != ADMIN_EMAIL and not is_free:
         if not user or user.get("credits", 0) < cost:

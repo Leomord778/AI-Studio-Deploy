@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 import httpx
 
-from mingala_voice import synthesize_mingala_voice, synthesize_mingala_clone_voice, resolve_voice_preset, F5_NODE_POOL
+from mingala_voice import synthesize_mingala_voice, synthesize_mingala_clone_voice, resolve_voice_preset, HOWARD_NODE_POOL
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -2489,7 +2489,7 @@ async def process_mingala_server_job(
                                             break
                         except Exception as _re:
                             print(f"[Voice Clone Auto ref_text Warn]: {_re}")
-                    asyncio.create_task(F5_NODE_POOL.wake_all())
+                    asyncio.create_task(HOWARD_NODE_POOL.wake_all())
                     print(f"[Voice Clone Ready] normalized 24kHz WAV ({norm_cp.stat().st_size} bytes) gender={clone_ref_gender}")
             except Exception as ce:
                 print(f"[Voice Clone Decode Err]: {ce}")
@@ -2505,7 +2505,7 @@ async def process_mingala_server_job(
         worker_settings.setdefault("video_bufsize", WORKER_VIDEO_BUFSIZE)
         worker_settings.setdefault("audio_bitrate", MASTER_AUDIO_BITRATE)
 
-        tts_parallel_sem = asyncio.Semaphore(max(1, min(12, len(F5_NODE_POOL.get_urls()))) if clone_ref_path is not None else MAX_PARALLEL_TTS)
+        tts_parallel_sem = asyncio.Semaphore(max(1, min(12, len(HOWARD_NODE_POOL.get_urls()))) if clone_ref_path is not None else MAX_PARALLEL_TTS)
         tts_paths_map: Dict[int, Path] = {}
         tts_durs_map: Dict[int, float] = {}
         tts_done_count = 0

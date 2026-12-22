@@ -296,11 +296,6 @@
         const EDGE_VOICES = [
             { id: "my-MM-ThihaNeural", name: "🎙️ သီဟ (မူရင်းအသံ - Standard)", gender: "Male" },
             { id: "my-MM-NilarNeural", name: "🎙️ နီလာ (မူရင်းအသံ - Standard)", gender: "Female" },
-            { id: "f5_may_thu", name: "✨ မေသူ (F5 Studio - သဘာဝအသံ)", gender: "Female" },
-            { id: "f5_ko_lin", name: "✨ ကိုလင်း (F5 Studio - တည်ငြိမ်လေးနက်)", gender: "Male" },
-            { id: "f5_min_khant", name: "✨ မင်းခန့် (F5 Studio - သွက်လက်ကြည်လင်)", gender: "Male" },
-            { id: "f5_su_myat", name: "✨ စုမြတ် (F5 Studio - နူးညံ့သဘာဝ)", gender: "Female" },
-            { id: "f5_hnin_wai", name: "✨ နှင်းဝေ (F5 Studio - ကြည်လင်ပြတ်သား)", gender: "Female" },
             { id: "aung_thu", name: "🎙️ အောင်သူ (နွေးထွေးတည်ငြိမ် - Movie Recap)", gender: "Male" },
             { id: "mg_mg", name: "⚡ မောင်မောင် (သွက်လက်ကြည်လင် - TikTok/Viral)", gender: "Male" },
             { id: "kyaw_gyi", name: "🌑 ကျော်ကြီး (ဩဇာပြည့်ဝ - Mystery/Horror)", gender: "Male" },
@@ -842,6 +837,7 @@
                     const fd = new FormData();
                     fd.append('text', txtToSpeak);
                     fd.append('reference_audio', targetFile);
+                    fd.append('enhance', 'true');
                     fd.append('is_sample', 'true');
                     if (refTxt) fd.append('ref_text', refTxt);
 
@@ -886,7 +882,7 @@
                     return;
                 }
                 try {
-                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: { noiseSuppression: true, echoCancellation: true, autoGainControl: true } });
                     cloneMicStreamRef.current = stream;
                     const mr = new MediaRecorder(stream);
                     const chunks = [];
@@ -1131,7 +1127,7 @@
                 if (recapEngine === 'edge') {
                     if (selectedLang.includes('မြန်မာ') || selectedLang.includes('Myanmar')) {
                         if (recapVoice.startsWith('en-') || recapVoice.startsWith('zh-') || recapVoice.startsWith('th-')) {
-                            setRecapVoice('f5_may_thu');
+                            setRecapVoice('aung_thu');
                         }
                     } else if (selectedLang.includes('English (US)')) {
                         setRecapVoice('en-US-ChristopherNeural');
@@ -1851,6 +1847,7 @@
                         const fd = new FormData();
                         fd.append("text", block.text);
                         fd.append("reference_audio", cloneAudioFile);
+                    fd.append('enhance', 'true');
                         if (cloneRefText && cloneRefText.trim()) fd.append("ref_text", cloneRefText.trim());
 
                         const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd });
@@ -3416,6 +3413,7 @@ Format strictly as JSON ONLY:
                         const fd = new FormData();
                         fd.append("text", "မင်္ဂလာပါ။ ဒါကတော့ Voice Clone အသံနမူနာဖြစ်ပါတယ်။");
                         fd.append("reference_audio", cloneAudioFile);
+                    fd.append('enhance', 'true');
                         if (cloneRefText && cloneRefText.trim()) fd.append("ref_text", cloneRefText.trim());
                         const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd });
                         if (!res.ok) { const e = await res.json().catch(()=>({})); throw new Error(e.detail || "Voice Clone Preview မအောင်မြင်ပါ"); }
@@ -4811,14 +4809,37 @@ Format strictly as JSON ONLY:
                                                         <button type="button" onClick={() => setRecapEngine('edge')} className={`py-2.5 rounded-xl text-xs font-black ${recapEngine !== 'voice_clone' ? 'mingala-gold-btn' : 'bg-white/10 text-slate-300'}`}>
                                                             🎙️ Studio Voices
                                                         </button>
-                                                        <button type="button" onClick={() => setRecapEngine('voice_clone')} className={`py-2.5 rounded-xl text-xs font-black ${recapEngine === 'voice_clone' ? 'mingala-gold-btn' : 'bg-white/10 text-slate-300'}`}>
-                                                            🧬 Voice Clone
+                                                        <button type="button" onClick={() => setRecapEngine('voice_clone')} className={`py-2.5 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 ${recapEngine === 'voice_clone' ? 'mingala-gold-btn' : 'bg-white/10 text-slate-300'}`}>
+                                                            <span>🧬 Voice Clone</span>{!isPremiumUser && <span className="text-[9px] px-1.5 py-0.5 rounded-full mingala-gold-btn font-black">🔒 PRO</span>}
                                                         </button>
                                                     </div>
                                                 </div>
 
                                                 {recapEngine === 'voice_clone' ? (
+                                                    !isPremiumUser ? (
+                                                        <div className="p-5 rounded-2xl bg-amber-500/10 border border-[#D9AD55]/45 space-y-3 text-xs">
+                                                            <div className="flex items-center justify-between gap-2">
+                                                                <span className="font-black text-[#F6DC93]">🔒 Howard AI Voice Clone + Auto-Enhance</span>
+                                                                <span className="text-[10px] px-2.5 py-0.5 rounded-full mingala-gold-btn font-black shrink-0">👑 PREMIUM ONLY</span>
+                                                            </div>
+                                                            <p className="text-slate-300 leading-relaxed">
+                                                                ကိုယ်ပိုင်အသံ (သို့) နှစ်သက်ရာအသံကို နောက်ခံဆူညံသံ Auto-Enhance ရှင်းပြီး Movie Recap Voice Clone ပြုလုပ်ရန် <b>Premium / Unlimited Plan</b> သို့ မြှင့်တင်ပါ။
+                                                            </p>
+                                                            <div className="flex gap-2">
+                                                                <button type="button" onClick={() => setRecapEngine('edge')} className="flex-1 py-2.5 rounded-xl bg-white/10 font-bold text-xs">
+                                                                    🎙️ Studio Voices သုံးမည်
+                                                                </button>
+                                                                <button type="button" onClick={() => setBuyModalOpen(true)} className="flex-1 py-2.5 rounded-xl mingala-gold-btn font-black text-xs">
+                                                                    👑 Upgrade to Premium
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                    ) : (
                                                     <div className="p-4 rounded-2xl bg-[#040818] border border-[#D9AD55]/40 space-y-3">
+                                                        <div className="flex items-center justify-between text-[10px] font-black">
+                                                            <span className="text-emerald-400">✨ Howard 0.6B • Auto-Enhance ON</span>
+                                                            <span className="px-2 py-0.5 rounded-full mingala-gold-btn">👑 PREMIUM</span>
+                                                        </div>
                                                         <label className="text-xs font-bold text-[#F6DC93] block">🎙️ စံနမူနာ အသံဖိုင် (8-12s ထည့်/သွင်းပြီးတာနဲ့ Sample Auto Clone ပေးမည်)</label>
                                                         <div className="p-2.5 rounded-xl bg-amber-500/10 border border-[#D9AD55]/35 space-y-1.5">
                                                             <div className="flex items-center justify-between gap-2">
@@ -4886,6 +4907,7 @@ Format strictly as JSON ONLY:
                                                             </div>
                                                         )}
                                                     </div>
+                                                    )
                                                 ) : (
                                                 <>
                                                 <div>
@@ -4949,7 +4971,7 @@ Format strictly as JSON ONLY:
 
                                                 <div className="flex gap-3">
                                                     <button type="button" onClick={() => setRecapStep(2)} className="flex-1 py-3.5 rounded-2xl bg-white/10 font-bold text-sm">&lt; Back</button>
-                                                    <button type="button" onClick={() => setRecapStep(4)} className="flex-1 py-3.5 rounded-2xl mingala-gold-btn font-black text-sm">Next &gt;</button>
+                                                    <button type="button" onClick={() => { if (recapEngine === 'voice_clone' && !isPremiumUser) { alert('🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။'); setBuyModalOpen(true); return; } setRecapStep(4); }} className="flex-1 py-3.5 rounded-2xl mingala-gold-btn font-black text-sm">Next &gt;</button>
                                                 </div>
                                             </div>
                                         )}
@@ -5526,13 +5548,34 @@ Format strictly as JSON ONLY:
                                                 <button type="button" onClick={() => { setTtsEngine('edge'); setTtsVoice('my-MM-ThihaNeural'); }} className={`flex-1 py-2 rounded-xl font-bold ${ttsEngine === 'edge' ? 'bg-rose-500 text-white' : neoPressedClass}`}>Standard Voice</button>
                                             <button type="button" onClick={() => { setTtsEngine('gemini'); setTtsVoice('Kore'); }} className={`flex-1 py-2 rounded-xl font-bold ${ttsEngine === 'gemini' ? 'bg-rose-500 text-white' : neoPressedClass}`}>AI Studio Voice</button>
                                                 {globalSettings.voice_clone_enabled !== 'false' && (
-                                                    <button type="button" onClick={() => setTtsEngine('voice_clone')} className={`flex-1 py-2 rounded-xl font-bold ${ttsEngine === 'voice_clone' ? 'bg-rose-500 text-white' : neoPressedClass}`}>🎙️ Voice Clone</button>
+                                                    <button type="button" onClick={() => setTtsEngine('voice_clone')} className={`flex-1 py-2 rounded-xl font-bold flex items-center justify-center gap-1 ${ttsEngine === 'voice_clone' ? 'bg-rose-500 text-white' : neoPressedClass}`}><span>🧬 Voice Clone</span>{!isPremiumUser && <span className="text-[9px] px-1.5 py-0.5 rounded-full mingala-gold-btn font-black">🔒 PRO</span>}</button>
                                                 )}
                                             </div>
                                             {ttsEngine !== 'voice_clone' ? (
                                                 <select value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} className={`w-full px-5 py-4 rounded-xl outline-none font-medium ${neoPressedClass}`}>{(ttsEngine === 'edge' ? EDGE_VOICES : GEMINI_VOICES).map(v => <option key={v.id} value={v.id}>{v.name || v.id} - ({v.gender})</option>)}</select>
+                                            ) : !isPremiumUser ? (
+                                                <div className="p-4 rounded-2xl bg-amber-500/10 border border-[#D9AD55]/45 space-y-3 text-xs">
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <span className="font-black text-[#F6DC93]">🔒 Howard AI Voice Clone + Auto-Enhance</span>
+                                                        <span className="text-[10px] px-2.5 py-0.5 rounded-full mingala-gold-btn font-black shrink-0">👑 PREMIUM ONLY</span>
+                                                    </div>
+                                                    <p className="opacity-85 leading-relaxed">
+                                                        ကိုယ်ပိုင်အသံ (သို့) နှစ်သက်ရာအသံကို နောက်ခံဆူညံသံ Auto-Enhance ရှင်းပြီး Text-to-Speech Voice Clone ထုတ်လုပ်နိုင်ရန် <b>Premium / Unlimited Plan</b> သို့ မြှင့်တင်ပါ။
+                                                    </p>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setBuyModalOpen(true)}
+                                                        className="w-full py-2.5 rounded-xl mingala-gold-btn font-black text-xs"
+                                                    >
+                                                        👑 Upgrade to Premium
+                                                    </button>
+                                                </div>
                                             ) : (
                                                 <div className={`p-4 rounded-2xl space-y-3 ${neoPressedClass}`}>
+                                                    <div className="flex items-center justify-between text-[10px] font-black">
+                                                        <span className="text-emerald-400">✨ Howard 0.6B • Auto-Enhance ON</span>
+                                                        <span className="px-2 py-0.5 rounded-full mingala-gold-btn">👑 PREMIUM</span>
+                                                    </div>
                                                     <label className="text-xs font-bold opacity-80 block">🎙️ စံနမူနာ အသံဖိုင် (8-12s ထည့်/သွင်းပြီးတာနဲ့ Sample Auto Clone ပေးမည်):</label>
                                                     <div className="flex flex-wrap gap-2 items-center">
                                                         <input type="file" accept="audio/*" onChange={e => handleCloneFileSelected(e.target.files?.[0])} className="text-xs flex-1" />
@@ -5632,10 +5675,12 @@ Format strictly as JSON ONLY:
                                                 const textToSpeak = ttsTextInput.trim();
 
                                                 if (ttsEngine === 'voice_clone') {
+                    if (!isPremiumUser) { alert('🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။'); setBuyModalOpen(true); setIsTtsGenerating(false); return; }
                                                     if (!cloneAudioFile) throw new Error("Voice Clone ပြုလုပ်ရန် စံနမူနာ အသံဖိုင် တင်ပေးပါ သို့မဟုတ် Mic ဖြင့် အသံသွင်းပါခင်ဗျာ");
                                                     const fd = new FormData();
                                                     fd.append("text", textToSpeak);
                                                     fd.append("reference_audio", cloneAudioFile);
+                    fd.append('enhance', 'true');
                         if (cloneRefText && cloneRefText.trim()) fd.append("ref_text", cloneRefText.trim());
 
                                                     const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd });

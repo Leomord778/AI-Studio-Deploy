@@ -1,26 +1,24 @@
 import asyncio
+import hashlib
 import os
+import random
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import edge_tts
 import httpx
-import random
-import re
 
-# Nara Mini v1 Server များ (Altare Env Var `NARA_TTS_URLS` တွင် ကော်မာခံ၍ ၂ လုံး/၃ လုံး ထည့်သုံးနိုင်သည်)
-# ဥပမာ: https://8765-server1.instabox.tech,https://8765-server2.instabox.tech
 DEFAULT_NARA_TTS_URLS: List[str] = [
     "https://8765-agraiuiwlmcyorqacc75m6wtha.instabox.tech",
-    # ဒုတိယ Nara Server URL ကို Altare Env Var `NARA_TTS_URLS` တွင် ကော်မာခံထည့်နိုင်သလို ဤနေရာတွင်လည်း ထည့်နိုင်သည်
 ]
 NARA_BASE_VOICES = ("shoon", "thazin", "ko-banyar", "htet-myat")
-MAX_CONCURRENT_PER_NARA_NODE = 3  # Server ၁ လုံးလျှင် ၃ ခုပြိုင် (၂ လုံးဖွင့်ထားလျှင် ၆ ခုပြိုင် ဖြစ်သွားမည်)
+MAX_CONCURRENT_PER_NARA_NODE = 3
 _EDGE_TTS_SEM: Optional[asyncio.Semaphore] = None
 
 
 class SmartNaraNodePool:
-    """Nara Mini Server များကို အားသည့်စက်အလိုက် မျှဝေသုံးပြီး ပိတ်/Error ဖြစ်နေသည့်စက်ကို အလိုအလျောက် ကျော်ပေးမည့် Pool"""
+    """Nara Mini Server များကို အားသည့်စက်အလိုက် မျှဝေသုံးပြီး Failover လုပ်ပေးမည့် Pool"""
 
     def __init__(self, max_per_node: int = MAX_CONCURRENT_PER_NARA_NODE):
         self._lock = asyncio.Lock()
@@ -69,28 +67,36 @@ class SmartNaraNodePool:
 
 NARA_NODE_POOL = SmartNaraNodePool()
 
-DEFAULT_F5_TTS_URLS: List[str] = [
-    "https://8766-agrjeeq2lk2lcpgjlr57fqsc6u.instabox.tech",
-    "https://8766-agq46hnnuknng2whikvzj5v5pa.instabox.tech",
-    "https://8766-agrjewnbddx4dlezlcy7ysdwuy.instabox.tech",
-    "https://8766-agrjezt42w6eg27j5jmba6vz3q.instabox.tech",
-    "https://8766-agrjnij3ml7d2cozsuq2ratrmi.instabox.tech",
+# Howard 0.6B + Auto-Enhance Voice Clone Server Pool
+# နောက်ထပ် Server ထပ်တိုးလိုပါက Env Var `HOWARD_VOICE_URLS` တွင် ကော်မာခံထည့်နိုင်သည်
+DEFAULT_HOWARD_VOICE_URLS: List[str] = [
+    "https://8091-agrjewnbddx4dlezlcy7ysdwuy.instabox.tech",
 ]
 
 
-class SmartF5NodePool(SmartNaraNodePool):
+class SmartHowardNodePool(SmartNaraNodePool):
+    """Howard 0.6B CPU Server များအတွက် max_per_node=1 Queue-Safe Load Balancer"""
+
     def __init__(self, max_per_node: int = 1):
         super().__init__(max_per_node=max_per_node)
 
-    def get_urls(self) -> List[str]:
-        raw = (os.getenv("F5_TTS_URLS") or os.getenv("F5_TTS_URL") or "").strip()
-        urls = [u.strip().rstrip("/") for u in raw.split(",") if u.strip()]
-        if not urls:
-            urls = [u.strip().rstrip("/") for u in DEFAULT_F5_TTS_URLS if u.strip()]
-        return list(dict.fromkeys(urls))
+    def get_urls(self, extra_urls: Optional[List[str]] = None) -> List[str]:
+        raw = (os.getenv("HOWARD_VOICE_URLS") or os.getenv("HOWARD_VOICE_URL") or "").strip()
+        env_urls = [u.strip().rstrip("/") for u in raw.split(",") if u.strip()]
+        merged: List[str] = []
+        for u in list(extra_urls or []) + env_urls + DEFAULT_HOWARD_VOICE_URLS:
+            clean = str(u or "").strip().rstrip("/")
+            if clean and "your-ngrok-url" not in clean and clean not in merged:
+                merged.append(clean)
+        return merged
 
-    async def acquire(self, exclude: set, wait_timeout: float = 240.0) -> Optional[str]:
-        urls = self.get_urls()
+    async def acquire(
+        self,
+        exclude: set,
+        wait_timeout: float = 240.0,
+        extra_urls: Optional[List[str]] = None,
+    ) -> Optional[str]:
+        urls = self.get_urls(extra_urls=extra_urls)
         if not urls:
             return None
 
@@ -123,7 +129,7 @@ class SmartF5NodePool(SmartNaraNodePool):
             async def _ping(u: str):
                 for _ in range(2):
                     try:
-                        r = await client.get(f"{u}/health")
+                        r = await client.get(f"{u}/api/voice/list")
                         if r.status_code == 200:
                             return
                     except Exception:
@@ -132,10 +138,10 @@ class SmartF5NodePool(SmartNaraNodePool):
             await asyncio.gather(*(_ping(u) for u in urls), return_exceptions=True)
 
 
-F5_NODE_POOL = SmartF5NodePool(max_per_node=1)
+HOWARD_NODE_POOL = SmartHowardNodePool(max_per_node=1)
+_HOWARD_REGISTERED: set = set()
+_HOWARD_REG_LOCKS: Dict[tuple, asyncio.Lock] = {}
 
-# မူရင်း သီဟ/နီလာ (၂) မျိုး + Nara Mini v1 Base (၄) မျိုးမှ
-# လူသားသဘာဝအတိုင်း Formant-Safe Pitch & Studio EQ Timbre ဖြင့် ပွားထားသော အသံမော်ဒယ် (၁၂) မျိုး
 MINGALA_VOICE_MODELS: Dict[str, Dict[str, Any]] = {
     "my-MM-ThihaNeural": {
         "id": "my-MM-ThihaNeural",
@@ -290,81 +296,7 @@ LEGACY_VOICE_MAP: Dict[str, str] = {
 _HAS_RUBBERBAND: Optional[bool] = None
 
 
-MINGALA_VOICE_MODELS.update({
-    "f5_may_thu": {
-        "id": "f5_may_thu",
-        "name": "✨ မေသူ (F5 Studio - သဘာဝအသံ)",
-        "gender": "female",
-        "engine": "f5",
-        "base_voice": "f5:default",
-        "f5_voice": "default",
-        "fallback_neural": "my-MM-NilarNeural",
-        "semitones": 0.0,
-        "tempo": 1.0,
-        "eq": "",
-        "raw_passthrough": True,
-    },
-    "f5_ko_lin": {
-        "id": "f5_ko_lin",
-        "name": "✨ ကိုလင်း (F5 Studio - တည်ငြိမ်လေးနက်)",
-        "gender": "male",
-        "engine": "f5",
-        "base_voice": "f5:ko_lin",
-        "f5_voice": "ko_lin",
-        "fallback_neural": "my-MM-ThihaNeural",
-        "semitones": 0.0,
-        "tempo": 1.0,
-        "eq": "",
-        "raw_passthrough": True,
-    },
-    "f5_min_khant": {
-        "id": "f5_min_khant",
-        "name": "✨ မင်းခန့် (F5 Studio - သွက်လက်ကြည်လင်)",
-        "gender": "male",
-        "engine": "f5",
-        "base_voice": "f5:min_khant",
-        "f5_voice": "min_khant",
-        "fallback_neural": "my-MM-ThihaNeural",
-        "semitones": 0.0,
-        "tempo": 1.0,
-        "eq": "",
-        "raw_passthrough": True,
-    },
-    "f5_su_myat": {
-        "id": "f5_su_myat",
-        "name": "✨ စုမြတ် (F5 Studio - နူးညံ့သဘာဝ)",
-        "gender": "female",
-        "engine": "f5",
-        "base_voice": "f5:su_myat",
-        "f5_voice": "su_myat",
-        "fallback_neural": "my-MM-NilarNeural",
-        "semitones": 0.0,
-        "tempo": 1.0,
-        "eq": "",
-        "raw_passthrough": True,
-    },
-    "f5_hnin_wai": {
-        "id": "f5_hnin_wai",
-        "name": "✨ နှင်းဝေ (F5 Studio - ကြည်လင်ပြတ်သား)",
-        "gender": "female",
-        "engine": "f5",
-        "base_voice": "f5:hnin_wai",
-        "f5_voice": "hnin_wai",
-        "fallback_neural": "my-MM-NilarNeural",
-        "semitones": 0.0,
-        "tempo": 1.0,
-        "eq": "",
-        "raw_passthrough": True,
-    },
-})
-LEGACY_VOICE_MAP.update({
-    "may_thu": "f5_may_thu",
-    "ko_lin": "f5_ko_lin",
-    "hnin_wai": "f5_hnin_wai",
-})
-
 def get_public_voice_list() -> List[Dict[str, str]]:
-    """User UI တွင် ပြသရန် Voice Model (၁၄) မျိုး စာရင်း (Edge 2 + Nara Mini 12)"""
     return [
         {"id": v["id"], "name": v["name"], "gender": v["gender"]}
         for v in MINGALA_VOICE_MODELS.values()
@@ -413,7 +345,6 @@ async def _check_rubberband() -> bool:
 
 
 async def _call_nara_mini_remote_api(text: str, base_voice: str, out_wav: Path) -> bool:
-    """Nara Mini Server Pool မှ အားနေသည့် Server ကို ရွေးခေါ်ပြီး Auto-Wake စောင့်နှိုး / Failover လုပ်ပေးခြင်း"""
     tried: set = set()
     timeout_cfg = httpx.Timeout(60.0, connect=20.0)
 
@@ -443,7 +374,6 @@ async def _call_nara_mini_remote_api(text: str, base_voice: str, out_wav: Path) 
                         return False
 
                     body_low = (resp.text or "").lower()
-                    # Auto-paused စက် ပြန်နိုးနေဆဲ (waking up) ဖြစ်ပါက Retry-After စောင့်ပြီး ထပ်ခေါ်မည်
                     if resp.status_code == 503 and "waking up" in body_low and wake_try < 3:
                         wait_s = float(resp.headers.get("retry-after", "4") or 4)
                         wait_s = max(2.0, min(12.0, wait_s))
@@ -451,69 +381,14 @@ async def _call_nara_mini_remote_api(text: str, base_voice: str, out_wav: Path) 
                         await asyncio.sleep(wait_s)
                         continue
 
-                    # Manual pause (offline) သို့မဟုတ် Cooldown (409) ဆိုလျှင် ကျန် Server ဆီ ချက်ချင်းလွှဲမည်
-                    print(f"[Nara Mini Node Unavailable HTTP {resp.status_code}] node={node_tag} -> ကျန် Server ဆီ လွှဲမည်")
+                    print(f"[Nara Mini Node Unavailable HTTP {resp.status_code}] node={node_tag}")
                     node_healthy = False
                     break
             except Exception as exc:
-                print(f"[Nara Mini Node Err] node={node_tag} ({type(exc).__name__}) -> ကျန် Server ဆီ လွှဲမည်")
+                print(f"[Nara Mini Node Err] node={node_tag} ({type(exc).__name__})")
                 node_healthy = False
             finally:
                 await NARA_NODE_POOL.release(node_url, healthy=node_healthy, cooldown_sec=60.0)
-
-
-async def _call_f5_tts_remote_api(
-    text: str, f5_voice: str, out_wav: Path, speed: float = 1.0, nfe_step: int = 20
-) -> bool:
-    """F5-Myanmar-TTS Server Pool မှ အသံထုတ်ယူခြင်း"""
-    tried: set = set()
-    timeout_cfg = httpx.Timeout(120.0, connect=20.0)
-
-    async with httpx.AsyncClient(timeout=timeout_cfg, verify=False) as client:
-        while True:
-            node_url = await F5_NODE_POOL.acquire(tried)
-            if not node_url:
-                return False
-            tried.add(node_url)
-            node_tag = node_url.replace("https://", "").replace("http://", "").split(".")[0]
-            node_healthy = True
-            try:
-                for wake_try in range(1, 4):
-                    resp = await client.post(
-                        f"{node_url}/tts",
-                        json={
-                            "text": text,
-                            "voice": f5_voice or "default",
-                            "speed": float(speed),
-                            "steps": int(nfe_step),
-                            "nfe_step": int(nfe_step),
-                        },
-                    )
-                    if resp.status_code == 200 and len(resp.content) > 500:
-                        out_wav.write_bytes(resp.content)
-                        print(f"[F5-TTS OK] node={node_tag} voice={f5_voice} bytes={len(resp.content)}")
-                        return True
-                    if resp.status_code == 500:
-                        print(f"[F5-TTS Err 500] node={node_tag}: {resp.text[:120]}")
-                        return False
-                    body_low = (resp.text or "").lower()
-                    if resp.status_code in (502, 503) and ("waking" in body_low or "retry-after" in [k.lower() for k in resp.headers.keys()]):
-                        try:
-                            wait_s = float(resp.headers.get("Retry-After", "5"))
-                        except Exception:
-                            wait_s = 5.0
-                        wait_s = max(2.0, min(15.0, wait_s))
-                        print(f"[F5-TTS Waking Up] node={node_tag} ({wake_try}/3) -> {wait_s:.0f}s စောင့်မည်")
-                        await asyncio.sleep(wait_s)
-                        continue
-                    print(f"[F5-TTS Node Unavailable HTTP {resp.status_code}] node={node_tag}")
-                    node_healthy = False
-                    break
-            except Exception as exc:
-                print(f"[F5-TTS Node Err] node={node_tag} ({type(exc).__name__})")
-                node_healthy = False
-            finally:
-                await F5_NODE_POOL.release(node_url, healthy=node_healthy, cooldown_sec=60.0)
 
 
 async def _synthesize_base_audio(
@@ -522,16 +397,7 @@ async def _synthesize_base_audio(
     raw_out_path: Path,
     direct_speed: float = 1.0,
 ) -> Path:
-    """Base Voice (Nara Mini Server Pool သို့မဟုတ် Edge Neural) မှ အခြေခံအသံ ထုတ်ယူခြင်း"""
     base_voice = preset.get("base_voice", "")
-
-    if preset.get("engine") == "f5" or str(base_voice).startswith("f5:"):
-        f5_voice = preset.get("f5_voice") or str(base_voice).split(":", 1)[-1] or "default"
-        wav_path = raw_out_path.with_suffix(".wav")
-        ok = await _call_f5_tts_remote_api(text, f5_voice, wav_path)
-        if ok and wav_path.exists() and wav_path.stat().st_size > 500:
-            return wav_path
-        print(f"[F5-TTS Fallback -> Edge] voice={preset.get('id')} text={text[:40]}...")
 
     if base_voice in NARA_BASE_VOICES and not preset.get("raw_passthrough"):
         wav_path = raw_out_path.with_suffix(".wav")
@@ -542,7 +408,7 @@ async def _synthesize_base_audio(
 
     global _EDGE_TTS_SEM
     if _EDGE_TTS_SEM is None:
-        _EDGE_TTS_SEM = asyncio.Semaphore(2)  # တစ်ပြိုင်နက် ၂ ခုပဲခေါ်မည် (1006 Rate Limit ကာကွယ်ရန်)
+        _EDGE_TTS_SEM = asyncio.Semaphore(2)
 
     neural_voice = preset.get("fallback_neural", "my-MM-ThihaNeural")
     if preset.get("raw_passthrough"):
@@ -551,7 +417,6 @@ async def _synthesize_base_audio(
     else:
         rate_str = "+0%"
 
-    # Edge TTS မဖတ်နိုင်သော XML / Control စာလုံးများ ရှင်းထုတ်ခြင်း
     clean_text = re.sub(r"[<>&\x00-\x1f]+", " ", str(text or "")).strip()
     clean_text = re.sub(r"\s+", " ", clean_text)
     if not clean_text or not re.search(r"[\w\u1000-\u109F]", clean_text):
@@ -561,7 +426,6 @@ async def _synthesize_base_audio(
         ])
         return raw_out_path
 
-    alt_voice = "my-MM-NilarNeural" if "Thiha" in neural_voice else "my-MM-ThihaNeural"
     attempts = [
         (neural_voice, rate_str),
         (neural_voice, rate_str),
@@ -595,7 +459,6 @@ async def apply_human_voice_sculpting(
     preset: Dict[str, Any],
     user_speed: float = 1.0,
 ):
-    """Formant-Preserved Pitch + Voice Color EQ + Broadcast Compressor ဖြင့် အသံ ၁၂ မျိုး ပုံဖော်ခြင်း"""
     semitones = float(preset.get("semitones", 0.0))
     base_tempo = float(preset.get("tempo", 1.0))
     total_tempo = max(0.75, min(1.65, base_tempo * float(user_speed or 1.0)))
@@ -647,7 +510,6 @@ async def synthesize_mingala_voice(
     out_mp3: Path,
     speed_mult: float = 1.0,
 ):
-    """Nara Mini v1 (၁၂) မျိုး နှင့် Edge Neural (သီဟ/နီလာ) ဖြင့် အသံဖိုင်ထုတ်ပေးခြင်း"""
     clean_text = (text or "").strip()
     if not clean_text:
         return
@@ -685,18 +547,12 @@ async def synthesize_1min_batch_studio_tts(
     chunks_dir: Path,
     speed_mult: float = 1.0,
 ) -> Dict[int, Path]:
-    """F5 Node Pool အရေအတွက်အတိုင်း ပြိုင်တူမျှခိုင်းပြီး Auto-Failover ဖြင့် အသံထုတ်ပေးခြင်း"""
     valid_items = [it for it in batch_items if (it.get("translated_text") or "").strip()]
     if not valid_items:
         return {}
 
     chunks_dir.mkdir(parents=True, exist_ok=True)
-    preset = resolve_voice_preset(voice_id)
-    is_f5 = bool(preset.get("engine") == "f5" or str(preset.get("base_voice", "")).startswith("f5:"))
-
-    node_urls = F5_NODE_POOL.get_urls() if is_f5 else []
-    worker_cap = max(2, min(12, len(node_urls) * 2)) if is_f5 else 3
-    sem = asyncio.Semaphore(worker_cap)
+    sem = asyncio.Semaphore(3)
     results: Dict[int, Path] = {}
 
     async def _run_one(item: Dict[str, Any]):
@@ -711,32 +567,63 @@ async def synthesize_1min_batch_studio_tts(
     await asyncio.gather(*(_run_one(it) for it in valid_items))
     return results
 
-async def synthesize_mingala_clone_voice(
+
+async def _ensure_howard_voice_registered(
+    client: httpx.AsyncClient,
+    node_url: str,
+    voice_name: str,
+    ref_audio_bytes: bytes,
+    ref_text: str,
+    enhance: bool = True,
+    ref_filename: str = "ref.wav",
+    force: bool = False,
+) -> None:
+    cache_key = (node_url, voice_name)
+    if not force and cache_key in _HOWARD_REGISTERED:
+        return
+    lock = _HOWARD_REG_LOCKS.setdefault(cache_key, asyncio.Lock())
+    async with lock:
+        if not force and cache_key in _HOWARD_REGISTERED:
+            return
+        files = {"file": (ref_filename or "ref.wav", ref_audio_bytes, "audio/wav")}
+        form_data = {
+            "name": voice_name,
+            "ref_text": (ref_text or "").strip(),
+            "enhance": "true" if enhance else "false",
+        }
+        resp = await client.post(f"{node_url}/api/voice/clone", data=form_data, files=files)
+        if resp.status_code != 200:
+            raise RuntimeError(f"register HTTP {resp.status_code}: {(resp.text or '')[:180]}")
+        _HOWARD_REGISTERED.add(cache_key)
+        print(f"[Howard Voice Registered] voice={voice_name} enhance={enhance} node={node_url}")
+
+
+async def synthesize_howard_clone_wav(
     text: str,
-    ref_audio_path: Path,
-    out_mp3: Path,
+    ref_audio_bytes: bytes,
     ref_text: str = "",
-    speed_mult: float = 1.0,
-    fallback_gender: str = "male",
-) -> bool:
-    """F5 Node Pool 4 လုံးပေါ်မှာ Queue-Safe Voice Clone (Fail ဖြစ်ပါက Edge TTS တိတ်တဆိတ်မပြောင်းဘဲ Error ပြမည်)"""
+    enhance: bool = True,
+    custom_urls: Optional[List[str]] = None,
+    ref_filename: str = "ref.wav",
+) -> bytes:
+    """Howard 0.6B + Auto-Enhance (Port 8091) မှ Voice Clone WAV ထုတ်ယူခြင်း (Voice Cache ပါဝင်သည်)"""
     clean_text = (text or "").strip()
-    if not clean_text or not ref_audio_path.exists():
-        raise RuntimeError("VOICE_CLONE_FAIL: reference audio missing")
+    if not clean_text or not ref_audio_bytes:
+        raise RuntimeError("VOICE_CLONE_FAIL: text or reference audio missing")
 
-    audio_bytes = ref_audio_path.read_bytes()
-    tmp_wav = out_mp3.with_suffix(".clone.wav")
-    ok = False
-    last_err = "no healthy F5 nodes"
+    h = hashlib.sha256()
+    h.update(ref_audio_bytes)
+    h.update(b"|")
+    h.update((ref_text or "").strip().encode("utf-8"))
+    h.update(b"|1" if enhance else b"|0")
+    voice_name = f"vc_{h.hexdigest()[:12]}"
 
-    async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=25.0), verify=False) as client:
+    last_err = "no healthy Howard nodes"
+    async with httpx.AsyncClient(timeout=httpx.Timeout(240.0, connect=25.0), verify=False) as client:
         for _round in range(2):
             tried: set = set()
             while True:
-                try:
-                    node_url = await F5_NODE_POOL.acquire(tried, wait_timeout=240.0)
-                except TypeError:
-                    node_url = await F5_NODE_POOL.acquire(tried)
+                node_url = await HOWARD_NODE_POOL.acquire(tried, wait_timeout=240.0, extra_urls=custom_urls)
                 if not node_url:
                     break
                 tried.add(node_url)
@@ -744,53 +631,101 @@ async def synthesize_mingala_clone_voice(
                 node_healthy = True
                 try:
                     for wake_try in range(1, 4):
-                        files = {"audio": ("ref.wav", audio_bytes, "audio/wav")}
-                        form_data = {"text": clean_text, "steps": "22", "speed": f"{max(0.85, min(1.30, float(speed_mult or 1.0))):.2f}"}
-                        if ref_text and ref_text.strip():
-                            form_data["ref_text"] = ref_text.strip()
-                        resp = await client.post(f"{node_url}/clone", data=form_data, files=files)
+                        await _ensure_howard_voice_registered(
+                            client, node_url, voice_name, ref_audio_bytes, ref_text,
+                            enhance=enhance, ref_filename=ref_filename, force=False,
+                        )
+                        resp = await client.post(
+                            f"{node_url}/api/tts",
+                            json={
+                                "text": clean_text,
+                                "voice": voice_name,
+                                "max_chars": 160,
+                                "pause_sec": 0.15,
+                            },
+                        )
                         if resp.status_code == 200 and len(resp.content) > 500:
-                            tmp_wav.write_bytes(resp.content)
-                            print(f"[F5-Clone OK] node={node_tag} bytes={len(resp.content)}")
-                            ok = True
+                            print(f"[Howard-Clone OK] node={node_tag} voice={voice_name} bytes={len(resp.content)}")
+                            return resp.content
+
+                        # Server Restart ကြောင့် Voice ပျောက်နေလျှင် ၁ ခါပြန် Register လုပ်ပြီး Retry မည်
+                        if resp.status_code in (400, 404, 500):
+                            _HOWARD_REGISTERED.discard((node_url, voice_name))
+                            await _ensure_howard_voice_registered(
+                                client, node_url, voice_name, ref_audio_bytes, ref_text,
+                                enhance=enhance, ref_filename=ref_filename, force=True,
+                            )
+                            resp2 = await client.post(
+                                f"{node_url}/api/tts",
+                                json={
+                                    "text": clean_text,
+                                    "voice": voice_name,
+                                    "max_chars": 160,
+                                    "pause_sec": 0.15,
+                                },
+                            )
+                            if resp2.status_code == 200 and len(resp2.content) > 500:
+                                return resp2.content
+                            last_err = f"{node_tag} HTTP {resp2.status_code}: {(resp2.text or '')[:180]}"
                             break
-                        body_txt = (resp.text or "")[:200]
+
                         if resp.status_code in (502, 503, 504) and wake_try < 3:
                             await asyncio.sleep(5.0)
                             continue
-                        last_err = f"{node_tag} HTTP {resp.status_code}: {body_txt}"
-                        print(f"[F5-Clone Err] {last_err}")
-                        # 400/422/500 ဆိုရင် Server မပျက်တာမို့ တခြား F5 တွေကို Cooldown မပိတ်ဘဲ ရပ်မည်
-                        if resp.status_code in (400, 422):
-                            raise RuntimeError(f"VOICE_CLONE_FAIL: {last_err}")
+
+                        last_err = f"{node_tag} HTTP {resp.status_code}: {(resp.text or '')[:180]}"
                         node_healthy = False
                         break
-                    if ok:
-                        break
-                except RuntimeError:
-                    raise
                 except Exception as exc:
-                    last_err = f"{node_tag} {type(exc).__name__}: {str(exc)[:100]}"
-                    print(f"[F5-Clone NetErr] {last_err}")
+                    last_err = f"{node_tag} {type(exc).__name__}: {str(exc)[:120]}"
+                    print(f"[Howard-Clone Err] {last_err}")
                     node_healthy = False
                 finally:
-                    await F5_NODE_POOL.release(node_url, healthy=node_healthy, cooldown_sec=10.0)
-            if ok:
-                break
+                    await HOWARD_NODE_POOL.release(node_url, healthy=node_healthy, cooldown_sec=10.0)
             await asyncio.sleep(2.0)
 
-    if ok and tmp_wav.exists() and tmp_wav.stat().st_size > 500:
-        try:
-            cmd = [
-                "ffmpeg", "-y", "-i", str(tmp_wav),
-                "-af", "highpass=f=75,acompressor=threshold=-20dB:ratio=2:attack=15:release=120",
-                "-c:a", "libmp3lame", "-b:a", "128k", str(out_mp3),
-            ]
-            await _run_ffmpeg(cmd)
-        finally:
-            tmp_wav.unlink(missing_ok=True)
-        if out_mp3.exists() and out_mp3.stat().st_size > 200:
-            return True
-
-    tmp_wav.unlink(missing_ok=True)
     raise RuntimeError(f"VOICE_CLONE_FAIL: {last_err}")
+
+
+async def synthesize_mingala_clone_voice(
+    text: str,
+    ref_audio_path: Path,
+    out_mp3: Path,
+    ref_text: str = "",
+    speed_mult: float = 1.0,
+    fallback_gender: str = "male",
+    enhance: bool = True,
+) -> bool:
+    """Mingala Recap Engine အတွက် Howard 0.6B + Auto-Enhance Voice Clone -> MP3"""
+    clean_text = (text or "").strip()
+    if not clean_text or not ref_audio_path.exists():
+        raise RuntimeError("VOICE_CLONE_FAIL: reference audio missing")
+
+    audio_bytes = ref_audio_path.read_bytes()
+    wav_bytes = await synthesize_howard_clone_wav(
+        clean_text,
+        audio_bytes,
+        ref_text=ref_text,
+        enhance=enhance,
+        ref_filename=ref_audio_path.name,
+    )
+
+    tmp_wav = out_mp3.with_suffix(".clone.wav")
+    try:
+        tmp_wav.write_bytes(wav_bytes)
+        spd = max(0.80, min(1.40, float(speed_mult or 1.0)))
+        af_parts = ["highpass=f=75", "acompressor=threshold=-20dB:ratio=2:attack=15:release=120"]
+        if abs(spd - 1.0) > 0.01:
+            af_parts.insert(0, f"atempo={spd:.3f}")
+        cmd = [
+            "ffmpeg", "-y", "-i", str(tmp_wav),
+            "-af", ",".join(af_parts),
+            "-c:a", "libmp3lame", "-b:a", "128k", str(out_mp3),
+        ]
+        await _run_ffmpeg(cmd)
+    finally:
+        tmp_wav.unlink(missing_ok=True)
+
+    if out_mp3.exists() and out_mp3.stat().st_size > 200:
+        return True
+    raise RuntimeError("VOICE_CLONE_FAIL: failed to encode mp3")
