@@ -3649,7 +3649,6 @@ Format strictly as JSON ONLY:
             pixeldrain_api_keys: globalSettings.pixeldrain_api_keys,
             admin_payment_accounts: globalSettings.admin_payment_accounts,
             voice_clone_enabled: globalSettings.voice_clone_enabled,
-            voice_clone_colab_urls: globalSettings.voice_clone_colab_urls,
             voice_clone_recap_rate_per_min: globalSettings.voice_clone_recap_rate_per_min,
             voice_clone_tts_mode: globalSettings.voice_clone_tts_mode,
             voice_clone_tts_chars_per_credit: globalSettings.voice_clone_tts_chars_per_credit,
@@ -4810,13 +4809,26 @@ Format strictly as JSON ONLY:
                                                             🎙️ Studio Voices
                                                         </button>
                                                         <button type="button" onClick={() => setRecapEngine('voice_clone')} className={`py-2.5 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 ${recapEngine === 'voice_clone' ? 'mingala-gold-btn' : 'bg-white/10 text-slate-300'}`}>
-                                                            <span>🧬 Voice Clone</span>{!isPremiumUser && <span className="text-[9px] px-1.5 py-0.5 rounded-full mingala-gold-btn font-black">🔒 PRO</span>}
+                                                            <span>🧬 Voice Clone</span>{globalSettings.voice_clone_enabled === 'false' ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-red-500 text-white font-black">⛔ ပိတ်ထား</span> : !isPremiumUser ? <span className="text-[9px] px-1.5 py-0.5 rounded-full mingala-gold-btn font-black">🔒 PRO</span> : null}
                                                         </button>
                                                     </div>
                                                 </div>
 
                                                 {recapEngine === 'voice_clone' ? (
-                                                    !isPremiumUser ? (
+                                                    globalSettings.voice_clone_enabled === 'false' ? (
+                                                        <div className="p-5 rounded-2xl bg-red-500/10 border border-red-500/40 space-y-3 text-xs">
+                                                            <div className="flex items-center justify-between gap-2">
+                                                                <span className="font-black text-red-400">⛔ Voice Clone ခေတ္တပိတ်ထားပါသည်</span>
+                                                                <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-red-500/20 text-red-300 font-black shrink-0">ADMIN OFF</span>
+                                                            </div>
+                                                            <p className="text-slate-300 leading-relaxed">
+                                                                Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်။ Studio Voices ကို ပြောင်းလဲအသုံးပြုနိုင်ပါသည်။
+                                                            </p>
+                                                            <button type="button" onClick={() => setRecapEngine('edge')} className="w-full py-2.5 rounded-xl bg-white/10 font-bold text-xs">
+                                                                🎙️ Studio Voices သုံးမည်
+                                                            </button>
+                                                        </div>
+                                                    ) : !isPremiumUser ? (
                                                         <div className="p-5 rounded-2xl bg-amber-500/10 border border-[#D9AD55]/45 space-y-3 text-xs">
                                                             <div className="flex items-center justify-between gap-2">
                                                                 <span className="font-black text-[#F6DC93]">🔒 Howard AI Voice Clone + Auto-Enhance</span>
@@ -4971,7 +4983,7 @@ Format strictly as JSON ONLY:
 
                                                 <div className="flex gap-3">
                                                     <button type="button" onClick={() => setRecapStep(2)} className="flex-1 py-3.5 rounded-2xl bg-white/10 font-bold text-sm">&lt; Back</button>
-                                                    <button type="button" onClick={() => { if (recapEngine === 'voice_clone' && !isPremiumUser) { alert('🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။'); setBuyModalOpen(true); return; } setRecapStep(4); }} className="flex-1 py-3.5 rounded-2xl mingala-gold-btn font-black text-sm">Next &gt;</button>
+                                                    <button type="button" onClick={() => { if (recapEngine === 'voice_clone' && globalSettings.voice_clone_enabled === 'false') { alert('⛔ Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်'); return; } if (recapEngine === 'voice_clone' && globalSettings.voice_clone_enabled === 'false') { alert('⛔ Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်'); return; } if (recapEngine === 'voice_clone' && !isPremiumUser) { alert('🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။'); setBuyModalOpen(true); return; } setRecapStep(4); }} className="flex-1 py-3.5 rounded-2xl mingala-gold-btn font-black text-sm">Next &gt;</button>
                                                 </div>
                                             </div>
                                         )}
@@ -5548,11 +5560,21 @@ Format strictly as JSON ONLY:
                                                 <button type="button" onClick={() => { setTtsEngine('edge'); setTtsVoice('my-MM-ThihaNeural'); }} className={`flex-1 py-2 rounded-xl font-bold ${ttsEngine === 'edge' ? 'bg-rose-500 text-white' : neoPressedClass}`}>Standard Voice</button>
                                             <button type="button" onClick={() => { setTtsEngine('gemini'); setTtsVoice('Kore'); }} className={`flex-1 py-2 rounded-xl font-bold ${ttsEngine === 'gemini' ? 'bg-rose-500 text-white' : neoPressedClass}`}>AI Studio Voice</button>
                                                 {globalSettings.voice_clone_enabled !== 'false' && (
-                                                    <button type="button" onClick={() => setTtsEngine('voice_clone')} className={`flex-1 py-2 rounded-xl font-bold flex items-center justify-center gap-1 ${ttsEngine === 'voice_clone' ? 'bg-rose-500 text-white' : neoPressedClass}`}><span>🧬 Voice Clone</span>{!isPremiumUser && <span className="text-[9px] px-1.5 py-0.5 rounded-full mingala-gold-btn font-black">🔒 PRO</span>}</button>
+                                                    <button type="button" onClick={() => setTtsEngine('voice_clone')} className={`flex-1 py-2 rounded-xl font-bold flex items-center justify-center gap-1 ${ttsEngine === 'voice_clone' ? 'bg-rose-500 text-white' : neoPressedClass}`}><span>🧬 Voice Clone</span>{globalSettings.voice_clone_enabled === 'false' ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-red-500 text-white font-black">⛔ ပိတ်ထား</span> : !isPremiumUser ? <span className="text-[9px] px-1.5 py-0.5 rounded-full mingala-gold-btn font-black">🔒 PRO</span> : null}</button>
                                                 )}
                                             </div>
                                             {ttsEngine !== 'voice_clone' ? (
                                                 <select value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} className={`w-full px-5 py-4 rounded-xl outline-none font-medium ${neoPressedClass}`}>{(ttsEngine === 'edge' ? EDGE_VOICES : GEMINI_VOICES).map(v => <option key={v.id} value={v.id}>{v.name || v.id} - ({v.gender})</option>)}</select>
+                                            ) : globalSettings.voice_clone_enabled === 'false' ? (
+                                                <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/40 space-y-2.5 text-xs">
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <span className="font-black text-red-400">⛔ Voice Clone ခေတ္တပိတ်ထားပါသည်</span>
+                                                        <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-red-500/20 text-red-300 font-black shrink-0">ADMIN OFF</span>
+                                                    </div>
+                                                    <p className="opacity-85 leading-relaxed">
+                                                        Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်။ Standard Voice သို့မဟုတ် AI Studio Voice ကို အသုံးပြုနိုင်ပါသည်။
+                                                    </p>
+                                                </div>
                                             ) : !isPremiumUser ? (
                                                 <div className="p-4 rounded-2xl bg-amber-500/10 border border-[#D9AD55]/45 space-y-3 text-xs">
                                                     <div className="flex items-center justify-between gap-2">
@@ -5675,7 +5697,7 @@ Format strictly as JSON ONLY:
                                                 const textToSpeak = ttsTextInput.trim();
 
                                                 if (ttsEngine === 'voice_clone') {
-                    if (!isPremiumUser) { alert('🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။'); setBuyModalOpen(true); setIsTtsGenerating(false); return; }
+                    if (globalSettings.voice_clone_enabled === 'false') { alert('⛔ Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်'); setIsTtsGenerating(false); return; } if (globalSettings.voice_clone_enabled === 'false') { alert('⛔ Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်'); setIsTtsGenerating(false); return; } if (!isPremiumUser) { alert('🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။'); setBuyModalOpen(true); setIsTtsGenerating(false); return; }
                                                     if (!cloneAudioFile) throw new Error("Voice Clone ပြုလုပ်ရန် စံနမူနာ အသံဖိုင် တင်ပေးပါ သို့မဟုတ် Mic ဖြင့် အသံသွင်းပါခင်ဗျာ");
                                                     const fd = new FormData();
                                                     fd.append("text", textToSpeak);
@@ -6911,33 +6933,7 @@ Format strictly as JSON ONLY:
 
                                                 {globalSettings.voice_clone_enabled !== 'false' && (
                                                     <div className="space-y-3 pt-2 border-t border-current/10">
-                                                        <div>
-                                                            <div className="flex justify-between items-center mb-1">
-                                                                <label className="text-xs font-bold opacity-80">Extra Voice Clone Server URLs (Optional):</label>
-                                                                <button type="button" onClick={() => {
-                                                                    const cur = JSON.parse(globalSettings.voice_clone_colab_urls || '[]');
-                                                                    setGlobalSettings({ ...globalSettings, voice_clone_colab_urls: JSON.stringify([...cur, '']) });
-                                                                }} className="px-2.5 py-1 bg-rose-500 text-white rounded-lg text-[10px] font-bold">+ Add Server URL</button>
-                                                            </div>
-                                                            {(() => {
-                                                                const urls = JSON.parse(globalSettings.voice_clone_colab_urls || '[""]');
-                                                                return urls.map((u, uIdx) => (
-                                                                    <div key={uIdx} className="flex gap-2 mb-2">
-                                                                        <input type="url" placeholder="https://xxxx.ngrok-free.app" value={u} onChange={e => {
-                                                                            const copy = [...urls];
-                                                                            copy[uIdx] = e.target.value.trim();
-                                                                            setGlobalSettings({ ...globalSettings, voice_clone_colab_urls: JSON.stringify(copy) });
-                                                                        }} className={`flex-1 p-2.5 rounded-xl outline-none font-mono text-xs ${neoClass}`} />
-                                                                        {urls.length > 1 && (
-                                                                            <button type="button" onClick={() => {
-                                                                                const copy = urls.filter((_, i) => i !== uIdx);
-                                                                                setGlobalSettings({ ...globalSettings, voice_clone_colab_urls: JSON.stringify(copy) });
-                                                                            }} className="p-2 text-red-500"><Trash2 className="w-4 h-4"/></button>
-                                                                        )}
-                                                                    </div>
-                                                                ));
-                                                            })()}
-                                                        </div>
+                                                        
 
                                                         <div className="grid grid-cols-2 gap-3 text-xs">
                                                             <div>

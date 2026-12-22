@@ -189,6 +189,10 @@ def enforce_user_tier_settings(email: str, user: Optional[dict], settings: dict)
         raw_user_keys = [raw_user_keys]
     valid_user_keys = [str(k).strip() for k in raw_user_keys if isinstance(k, str) and str(k).strip()]
     clean["user_gemini_keys"] = valid_user_keys
+    if str(clean.get("recap_engine") or "").strip().lower() == "voice_clone":
+        _vc_en = settings_col.find_one({"key": "voice_clone_enabled"})
+        if _vc_en and str(_vc_en.get("value", "true")).strip().lower() == "false":
+            raise HTTPException(status_code=403, detail="Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်")
 
     if not access["is_premium"]:
         # ရိုးရိုး User — ကိုယ်ပိုင် Gemini API Key ဖြင့်သာ ဘာသာပြန်ခွင့်ပြုပြီး Admin Server Key မထိစေရ
@@ -2108,24 +2112,18 @@ async def voice_clone_proxy(
     enhance: str = Form("true"),
 ):
     email = get_request_email(request)
-    vc_user = users_col.find_one({"email": email})
-    if not get_user_access_status(vc_user, email)["is_premium"]:
-        raise HTTPException(
-            status_code=403,
-            detail="🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။"
-        )
+    # ၁။ Admin မှ ပိတ်ထား/ဖွင့်ထား အရင်စစ်မည်
     enabled_setting = settings_col.find_one({"key": "voice_clone_enabled"})
-    if enabled_setting and enabled_setting.get("value") == "false":
+    if enabled_setting and str(enabled_setting.get("value", "true")).strip().lower() == "false":
         raise HTTPException(status_code=403, detail="Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်")
 
-    urls_setting = settings_col.find_one({"key": "voice_clone_colab_urls"})
-    try:
-        custom_urls = json.loads(urls_setting.get("value", "[]")) if urls_setting else []
-    except Exception:
-        custom_urls = []
+    # ၂။ ဖွင့်ထားလျှင် Premium / Unlimited / Admin ဟုတ်မဟုတ် စစ်မည်
+    vc_user = users_col.find_one({"email": email})
+    if not get_user_access_status(vc_user, email)["is_premium"]:
+        raise HTTPException(status_code=403, detail="🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။")
 
     from mingala_voice import HOWARD_NODE_POOL, synthesize_howard_clone_wav
-    if not HOWARD_NODE_POOL.get_urls(extra_urls=custom_urls):
+    if not HOWARD_NODE_POOL.get_urls():
         raise HTTPException(status_code=503, detail="Voice Clone Engine ချိတ်ဆက်ထားခြင်း မရှိသေးပါ")
 
     tts_mode_setting = settings_col.find_one({"key": "voice_clone_tts_mode"})
@@ -2145,7 +2143,6 @@ async def voice_clone_proxy(
         users_col.update_one({"email": email}, {"$inc": {"credits": -cost}})
 
     audio_bytes = await reference_audio.read()
-    # Trim uploaded/mic audio to max 14s 24kHz Mono WAV (Howard Port 8091 does FFmpeg Auto-Enhance)
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".raw") as f_in:
             f_in.write(audio_bytes)
@@ -2193,7 +2190,7 @@ async def voice_clone_proxy(
             ref_audio_bytes=audio_bytes,
             ref_text=ref_text,
             enhance=enhance_flag,
-            custom_urls=custom_urls,
+            custom_urls=None,
             ref_filename=reference_audio.filename or "ref.wav",
         )
         return Response(

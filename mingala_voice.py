@@ -362,7 +362,7 @@ async def _call_nara_mini_remote_api(text: str, base_voice: str, out_wav: Path) 
 
             node_healthy = True
             try:
-                for wake_try in range(1, 4):
+                for wake_try in range(1, 3):
                     resp = await client.post(
                         f"{node_url}/tts",
                         json={"text": text, "voice": base_voice},
@@ -623,8 +623,8 @@ async def synthesize_howard_clone_wav(
     voice_name = f"vc_{h.hexdigest()[:12]}"
 
     last_err = "no healthy Howard nodes"
-    async with httpx.AsyncClient(timeout=httpx.Timeout(240.0, connect=25.0), verify=False) as client:
-        for _round in range(2):
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0), verify=False) as client:
+        for _round in range(1):
             tried: set = set()
             while True:
                 node_url = await HOWARD_NODE_POOL.acquire(tried, wait_timeout=240.0, extra_urls=custom_urls)
@@ -634,7 +634,7 @@ async def synthesize_howard_clone_wav(
                 node_tag = node_url.replace("https://", "").replace("http://", "").split(".")[0]
                 node_healthy = True
                 try:
-                    for wake_try in range(1, 4):
+                    for wake_try in range(1, 3):
                         await _ensure_howard_voice_registered(
                             client, node_url, voice_name, ref_audio_bytes, ref_text,
                             enhance=enhance, ref_filename=ref_filename, force=False,
