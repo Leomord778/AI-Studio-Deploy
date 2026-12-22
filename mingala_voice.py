@@ -71,6 +71,10 @@ NARA_NODE_POOL = SmartNaraNodePool()
 # နောက်ထပ် Server ထပ်တိုးလိုပါက Env Var `HOWARD_VOICE_URLS` တွင် ကော်မာခံထည့်နိုင်သည်
 DEFAULT_HOWARD_VOICE_URLS: List[str] = [
     "https://8091-agrjewnbddx4dlezlcy7ysdwuy.instabox.tech",
+    "https://8091-agrjeeq2lk2lcpgjlr57fqsc6u.instabox.tech",
+    "https://8091-agq46hnnuknng2whikvzj5v5pa.instabox.tech",
+    "https://8091-agrjezt42w6eg27j5jmba6vz3q.instabox.tech",
+    "https://8091-agrjnij3ml7d2cozsuq2ratrmi.instabox.tech",
 ]
 
 
