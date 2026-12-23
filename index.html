@@ -7423,7 +7423,7 @@ Format strictly as JSON ONLY:
 
                         {adminEditCreditModal && (
                             <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-[99999]">
-                                <div className={`w-full max-w-sm p-6 rounded-3xl space-y-4 ${neoClass}`}>
+                                <div className={`w-full max-w-sm p-6 rounded-3xl max-h-[90vh] overflow-y-auto space-y-4 ${neoClass}`}>
                                     <div className="flex justify-between items-center border-b border-current/10 pb-2">
                                         <h3 className="font-bold text-sm text-amber-500">Credit ပြင်ဆင်သတ်မှတ်ရန်</h3>
                                         <button onClick={() => setAdminEditCreditModal(null)}><XIcon className="w-5 h-5"/></button>
@@ -7454,6 +7454,7 @@ Format strictly as JSON ONLY:
                                         } catch(e){ alert(e.message); }
                                     }} className="w-full py-3 bg-purple-600 text-white font-bold rounded-xl shadow-lg">
                                         Save Changes (သိမ်းဆည်းမည်)
+                                    </button>
                                         <div className="pt-3 border-t border-current/10 space-y-2">
                                         <p className="text-[11px] font-bold text-amber-400">👑 Unlimited Plan တိုက်ရိုက်ပေးရန် / ပိတ်ရန်:</p>
                                         <div className="grid grid-cols-5 gap-1.5 text-[10px] font-black">
@@ -7485,7 +7486,6 @@ Format strictly as JSON ONLY:
                                             ))}
                                         </div>
                                     </div>
-                                    </button>
                                 </div>
                             </div>
                         )}
