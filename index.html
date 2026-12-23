@@ -837,7 +837,7 @@
                     const fd = new FormData();
                     fd.append('text', txtToSpeak);
                     fd.append('reference_audio', targetFile);
-                    fd.append('enhance', 'true');
+                    fd.append('enhance', 'false');
                     fd.append('is_sample', 'true');
                     if (refTxt) fd.append('ref_text', refTxt);
 
@@ -1847,7 +1847,7 @@
                         const fd = new FormData();
                         fd.append("text", block.text);
                         fd.append("reference_audio", cloneAudioFile);
-                    fd.append('enhance', 'true');
+                    fd.append('enhance', 'false');
                         if (cloneRefText && cloneRefText.trim()) fd.append("ref_text", cloneRefText.trim());
 
                         const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd });
@@ -3413,7 +3413,7 @@ Format strictly as JSON ONLY:
                         const fd = new FormData();
                         fd.append("text", "မင်္ဂလာပါ။ ဒါကတော့ Voice Clone အသံနမူနာဖြစ်ပါတယ်။");
                         fd.append("reference_audio", cloneAudioFile);
-                    fd.append('enhance', 'true');
+                    fd.append('enhance', 'false');
                         if (cloneRefText && cloneRefText.trim()) fd.append("ref_text", cloneRefText.trim());
                         const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd });
                         if (!res.ok) { const e = await res.json().catch(()=>({})); throw new Error(e.detail || "Voice Clone Preview မအောင်မြင်ပါ"); }
@@ -5702,7 +5702,7 @@ Format strictly as JSON ONLY:
                                                     const fd = new FormData();
                                                     fd.append("text", textToSpeak);
                                                     fd.append("reference_audio", cloneAudioFile);
-                    fd.append('enhance', 'true');
+                    fd.append('enhance', 'false');
                         if (cloneRefText && cloneRefText.trim()) fd.append("ref_text", cloneRefText.trim());
 
                                                     const res = await apiFetch('/api/voice-clone/tts', { method: 'POST', body: fd });

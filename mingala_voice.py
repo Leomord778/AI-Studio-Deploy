@@ -578,7 +578,7 @@ async def _ensure_howard_voice_registered(
     voice_name: str,
     ref_audio_bytes: bytes,
     ref_text: str,
-    enhance: bool = True,
+    enhance: bool = False,
     ref_filename: str = "ref.wav",
     force: bool = False,
 ) -> None:
@@ -606,7 +606,7 @@ async def synthesize_howard_clone_wav(
     text: str,
     ref_audio_bytes: bytes,
     ref_text: str = "",
-    enhance: bool = True,
+    enhance: bool = False,
     custom_urls: Optional[List[str]] = None,
     ref_filename: str = "ref.wav",
 ) -> bytes:
@@ -698,7 +698,7 @@ async def synthesize_mingala_clone_voice(
     ref_text: str = "",
     speed_mult: float = 1.0,
     fallback_gender: str = "male",
-    enhance: bool = True,
+    enhance: bool = False,
 ) -> bool:
     """Mingala Recap Engine အတွက် Howard 0.6B + Auto-Enhance Voice Clone -> MP3"""
     clean_text = (text or "").strip()

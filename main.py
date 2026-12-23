@@ -2109,7 +2109,7 @@ async def voice_clone_proxy(
     reference_audio: UploadFile = File(...),
     ref_text: str = Form(""),
     is_sample: str = Form("false"),
-    enhance: str = Form("true"),
+    enhance: str = Form("false"),
 ):
     email = get_request_email(request)
     # ၁။ Admin မှ ပိတ်ထား/ဖွင့်ထား အရင်စစ်မည်
@@ -2130,7 +2130,7 @@ async def voice_clone_proxy(
     tts_mode = tts_mode_setting.get("value", "credits") if tts_mode_setting else "credits"
     cost = 0
     is_sample_req = str(is_sample).strip().lower() in ("1", "true", "yes")
-    enhance_flag = str(enhance).strip().lower() not in ("0", "false", "no")
+    enhance_flag = str(enhance).strip().lower() in ("1", "true", "yes")
     if is_sample_req:
         text = text.strip()[:160]
     if tts_mode == "credits" and email != ADMIN_EMAIL and not is_sample_req:
