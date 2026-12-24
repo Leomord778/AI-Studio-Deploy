@@ -2200,7 +2200,7 @@ async def edge_tts_api(request: Request, background_tasks: BackgroundTasks):
             raise HTTPException(status_code=400, detail="Invalid JSON body")
 
         text = data.get("text", "").strip()
-        voice = data.get("voice", "aung_thu")
+        voice = data.get("voice", "my-MM-ThihaNeural")
         rate = str(data.get("rate", "+0%"))
 
         if not text:

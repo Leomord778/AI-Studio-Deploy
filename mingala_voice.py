@@ -326,7 +326,7 @@ def resolve_voice_preset(voice_id: str) -> Dict[str, Any]:
             "eq": "",
             "raw_passthrough": True,
         }
-    return MINGALA_VOICE_MODELS["aung_thu"]
+    return MINGALA_VOICE_MODELS["my-MM-ThihaNeural"]
 
 
 async def _run_ffmpeg(cmd: List[str]) -> tuple[int, str, str]:

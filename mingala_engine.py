@@ -2423,7 +2423,7 @@ async def process_mingala_server_job(
             "stage_text": "MINGALA Server ဖြင့် ဘာသာပြန်နှင့် အသံထုတ်လုပ်နေပါသည်...",
         })
 
-        voice_id = settings.get("recap_voice", "aung_thu")
+        voice_id = settings.get("recap_voice", "my-MM-ThihaNeural")
         user_voice_speed = float(settings.get("voice_speed", 1.0))
         effective_voice_speed = max(0.75, min(1.55, round(user_voice_speed * NORMAL_VOICE_SPEED_MULT, 3)))
         ratio_map = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (720, 720), "4:5": (720, 900)}

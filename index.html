@@ -899,7 +899,7 @@
                     alert('Mic အသုံးပြုခွင့် (Permission) ဖွင့်ပေးပါ: ' + (err?.message || ''));
                 }
             };
-            const [recapVoice, setRecapVoice] = useState('aung_thu');
+            const [recapVoice, setRecapVoice] = useState('my-MM-ThihaNeural');
             const [voiceSpeed, setVoiceSpeed] = useState(1.0); 
             const [freezeInterval, setFreezeInterval] = useState(0); 
             const [zoomDuration, setZoomDuration] = useState(2);
@@ -1121,7 +1121,7 @@
                 if (recapEngine === 'edge') {
                     if (selectedLang.includes('မြန်မာ') || selectedLang.includes('Myanmar')) {
                         if (recapVoice.startsWith('en-') || recapVoice.startsWith('zh-') || recapVoice.startsWith('th-')) {
-                            setRecapVoice('aung_thu');
+                            setRecapVoice('my-MM-ThihaNeural');
                         }
                     } else if (selectedLang.includes('English (US)')) {
                         setRecapVoice('en-US-ChristopherNeural');
