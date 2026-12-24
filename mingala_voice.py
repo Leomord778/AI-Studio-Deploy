@@ -158,6 +158,21 @@ MINGALA_VOICE_MODELS: Dict[str, Dict[str, Any]] = {
         "eq": "",
         "raw_passthrough": True,
     },
+    "thiha_recap": {
+        "id": "thiha_recap",
+        "name": "သီဟ Pro (Movie Recap Studio)",
+        "gender": "male",
+        "base_voice": "my-MM-ThihaNeural",
+        "fallback_neural": "my-MM-ThihaNeural",
+        "edge_only": True,
+        "edge_rate": "+12%",
+        "edge_pitch": "-2Hz",
+        "trim_silence": True,
+        "semitones": 0.0,
+        "tempo": 1.0,
+        "eq": "highpass=f=85,equalizer=f=180:t=q:w=1.2:g=2.5,equalizer=f=3200:t=q:w=1.5:g=2.0",
+        "raw_passthrough": False,
+    },
     "my-MM-NilarNeural": {
         "id": "my-MM-NilarNeural",
         "name": "နီလာ (မူရင်းအသံ - Standard Female)",
@@ -419,7 +434,8 @@ async def _synthesize_base_audio(
         rate_pct = int(round((max(0.7, min(1.6, float(direct_speed or 1.0))) - 1.0) * 100))
         rate_str = f"{'+' if rate_pct >= 0 else ''}{rate_pct}%"
     else:
-        rate_str = "+0%"
+        rate_str = str(preset.get("edge_rate", "+0%"))
+    pitch_str = str(preset.get("edge_pitch", "+0Hz"))
 
     clean_text = re.sub(r"[<>&\x00-\x1f]+", " ", str(text or "")).strip()
     clean_text = re.sub(r"\s+", " ", clean_text)
@@ -445,7 +461,7 @@ async def _synthesize_base_audio(
                     await asyncio.sleep(min(5.0, 1.0 * (idx_try + 1)) + random.uniform(0.2, 0.7))
                 else:
                     await asyncio.sleep(random.uniform(0.10, 0.25))
-                comm = edge_tts.Communicate(clean_text, v_name, rate=v_rate, pitch="+0Hz")
+                comm = edge_tts.Communicate(clean_text, v_name, rate=v_rate, pitch=pitch_str)
                 await asyncio.wait_for(comm.save(str(raw_out_path)), timeout=35.0)
             if raw_out_path.exists() and raw_out_path.stat().st_size > 200:
                 return raw_out_path
@@ -471,6 +487,8 @@ async def apply_human_voice_sculpting(
 
     has_rb = await _check_rubberband()
     filters = ["aresample=24000"]
+    if preset.get("trim_silence"):
+        filters.append("silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB:stop_periods=-1:stop_duration=0.14:stop_threshold=-45dB")
 
     if abs(semitones) > 0.05:
         if has_rb:
