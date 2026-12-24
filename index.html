@@ -829,11 +829,6 @@
                 try {
                     const txtToSpeak = ((sampleTxtOverride !== null ? sampleTxtOverride : cloneSampleText) || 'မင်္ဂလာပါခင်ဗျာ၊ ဒါကတော့ Voice Clone နမူနာအသံ ဖြစ်ပါတယ်။').trim();
                     const refTxt = (refTxtOverride !== null ? refTxtOverride : cloneRefText || '').trim();
-                    if (!refTxt) {
-                        setCloneSampleError('⚠️ အသံကြည်လင်စေရန် မူရင်းအသံထဲမှာ ပြောထားတဲ့ မြန်မာစာသားအပြည့်အစုံ အရင်ထည့်ပြီး "🔄 ပြန်စမ်း" ကို နှိပ်ပါ');
-                        setCloneSampleLoading(false);
-                        return;
-                    }
                     const fd = new FormData();
                     fd.append('text', txtToSpeak);
                     fd.append('reference_audio', targetFile);
@@ -887,8 +882,7 @@
                     const mr = new MediaRecorder(stream);
                     const chunks = [];
                     mr.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
-                    const activeScript = (cloneRefText && cloneRefText.trim()) ? cloneRefText.trim() : 'မင်္ဂလာပါခင်ဗျာ။ ဒီနေ့တော့ စိတ်ဝင်စားစရာ ဇာတ်လမ်းလေးတစ်ပုဒ်ကို အားလုံးအတွက် တင်ဆက်ပေးသွားပါမယ်။';
-                    if (!cloneRefText || !cloneRefText.trim()) setCloneRefText(activeScript);
+                    const activeScript = (cloneRefText && cloneRefText.trim()) ? cloneRefText.trim() : '';
                     mr.onstop = () => {
                         try { stream.getTracks().forEach(t => t.stop()); } catch (e) {}
                         cloneMicStreamRef.current = null;

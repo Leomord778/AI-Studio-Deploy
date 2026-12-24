@@ -2164,25 +2164,7 @@ async def voice_clone_proxy(
     except Exception:
         pass
 
-    if not (ref_text and ref_text.strip()):
-        try:
-            _gkeys = list(dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS))
-            if _gkeys:
-                async with httpx.AsyncClient(timeout=20.0) as _gc:
-                    for _gk in _gkeys[:3]:
-                        _gr = await _gc.post(
-                            "https://api.groq.com/openai/v1/audio/transcriptions",
-                            headers={"Authorization": f"Bearer {_gk.strip()}"},
-                            files={"file": ("ref.wav", audio_bytes, "audio/wav")},
-                            data={"model": "whisper-large-v3-turbo"},
-                        )
-                        if _gr.status_code == 200:
-                            _rt = (_gr.json().get("text") or "").strip()
-                            if _rt:
-                                ref_text = _rt
-                                break
-        except Exception:
-            pass
+    ref_text = (ref_text or "").strip()
 
     try:
         wav_bytes = await synthesize_howard_clone_wav(
