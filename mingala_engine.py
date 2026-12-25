@@ -763,7 +763,6 @@ async def _detect_gender_via_neural_nodes(
     finally:
         tmp_mp3.unlink(missing_ok=True)
 
-    # Compute fast 4kHz F0 in parallel/locally for shouting-male cross-check
     pcm_4k = b""
     try:
         pcm_4k = await _extract_bandpass_4k_pcm(audio_path)
@@ -791,14 +790,19 @@ async def _detect_gender_via_neural_nodes(
                         _GENDER_NODE_OK_CACHE.insert(0, base_url)
 
                     def _refine_all():
-                        confs = []
-                        borderline_logs = []
-                        for idx, (u, r) in enumerate(zip(utterances, res_list)):
+                        counts = {"male": 0, "female": 0, "unknown": 0}
+                        clusters_seen = set()
+                        for u, r in zip(utterances, res_list):
                             pf = float(r.get("pf", 0.0) or 0.0)
                             pm = float(r.get("pm", 0.0) or 0.0)
                             pc = float(r.get("pc", 0.0) or 0.0)
                             adult = pf + pm
                             fr = (pf / adult) if adult > 1e-6 else 0.5
+                            cid = int(r.get("cid", -1) if r.get("cid") is not None else -1)
+                            c_size = int(r.get("c_size", 0) or 0)
+                            c_score = float(r.get("c_score", 0.0) or 0.0)
+                            if cid >= 0:
+                                clusters_seen.add(cid)
 
                             f0 = None
                             if pcm_4k:
@@ -808,76 +812,44 @@ async def _detect_gender_via_neural_nodes(
                                 if f0 is not None:
                                     u["speaker_f0"] = round(f0, 1)
 
-                            # Strict shouting-male resistant scoring:
-                            # Real female speakers usually have fr >= 0.75 (0.85-0.99).
-                            # Shouting young men land in fr 0.50-0.73 or high pc (child/scream).
+                            # Decision WITHOUT A-B-A flip:
+                            # Multi-line CAMPPlus cluster votes override solo shouting errors.
+                            # Borderline solo lines stay soft/unknown so LLM context lock decides cleanly.
                             g = "unknown"
-                            conf = 0.0
-                            if adult >= 0.30 and fr >= 0.75:
-                                g, conf = "female", fr
-                            elif adult >= 0.25 and fr >= 0.64 and (f0 is not None and f0 >= 198.0):
-                                g, conf = "female", fr
-                            elif adult >= 0.25 and fr <= 0.48:
-                                g, conf = "male", 1.0 - fr
-                            elif adult >= 0.25 and 0.48 < fr < 0.75:
-                                if f0 is not None and f0 <= 178.0:
-                                    g, conf = "male", 0.70
-                                elif fr <= 0.60 and f0 is None:
-                                    g, conf = "male", 0.58
-                                else:
-                                    g, conf = "unknown", 0.0
+                            strong = ""
+                            if c_size >= 2 and c_score >= 0.42:
+                                g, strong = "female", "female"
+                            elif c_size >= 2 and c_score <= -0.18:
+                                g, strong = "male", "male"
+                            elif c_size >= 2 and c_score >= 0.25:
+                                g, strong = "female", ""
+                            elif c_size >= 2 and c_score <= -0.05:
+                                g, strong = "male", ""
                             else:
-                                # Low adult prob (high child/scream/short burst like shouting 1-word call)
-                                if f0 is not None and f0 <= 165.0:
-                                    g, conf = "male", 0.65
-                                elif f0 is not None and f0 >= 225.0 and pf > pm * 2.0 and adult >= 0.15:
-                                    g, conf = "female", 0.62
+                                if adult >= 0.42 and fr >= 0.90:
+                                    g, strong = "female", "female"
+                                elif adult >= 0.35 and fr <= 0.30:
+                                    g, strong = "male", "male"
+                                elif adult >= 0.32 and fr >= 0.78 and (f0 is None or f0 >= 190.0):
+                                    g, strong = "female", ""
+                                elif adult >= 0.25 and fr <= 0.46:
+                                    g, strong = "male", ""
+                                elif f0 is not None and f0 <= 162.0 and fr <= 0.65:
+                                    g, strong = "male", ""
                                 else:
-                                    g, conf = "unknown", 0.0
+                                    g, strong = "unknown", ""
 
                             u["speaker_gender"] = g
+                            u["gender_strong"] = strong
+                            u["speaker_cluster"] = cid
+                            u["cluster_size"] = c_size
+                            u["cluster_score"] = round(c_score, 3)
                             u["gender_probs"] = {"pf": round(pf, 3), "pm": round(pm, 3), "pc": round(pc, 3), "fr": round(fr, 3)}
-                            confs.append(conf)
-                            if 0.45 <= fr <= 0.82 or adult < 0.28:
-                                borderline_logs.append(f"#{idx}({round(float(u.get('start',0)),1)}s):fr={fr:.2f},ad={adult:.2f},f0={round(f0,0) if f0 else 'NA'}->{g}")
+                            counts[g] += 1
+                        return counts, len(clusters_seen)
 
-                        # Pass 2: A-B-A sandwich anti-flicker (fixes isolated wrong flip mid-monologue)
-                        for i in range(1, len(utterances) - 1):
-                            gp = utterances[i - 1].get("speaker_gender")
-                            gc = utterances[i].get("speaker_gender")
-                            gn = utterances[i + 1].get("speaker_gender")
-                            if gp in ("male", "female") and gp == gn and gc != gp:
-                                gap_l = float(utterances[i].get("start", 0.0)) - float(utterances[i - 1].get("end", 0.0))
-                                gap_r = float(utterances[i + 1].get("start", 0.0)) - float(utterances[i].get("end", 0.0))
-                                if -0.25 <= gap_l <= 0.90 and -0.25 <= gap_r <= 0.90 and confs[i] < 0.90:
-                                    utterances[i]["speaker_gender"] = gp
-                                    confs[i] = min(confs[i - 1], confs[i + 1])
-
-                        # Pass 3: Fill remaining unknowns from closest high-confidence neighbor within 0.9s
-                        for i, u in enumerate(utterances):
-                            if u.get("speaker_gender") != "unknown":
-                                continue
-                            best_g, best_gap = None, 999.0
-                            if i > 0 and utterances[i - 1].get("speaker_gender") in ("male", "female") and confs[i - 1] >= 0.65:
-                                gap = abs(float(u.get("start", 0.0)) - float(utterances[i - 1].get("end", 0.0)))
-                                if gap <= 0.90 and gap < best_gap:
-                                    best_g, best_gap = utterances[i - 1]["speaker_gender"], gap
-                            if i + 1 < len(utterances) and utterances[i + 1].get("speaker_gender") in ("male", "female") and confs[i + 1] >= 0.65:
-                                gap = abs(float(utterances[i + 1].get("start", 0.0)) - float(u.get("end", 0.0)))
-                                if gap <= 0.90 and gap < best_gap:
-                                    best_g, best_gap = utterances[i + 1]["speaker_gender"], gap
-                            if best_g:
-                                u["speaker_gender"] = best_g
-
-                        counts = {"male": 0, "female": 0, "unknown": 0}
-                        for u in utterances:
-                            counts[u.get("speaker_gender", "unknown")] += 1
-                        return counts, borderline_logs
-
-                    counts, bl = await asyncio.to_thread(_refine_all)
-                    print(f"[Neural Speaker Gender v2 ({base_url[:28]})] male={counts['male']} female={counts['female']} unknown={counts['unknown']}")
-                    if bl:
-                        print(f"[Neural Borderline] " + " | ".join(bl[:10]))
+                    counts, n_clus = await asyncio.to_thread(_refine_all)
+                    print(f"[Neural Speaker Gender v3 ({base_url[:28]})] male={counts['male']} female={counts['female']} unknown={counts['unknown']} clusters={n_clus}")
                     return True
         except Exception as ne:
             print(f"[Neural Speaker Gender skip {base_url[:28]}]: {type(ne).__name__}: {ne}")
@@ -915,6 +887,7 @@ async def detect_utterances_speaker_gender(
                 else:
                     g = "unknown"
                 u["speaker_gender"] = g
+                u["gender_strong"] = ""
                 if med is not None:
                     u["speaker_f0"] = round(med, 1)
                 counts[g] += 1
@@ -1484,18 +1457,38 @@ def _build_translation_prompts(
         else ""
     )
 
+    is_multi = str(settings.get("voice_mode") or "single").strip().lower() == "multi"
     if for_structured_json:
-        fmt_block = (
-            "Return ONLY a JSON array of objects with exact keys 'id' (integer) and 'text' (string). "
-            "Include EVERY input ID exactly once. Do NOT translate the PREVIOUS CONTEXT lines."
-        )
+        if is_multi:
+            fmt_block = (
+                "Return ONLY a JSON array of objects with exact keys 'id' (integer), 'gender' (string: 'M' for male speaker or 'F' for female speaker), and 'text' (string). "
+                "Determine 'gender' using SPEAKER/AUDIO_HINT tags, SPK# voice cluster IDs, and story dialogue continuity "
+                "(IMPORTANT: shouting men or 1-word exclamations can have UNCERTAIN or noisy audio hints — keep the same character's M/F consistent across their dialogue). "
+                "Include EVERY input ID exactly once. Do NOT translate the PREVIOUS CONTEXT lines."
+            )
+        else:
+            fmt_block = (
+                "Return ONLY a JSON array of objects with exact keys 'id' (integer) and 'text' (string). "
+                "Include EVERY input ID exactly once. Do NOT translate the PREVIOUS CONTEXT lines."
+            )
     else:
-        fmt_block = (
-            "OUTPUT FORMAT (STRICT — NO JSON, NO MARKDOWN, NO EXPLANATION):\n"
-            "Output ONLY one line per item in this exact format:\n"
-            "[ID] translated spoken text\n"
-            "Keep EVERY [ID] number identical to input. Do NOT translate the PREVIOUS CONTEXT lines."
-        )
+        if is_multi:
+            fmt_block = (
+                "OUTPUT FORMAT (STRICT — NO JSON, NO MARKDOWN, NO EXPLANATION):\n"
+                "Output ONLY one line per item in this exact format:\n"
+                "[ID|M] translated spoken text   (when spoken by a MALE character)\n"
+                "[ID|F] translated spoken text   (when spoken by a FEMALE character)\n"
+                "Use SPEAKER/AUDIO_HINT tags, SPK# cluster IDs, and dialogue flow to choose M or F accurately "
+                "(IMPORTANT: shouting men or 1-word shouts may show UNCERTAIN — infer their true gender from the ongoing dialogue/character). "
+                "Keep EVERY ID number identical to input. Do NOT translate the PREVIOUS CONTEXT lines."
+            )
+        else:
+            fmt_block = (
+                "OUTPUT FORMAT (STRICT — NO JSON, NO MARKDOWN, NO EXPLANATION):\n"
+                "Output ONLY one line per item in this exact format:\n"
+                "[ID] translated spoken text\n"
+                "Keep EVERY [ID] number identical to input. Do NOT translate the PREVIOUS CONTEXT lines."
+            )
 
     sys_p = f"{role_line}\n\n{style_block}{glossary_block}{retry_block}\n{fmt_block}"
 
@@ -1509,8 +1502,16 @@ def _build_translation_prompts(
     for it in items:
         dur_s = round(float(it.get("dur", 2.5)), 1)
         g_tag = str(it.get("gender", "unknown")).upper()
-        g_str = f" | SPEAKER: {g_tag}" if g_tag in ("MALE", "FEMALE") else ""
-        lines.append(f"[{it['id']} | {dur_s}s{g_str}] {it['text']}")
+        strong_g = str(it.get("strong", "")).upper()
+        cid = it.get("cid", -1)
+        spk_str = f" | SPK#{cid}" if (cid is not None and int(cid) >= 0) else ""
+        if strong_g in ("MALE", "FEMALE"):
+            g_str = f" | SPEAKER: {strong_g}"
+        elif g_tag in ("MALE", "FEMALE"):
+            g_str = f" | AUDIO_HINT: {g_tag}" if is_multi else f" | SPEAKER: {g_tag}"
+        else:
+            g_str = " | SPEAKER: UNCERTAIN" if is_multi else ""
+        lines.append(f"[{it['id']} | {dur_s}s{spk_str}{g_str}] {it['text']}")
 
     temp = 0.25 if mode == "own" else 0.15
     return sys_p, "\n".join(lines), temp
@@ -1737,11 +1738,16 @@ async def _call_direct_gemini_structured_batch(
                 "type": "ARRAY",
                 "items": {
                     "type": "OBJECT",
-                    "properties": {
-                        "id": {"type": "INTEGER"},
-                        "text": {"type": "STRING"},
-                    },
-                    "required": ["id", "text"],
+                    "properties": (
+                        {"id": {"type": "INTEGER"}, "gender": {"type": "STRING"}, "text": {"type": "STRING"}}
+                        if str(settings.get("voice_mode") or "single").strip().lower() == "multi"
+                        else {"id": {"type": "INTEGER"}, "text": {"type": "STRING"}}
+                    ),
+                    "required": (
+                        ["id", "gender", "text"]
+                        if str(settings.get("voice_mode") or "single").strip().lower() == "multi"
+                        else ["id", "text"]
+                    ),
                 },
             },
         },
@@ -1770,14 +1776,20 @@ async def _call_direct_gemini_structured_batch(
 
                     arr = json.loads(raw_txt)
                     raw_parsed: Dict[int, str] = {}
+                    _item_by_id = {it["id"]: it for it in items}
                     if isinstance(arr, list):
                         for obj in arr:
                             if not isinstance(obj, dict) or "id" not in obj:
                                 continue
                             cid = int(obj["id"])
-                            txt = str(obj.get("text") or "").strip()
+                            txt = re.sub(r"^\s*(?:\[[MF]\]|(?:MALE|FEMALE)\s*[:|])\s*", "", str(obj.get("text") or "").strip(), flags=re.IGNORECASE).strip()
                             if cid in valid_ids and txt:
                                 raw_parsed[cid] = txt
+                                g_raw = str(obj.get("gender") or "").strip().upper()
+                                if g_raw in ("M", "MALE", "F", "FEMALE"):
+                                    u_ref = _item_by_id.get(cid, {}).get("_utt")
+                                    if isinstance(u_ref, dict):
+                                        u_ref["llm_gender"] = "female" if g_raw.startswith("F") else "male"
 
                     out, bad_cnt, reason = _validate_translation_batch(raw_parsed, items, target_lang, glossary_text=glossary_text)
                     if out:
@@ -1791,22 +1803,45 @@ async def _call_direct_gemini_structured_batch(
     raise RuntimeError(last_err)
 
 
-def _parse_id_line_reply(raw_reply: str, valid_ids: set) -> Dict[int, str]:
+def _parse_id_line_reply_with_gender(raw_reply: str, valid_ids: set) -> tuple[Dict[int, str], Dict[int, str]]:
     no_think = re.sub(r"<think>.*?</think>", "", raw_reply or "", flags=re.DOTALL | re.IGNORECASE)
     clean_reply = re.sub(r"```[a-zA-Z]*\n?", "", no_think).replace("```", "").strip()
     out: Dict[int, str] = {}
+    genders: Dict[int, str] = {}
     for line in clean_reply.splitlines():
-        m = re.match(r"^\s*(?:[-*•]\s*)?(?:\[\s*(\d+)(?:\s*\|[^\]]*)?\s*\]\s*[:\-|)]?|(\d+)\s*[:\-|)])\s*(.+)$", line)
+        m = re.match(r"^\s*(?:[-*\u2022]\s*)?(?:\[\s*(\d+)(?:\s*\|\s*([^\]]*))?\s*\]\s*[:\-|)]?|(\d+)\s*[:\-|)])\s*(.+)$", line)
         if m:
-            cid = int(m.group(1) or m.group(2))
-            txt = m.group(3).strip().strip('"').strip("'").strip()
+            cid = int(m.group(1) or m.group(3))
+            meta = (m.group(2) or "").strip().upper()
+            txt = m.group(4).strip().strip('"').strip("'").strip()
+            g_found = ""
+            if meta in ("M", "MALE") or re.search(r"\bMALE\b|\bM\b", meta):
+                g_found = "male"
+            elif meta in ("F", "FEMALE") or re.search(r"\bFEMALE\b|\bF\b", meta):
+                g_found = "female"
+            # Strip any accidental leading [M] / [F] tag inside text
+            m_lead = re.match(r"^\[\s*(M|F|MALE|FEMALE)\s*\]\s*[:\-]?\s*(.+)$", txt, flags=re.IGNORECASE)
+            if m_lead:
+                if not g_found:
+                    g_found = "female" if m_lead.group(1).upper().startswith("F") else "male"
+                txt = m_lead.group(2).strip()
             if cid in valid_ids and txt:
                 out[cid] = txt
+                if g_found:
+                    genders[cid] = g_found
     if not out:
-        for jm in re.finditer(r'"id"\s*:\s*(\d+)[^}\n]{0,60}?"(?:text|translation)"\s*:\s*"([^"\n]+)', clean_reply):
+        for jm in re.finditer(r'"id"\s*:\s*(\d+)[^}\n]{0,90}?"(?:text|translation)"\s*:\s*"([^"\n]+)', clean_reply):
             cid = int(jm.group(1))
             if cid in valid_ids and jm.group(2).strip():
                 out[cid] = jm.group(2).strip()
+                gm = re.search(r'"gender"\s*:\s*"(M|F|MALE|FEMALE)"', jm.group(0), flags=re.IGNORECASE)
+                if gm:
+                    genders[cid] = "female" if gm.group(1).upper().startswith("F") else "male"
+    return out, genders
+
+
+def _parse_id_line_reply(raw_reply: str, valid_ids: set) -> Dict[int, str]:
+    out, _ = _parse_id_line_reply_with_gender(raw_reply, valid_ids)
     return out
 
 
@@ -1840,7 +1875,13 @@ async def translate_items_with_openai_caller(
         [{"role": "system", "content": sys_p}, {"role": "user", "content": user_msg}],
         temperature=use_temp,
     )
-    raw_parsed = _parse_id_line_reply(raw_reply, valid_ids)
+    raw_parsed, raw_genders = _parse_id_line_reply_with_gender(raw_reply, valid_ids)
+    if raw_genders:
+        _todo_by_id = {it["id"]: it for it in todo}
+        for _gid, _gval in raw_genders.items():
+            _uref = _todo_by_id.get(_gid, {}).get("_utt")
+            if isinstance(_uref, dict):
+                _uref["llm_gender"] = _gval
     parsed, bad_count, reason = _validate_translation_batch(raw_parsed, todo, target_lang, glossary_text=glossary_text)
     if not parsed:
         raise RuntimeError(f"QUALITY_REJECTED: {reason} (bad={bad_count})")
@@ -1899,6 +1940,9 @@ async def run_5min_block_parallel_translator(
                 "text": u["src_text"].strip(),
                 "dur": max(0.3, round(float(u["end"]) - float(u["start"]), 2)),
                 "gender": str(u.get("speaker_gender", "unknown")),
+                "strong": str(u.get("gender_strong", "")),
+                "cid": int(u.get("speaker_cluster", -1) if u.get("speaker_cluster") is not None else -1),
+                "_utt": u,
             }
             for u in b_utts
             if (u.get("src_text") or "").strip() and u.get("utt_id") is not None
@@ -2754,16 +2798,26 @@ async def process_mingala_server_job(
                 else:
                     utt_voice = voice_id
                     if voice_mode == "multi":
-                        sp_g = str(u.get("speaker_gender") or "unknown").lower()
-                        if sp_g not in ("male", "female"):
+                        audio_g = str(u.get("speaker_gender") or "unknown").lower()
+                        strong_g = str(u.get("gender_strong") or "").lower()
+                        llm_g = str(u.get("llm_gender") or "").lower()
+                        if llm_g in ("male", "female"):
+                            if strong_g in ("male", "female") and strong_g == audio_g:
+                                sp_g = strong_g
+                            else:
+                                sp_g = llm_g
+                        elif audio_g in ("male", "female"):
+                            sp_g = audio_g
+                        else:
                             if ("\u1000\u103b\u103d\u1014\u103a\u1019" in txt) or ("\u1000\u103b\u1019" in txt):
                                 sp_g = "female"
                             elif ("\u1000\u103b\u103d\u1014\u103a\u1010\u1031\u102c\u103a" in txt) or ("\u1001\u1004\u103a\u1017\u103b\u102c\u1038" in txt):
                                 sp_g = "male"
                             elif u.get("speaker_f0") is not None:
-                                sp_g = "female" if float(u["speaker_f0"]) >= 178.0 else "male"
+                                sp_g = "female" if float(u["speaker_f0"]) >= 195.0 else "male"
                             else:
                                 sp_g = "male"
+                        u["final_voice_gender"] = sp_g
                         utt_voice = female_voice_id if sp_g == "female" else male_voice_id
                     await synthesize_mingala_voice(txt, utt_voice, out_p, speed_mult=effective_voice_speed)
                 if out_p.exists() and out_p.stat().st_size > 100:
