@@ -901,6 +901,9 @@
                 }
             };
             const [recapVoice, setRecapVoice] = useState('my-MM-ThihaNeural');
+            const [voiceMode, setVoiceMode] = useState('single');
+            const [maleRecapVoice, setMaleRecapVoice] = useState('my-MM-ThihaNeural');
+            const [femaleRecapVoice, setFemaleRecapVoice] = useState('my-MM-NilarNeural');
             const [voiceSpeed, setVoiceSpeed] = useState(1.0); 
             const [freezeInterval, setFreezeInterval] = useState(0); 
             const [zoomDuration, setZoomDuration] = useState(2);
@@ -3009,6 +3012,9 @@ Format strictly as JSON ONLY:
                     target_lang: selectedLang,
                     recap_engine: recapEngine,
                     recap_voice: recapVoice,
+                    voice_mode: voiceMode,
+                    male_recap_voice: maleRecapVoice,
+                    female_recap_voice: femaleRecapVoice,
                     voice_speed: voiceSpeed,
                     freeze_interval: isPremiumUser ? freezeInterval : 0,
                     zoom_duration: zoomDuration,
@@ -3403,7 +3409,8 @@ Format strictly as JSON ONLY:
                 a.click();
             };
 
-            const playVoicePreview = async () => {
+            const playVoicePreview = async (overrideVoice) => {
+                    const _previewVoiceId = (typeof overrideVoice === 'string' && overrideVoice) ? overrideVoice : recapVoice;
                 setPreviewingAudio(true);
                 try {
                     if (previewAudioObjRef.current) previewAudioObjRef.current.pause();
@@ -3429,7 +3436,7 @@ Format strictly as JSON ONLY:
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
                                 text: `မင်္ဂလာပါ။ ဒါကတော့ အသံနမူနာဖြစ်ပါတယ်။`,
-                                voice: recapVoice,
+                                voice: _previewVoiceId,
                                 rate: `${Math.round((voiceSpeed * 1.08 - 1.0) * 100) >= 0 ? '+' : ''}${Math.round((voiceSpeed * 1.08 - 1.0) * 100)}%`
                             })
                         });
@@ -4915,6 +4922,20 @@ Format strictly as JSON ONLY:
                                                 ) : (
                                                 <>
                                                 <div>
+                                                    <label className="text-xs font-bold text-[#F6DC93] block mb-2">🎛️ Dubbing Mode (အသံစနစ်)</label>
+                                                    <div className="grid grid-cols-2 gap-2">
+                                                        <button type="button" onClick={() => setVoiceMode('single')} className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all ${voiceMode === 'single' ? 'mingala-gold-btn' : 'bg-white/10 text-slate-300'}`}>
+                                                            🎙️ တစ်သံတည်း (Single)
+                                                        </button>
+                                                        <button type="button" onClick={() => setVoiceMode('multi')} className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all ${voiceMode === 'multi' ? 'mingala-gold-btn' : 'bg-white/10 text-slate-300'}`}>
+                                                            🎭 ကျား/မ ခွဲပြောမယ် (Multi)
+                                                        </button>
+                                                    </div>
+                                                </div>
+
+                                                {voiceMode === 'single' ? (
+                                                <>
+                                                <div>
                                                     <label className="text-xs font-bold text-[#F6DC93] block mb-2">👤 Voice Type (အသံအမျိုးအစား)</label>
                                                     <div className="grid grid-cols-3 gap-2">
                                                         {['All', 'Male', 'Female'].map(g => (
@@ -4956,15 +4977,90 @@ Format strictly as JSON ONLY:
                                                                 </div>
                                                             );
                                                         })()}
-                                                        <button type="button" onClick={playVoicePreview} disabled={previewingAudio} className="px-4 rounded-2xl bg-sky-500/20 border border-sky-400/50 text-sky-300 font-bold text-xs flex items-center gap-1.5">
+                                                        <button type="button" onClick={() => playVoicePreview(recapVoice)} disabled={previewingAudio} className="px-4 rounded-2xl bg-sky-500/20 border border-sky-400/50 text-sky-300 font-bold text-xs flex items-center gap-1.5">
                                                             {previewingAudio ? <Loader2 className="w-4 h-4 animate-spin" /> : <Volume2 className="w-4 h-4" />}
                                                             <span>Preview</span>
                                                         </button>
                                                     </div>
-                                                    {voicePreviewErr && <p className="text-[11px] text-amber-300 font-bold mt-2">{voicePreviewErr}</p>}
-                                                    {voicePreviewUrl && <audio src={voicePreviewUrl} controls playsInline className="w-full h-10 mt-2" />}
                                                 </div>
+                                                </>
+                                                ) : (
+                                                <div className="space-y-3 p-3 rounded-2xl bg-white/5 border border-[#D9AD55]/30">
+                                                    <p className="text-[11px] text-slate-300 leading-relaxed">
+                                                        ✨ ဗီဒီယိုထဲက ပြောသူ <span className="text-sky-300 font-bold">ယောက်ျားလေး / မိန်းကလေး</span> အလိုက် အောက်မှာ ရွေးထားတဲ့ အသံ ၂ မျိုးကို အလိုအလျောက် ခွဲပြောပေးပါမယ်။
+                                                    </p>
+                                                    {(() => {
+                                                        const parseVoiceParts = (item) => {
+                                                            const raw = (item?.name || item?.id || '').trim();
+                                                            const m = raw.match(/^([^\s(]+(?:\s+[^\s(]+)*)\s*\(([^)]+)\)(?:\s*-\s*\(([^)]+)\))?/);
+                                                            if (m) return { title: m[1].trim(), sub: [m[2].trim(), m[3]?.trim() || item?.gender].filter(Boolean).join(' • ') };
+                                                            return { title: raw, sub: item?.gender || '' };
+                                                        };
+                                                        const maleList = EDGE_VOICES.filter(v => v.gender === 'Male');
+                                                        const femaleList = EDGE_VOICES.filter(v => v.gender === 'Female');
+                                                        const curMale = maleList.find(x => x.id === maleRecapVoice) || maleList[0] || EDGE_VOICES[0];
+                                                        const curFemale = femaleList.find(x => x.id === femaleRecapVoice) || femaleList[0] || EDGE_VOICES[0];
+                                                        const mParts = parseVoiceParts(curMale);
+                                                        const fParts = parseVoiceParts(curFemale);
+                                                        return (
+                                                            <>
+                                                                <div>
+                                                                    <label className="text-xs font-bold text-sky-300 block mb-1.5">👨 ယောက်ျားသံ (Male Voice Model)</label>
+                                                                    <div className="flex gap-2">
+                                                                        <div className="flex-1 relative">
+                                                                            <div className="w-full px-3.5 py-2.5 rounded-2xl bg-[#040818] border border-sky-400/30 flex items-center justify-between gap-2 pointer-events-none">
+                                                                                <div className="min-w-0">
+                                                                                    <div className="text-sm font-black truncate text-sky-300">{mParts.title}</div>
+                                                                                    <div className="text-[11px] text-slate-300 truncate">{mParts.sub}</div>
+                                                                                </div>
+                                                                                <span className="text-xs opacity-70">▼</span>
+                                                                            </div>
+                                                                            <select value={curMale.id} onChange={e => setMaleRecapVoice(e.target.value)} className="opacity-0 absolute inset-0 w-full h-full cursor-pointer">
+                                                                                {maleList.map(v => {
+                                                                                    const p = parseVoiceParts(v);
+                                                                                    return <option key={v.id} value={v.id}>{p.title} — {p.sub}</option>;
+                                                                                })}
+                                                                            </select>
+                                                                        </div>
+                                                                        <button type="button" onClick={() => playVoicePreview(curMale.id)} disabled={previewingAudio} className="px-3.5 rounded-2xl bg-sky-500/20 border border-sky-400/50 text-sky-300 font-bold text-xs flex items-center gap-1">
+                                                                            {previewingAudio ? <Loader2 className="w-4 h-4 animate-spin" /> : <Volume2 className="w-4 h-4" />}
+                                                                            <span>Preview</span>
+                                                                        </button>
+                                                                    </div>
+                                                                </div>
 
+                                                                <div>
+                                                                    <label className="text-xs font-bold text-pink-300 block mb-1.5">👩 မိန်းမသံ (Female Voice Model)</label>
+                                                                    <div className="flex gap-2">
+                                                                        <div className="flex-1 relative">
+                                                                            <div className="w-full px-3.5 py-2.5 rounded-2xl bg-[#040818] border border-pink-400/30 flex items-center justify-between gap-2 pointer-events-none">
+                                                                                <div className="min-w-0">
+                                                                                    <div className="text-sm font-black truncate text-pink-300">{fParts.title}</div>
+                                                                                    <div className="text-[11px] text-slate-300 truncate">{fParts.sub}</div>
+                                                                                </div>
+                                                                                <span className="text-xs opacity-70">▼</span>
+                                                                            </div>
+                                                                            <select value={curFemale.id} onChange={e => setFemaleRecapVoice(e.target.value)} className="opacity-0 absolute inset-0 w-full h-full cursor-pointer">
+                                                                                {femaleList.map(v => {
+                                                                                    const p = parseVoiceParts(v);
+                                                                                    return <option key={v.id} value={v.id}>{p.title} — {p.sub}</option>;
+                                                                                })}
+                                                                            </select>
+                                                                        </div>
+                                                                        <button type="button" onClick={() => playVoicePreview(curFemale.id)} disabled={previewingAudio} className="px-3.5 rounded-2xl bg-pink-500/20 border border-pink-400/50 text-pink-300 font-bold text-xs flex items-center gap-1">
+                                                                            {previewingAudio ? <Loader2 className="w-4 h-4 animate-spin" /> : <Volume2 className="w-4 h-4" />}
+                                                                            <span>Preview</span>
+                                                                        </button>
+                                                                    </div>
+                                                                </div>
+                                                            </>
+                                                        );
+                                                    })()}
+                                                </div>
+                                                )}
+
+                                                {voicePreviewErr && <p className="text-[11px] text-amber-300 font-bold mt-2">{voicePreviewErr}</p>}
+                                                {voicePreviewUrl && <audio src={voicePreviewUrl} controls playsInline className="w-full h-10 mt-2" />}
                                                 </>
                                                 )}
 

@@ -2439,6 +2439,9 @@ async def process_mingala_server_job(
         })
 
         voice_id = settings.get("recap_voice", "my-MM-ThihaNeural")
+        voice_mode = str(settings.get("voice_mode") or "single").strip().lower()
+        male_voice_id = str(settings.get("male_recap_voice") or voice_id or "my-MM-ThihaNeural").strip()
+        female_voice_id = str(settings.get("female_recap_voice") or "my-MM-NilarNeural").strip()
         user_voice_speed = float(settings.get("voice_speed", 1.0))
         effective_voice_speed = max(0.75, min(1.55, round(user_voice_speed * NORMAL_VOICE_SPEED_MULT, 3)))
         ratio_map = {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (720, 720), "4:5": (720, 900)}
@@ -2558,7 +2561,20 @@ async def process_mingala_server_job(
                 if clone_ref_path is not None:
                     await synthesize_mingala_clone_voice(txt, clone_ref_path, out_p, ref_text=clone_ref_text, speed_mult=effective_voice_speed, fallback_gender=clone_ref_gender)
                 else:
-                    await synthesize_mingala_voice(txt, voice_id, out_p, speed_mult=effective_voice_speed)
+                    utt_voice = voice_id
+                    if voice_mode == "multi":
+                        sp_g = str(u.get("speaker_gender") or "unknown").lower()
+                        if sp_g not in ("male", "female"):
+                            if ("\u1000\u103b\u103d\u1014\u103a\u1019" in txt) or ("\u1000\u103b\u1019" in txt):
+                                sp_g = "female"
+                            elif ("\u1000\u103b\u103d\u1014\u103a\u1010\u1031\u102c\u103a" in txt) or ("\u1001\u1004\u103a\u1017\u103b\u102c\u1038" in txt):
+                                sp_g = "male"
+                            elif u.get("speaker_f0") is not None:
+                                sp_g = "female" if float(u["speaker_f0"]) >= 178.0 else "male"
+                            else:
+                                sp_g = "male"
+                        utt_voice = female_voice_id if sp_g == "female" else male_voice_id
+                    await synthesize_mingala_voice(txt, utt_voice, out_p, speed_mult=effective_voice_speed)
                 if out_p.exists() and out_p.stat().st_size > 100:
                     await trim_tts_silence(out_p)
                     info_a = await get_media_info(str(out_p))
