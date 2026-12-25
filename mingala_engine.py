@@ -2802,7 +2802,27 @@ async def process_mingala_server_job(
                         audio_g = str(u.get("speaker_gender") or "unknown").lower()
                         strong_g = str(u.get("gender_strong") or "").lower()
                         llm_g = str(u.get("llm_gender") or "").lower()
-                        if llm_g in ("male", "female"):
+                        probs = u.get("gender_probs") or {}
+                        fr = float(probs.get("fr", 0.5) or 0.5)
+                        pf = float(probs.get("pf", 0.0) or 0.0)
+                        pm = float(probs.get("pm", 0.0) or 0.0)
+                        c_score = float(u.get("cluster_score", 0.0) or 0.0)
+                        c_size = int(u.get("cluster_size", 0) or 0)
+                        utt_dur = max(0.0, float(u.get("end", 0.0)) - float(u.get("start", 0.0)))
+                        audio_female_strong = (
+                            strong_g == "female"
+                            or (audio_g == "female" and (fr >= 0.72 or (c_size >= 2 and c_score >= 0.28)))
+                            or (utt_dur <= 1.35 and pf >= 0.22 and pf > pm * 1.35 and audio_g != "male")
+                        )
+                        audio_male_strong = (
+                            strong_g == "male"
+                            or (audio_g == "male" and (fr <= 0.38 or (c_size >= 2 and c_score <= -0.18)))
+                        )
+                        if audio_female_strong and llm_g == "male":
+                            sp_g = "female"
+                        elif audio_male_strong and llm_g == "female":
+                            sp_g = "male"
+                        elif llm_g in ("male", "female"):
                             if strong_g in ("male", "female") and strong_g == audio_g:
                                 sp_g = strong_g
                             else:
