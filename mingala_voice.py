@@ -165,12 +165,12 @@ MINGALA_VOICE_MODELS: Dict[str, Dict[str, Any]] = {
         "base_voice": "my-MM-ThihaNeural",
         "fallback_neural": "my-MM-ThihaNeural",
         "edge_only": True,
-        "edge_rate": "+7%",
-        "edge_pitch": "-7Hz",
+        "edge_rate": "+6%",
+        "edge_pitch": "-4Hz",
         "trim_silence": False,
-        "semitones": -1.35,
-        "tempo": 1.02,
-        "eq": "highpass=f=75,equalizer=f=145:t=q:w=1.1:g=4.5,equalizer=f=950:t=q:w=1.2:g=-3.0,equalizer=f=2400:t=q:w=1.4:g=-1.5,equalizer=f=4200:t=q:w=1.5:g=2.5,lowpass=f=9500",
+        "semitones": -0.75,
+        "tempo": 1.01,
+        "eq": "highpass=f=80,equalizer=f=150:t=q:w=1.2:g=3.0,equalizer=f=900:t=q:w=1.2:g=-2.0,equalizer=f=3500:t=q:w=1.4:g=2.0",
         "raw_passthrough": False,
     },
     "my-MM-NilarNeural": {
@@ -427,7 +427,7 @@ async def _synthesize_base_audio(
 
     global _EDGE_TTS_SEM
     if _EDGE_TTS_SEM is None:
-        _EDGE_TTS_SEM = asyncio.Semaphore(6)
+        _EDGE_TTS_SEM = asyncio.Semaphore(3)
 
     neural_voice = preset.get("fallback_neural", "my-MM-ThihaNeural")
     if preset.get("raw_passthrough"):

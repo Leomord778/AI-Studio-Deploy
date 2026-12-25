@@ -53,9 +53,12 @@ _HALLUCINATED_MM_PLACES = (
 # ပုံမှန်မြန်မာစကားပြောတွင် စာကြောင်းတိုင်းပါလေ့ရှိသော Grammar အဆုံးသတ်များ (Loop ဟု မှားမဖမ်းစေရန်)
 _COMMON_MM_GRAMMAR_STEMS = (
     "သွားတယ်", "လိုက်တယ်", "နေတယ်", "ဖြစ်သွား", "ဖြစ်နေ", "ကြတယ်", "ပါတယ်",
-    "မဟုတ်ဘူး", "အဲ့ဒါကြောင့်", "ဒါပေမဲ့", "ပြောလိုက်", "လုပ်လိုက်", "တစ်ယောက်",
-    "အတွက်", "ကြောင့်", "ပြီးတော့", "တော့တယ်", "လို့ရတယ်", "နိုင်သွား", "ဖြစ်လာ",
+    "မဟုတ်ဘူး", "အဲ့ဒါကြောင့်", "ဒါပေမဲ့", "ပြောလိုက်", "လုပ်လိုက်", "တစ်ယောက်",
+    "အတွက်", "ကြောင့်", "ပြီးတော့", "တော့တယ်", "လို့ရတယ်", "နိုင်သွား", "ဖြစ်လာ",
     "မရှိတော့", "ပေးလိုက်", "တယ်ပေါ့", "သွားပြီ", "လာတယ်", "နေတာ", "တော့ဘူး",
+    "ကျွန်တော်", "ကျွန်တော့်", "ကျွန်မ", "ကျွန်မရဲ့", "ခင်ဗျား",
+    "မင်းတို့", "ငါတို့", "နင်တို့", "သူတို့", "မင်းရဲ့", "ငါ့ရဲ့",
+    "ဘာဖြစ်", "ဘာလို့", "ဟုတ်တယ်", "ပြောတာ", "လုပ်တာ", "အဲ့ဒီ", "ဒီမှာ", "နေပြီ", "ပါဘူး",
 )
 
 
@@ -633,27 +636,31 @@ def _yin_median_f0_from_pcm(pcm_bytes: bytes, sr: int = 4000, rel_s: float = 0.0
             cmnd[tau] = (diff * tau / running_sum) if running_sum > 1e-9 else 1.0
         best_tau = -1
         for tau in range(tau_min, tau_max):
-            if cmnd[tau] < 0.26 and cmnd[tau] <= cmnd[tau - 1] and cmnd[tau] <= cmnd[tau + 1]:
+            if cmnd[tau] < 0.16 and cmnd[tau] <= cmnd[tau - 1] and cmnd[tau] <= cmnd[tau + 1]:
                 best_tau = tau
                 break
         if best_tau < 0:
             min_v = min(cmnd[tau_min : tau_max + 1])
-            if min_v < 0.36:
+            if min_v < 0.22:
                 best_tau = cmnd.index(min_v, tau_min, tau_max + 1)
         if best_tau < tau_min:
             return None
         return sr / float(best_tau)
 
-    num_probes = min(14, max(4, span // 240))
+    num_probes = min(18, max(6, span // 200))
     step = max(1, (span - win - tau_max) // max(1, num_probes))
     f0s = []
     for k in range(num_probes):
         f0 = _f0_at(s_idx + k * step)
         if f0 is not None and 78.0 <= f0 <= 300.0:
             f0s.append(f0)
-    if len(f0s) < 2:
+    if len(f0s) < 4:
         return None
     f0s.sort()
+    q1 = f0s[len(f0s) // 4]
+    q3 = f0s[(3 * len(f0s)) // 4]
+    if (q3 - q1) > 42.0:
+        return None
     return f0s[len(f0s) // 2]
 
 
@@ -702,9 +709,9 @@ async def detect_utterances_speaker_gender(
                 med = _yin_median_f0_from_pcm(pcm, 4000, rel_s, rel_e)
                 if med is None:
                     g = "unknown"
-                elif med < 168.0:
+                elif med < 148.0:
                     g = "male"
-                elif med > 198.0:
+                elif med > 215.0:
                     g = "female"
                 else:
                     g = "unknown"
@@ -1357,9 +1364,9 @@ def _is_corrupted_translation(
     if _is_burmese_target(target_lang) and len(compact) >= 6:
         mm_chars = len(re.findall(r"[\u1000-\u109F]", compact))
         latin_words = re.findall(r"[A-Za-z]{2,}", t)
-        if len(latin_words) >= 2:
+        if len(latin_words) >= 3:
             return True
-        if (mm_chars / len(compact)) < 0.65:
+        if (mm_chars / len(compact)) < 0.45:
             return True
 
     return False
@@ -1416,39 +1423,20 @@ def _validate_translation_batch(
                 return True
             return any((g in stem) or (stem in g) for g in _COMMON_MM_GRAMMAR_STEMS)
 
-        gram8_line_hits: Counter = Counter()
-        gram5_line_hits: Counter = Counter()
-        gram5_total_hits: Counter = Counter()
-
+        gram14_line_hits: Counter = Counter()
         for cid, txt in line_valid.items():
             mm_only = "".join(re.findall(r"[\u1000-\u109F]+", txt))
-            if len(mm_only) >= 8:
-                seen8 = {mm_only[i:i + 8] for i in range(0, len(mm_only) - 7)}
-                for g in seen8:
+            if len(mm_only) >= 14:
+                seen14 = {mm_only[i:i + 14] for i in range(0, len(mm_only) - 13)}
+                for g in seen14:
                     if not _is_exempt_stem(g):
-                        gram8_line_hits[g] += 1
-            if len(mm_only) >= 5:
-                seen5 = set()
-                for i in range(0, len(mm_only) - 4):
-                    g5 = mm_only[i:i + 5]
-                    if not _is_exempt_stem(g5):
-                        seen5.add(g5)
-                        gram5_total_hits[g5] += 1
-                for g5 in seen5:
-                    gram5_line_hits[g5] += 1
+                        gram14_line_hits[g] += 1
 
-        if gram8_line_hits:
-            top8, cnt8 = gram8_line_hits.most_common(1)[0]
-            if cnt8 >= 3 and cnt8 >= max(3, math.ceil(len(line_valid) * 0.45)):
-                print(f"[Batch Stem-8 Loop Rejected] '{top8}' appeared in {cnt8}/{len(line_valid)} lines")
-                return {}, len(todo), f"BATCH_STEM8_LOOP({top8}:{cnt8}/{len(line_valid)})"
-
-        if gram5_line_hits:
-            for g5, cnt5 in gram5_line_hits.most_common(5):
-                tot5 = gram5_total_hits[g5]
-                if cnt5 >= 3 and tot5 >= 4 and cnt5 >= max(3, math.ceil(len(line_valid) * 0.65)):
-                    print(f"[Batch Stem-5 Loop Rejected] '{g5}' appeared {tot5}x across {cnt5}/{len(line_valid)} lines")
-                    return {}, len(todo), f"BATCH_STEM5_LOOP({g5}:{tot5}x/{cnt5}/{len(line_valid)})"
+        if gram14_line_hits and len(line_valid) >= 5:
+            top14, cnt14 = gram14_line_hits.most_common(1)[0]
+            if cnt14 >= 4 and cnt14 >= max(4, math.ceil(len(line_valid) * 0.65)):
+                print(f"[Batch Stem-14 Loop Rejected] '{top14}' appeared in {cnt14}/{len(line_valid)} lines")
+                return {}, len(todo), f"BATCH_STEM14_LOOP({top14}:{cnt14}/{len(line_valid)})"
 
     if dup_bad_ids:
         print(f"[Cross-Line Dup Guard Rejected] {len(dup_bad_ids)} duplicate lines across different source inputs")
