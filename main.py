@@ -56,6 +56,8 @@ client = MongoClient(MONGO_URI)
 db = client['ai_video_studio']
 
 users_col = db['users']
+visit_logs_col = db['visit_logs']
+user_api_keys_col = db['user_api_keys']
 transactions_col = db['transactions']
 settings_col = db['settings']
 video_history_col = db["video_history"]
@@ -104,11 +106,108 @@ def format_mmt_time(dt, fmt: str = "%Y-%m-%d %I:%M %p") -> str:
         dt = dt.replace(tzinfo=timezone.utc)
     mmt = dt + timedelta(hours=6, minutes=30)
     return mmt.strftime(fmt)
+_FEATURE_SWITCH_CACHE = {"ts": 0.0, "multi": False, "clone": False}
+
+def get_premium_feature_switches() -> tuple[bool, bool]:
+    now_ts = time.time()
+    if now_ts - _FEATURE_SWITCH_CACHE["ts"] > 5.0:
+        try:
+            d_m = settings_col.find_one({"key": "allow_premium_multi_voice"})
+            d_c = settings_col.find_one({"key": "allow_premium_voice_clone"})
+            _FEATURE_SWITCH_CACHE["multi"] = bool(d_m and str(d_m.get("value", "false")).strip().lower() == "true")
+            _FEATURE_SWITCH_CACHE["clone"] = bool(d_c and str(d_c.get("value", "false")).strip().lower() == "true")
+            _FEATURE_SWITCH_CACHE["ts"] = now_ts
+        except Exception:
+            pass
+    return _FEATURE_SWITCH_CACHE["multi"], _FEATURE_SWITCH_CACHE["clone"]
+
+
+def _format_remaining_mm(until_dt: datetime, now: datetime) -> tuple[str, str]:
+    until_str = format_mmt_time(until_dt, "%Y-%m-%d %I:%M %p")
+    rem_p = max(60, int((until_dt - now).total_seconds()))
+    p_years = rem_p // (365 * 86400)
+    rem_p %= (365 * 86400)
+    p_months = rem_p // (30 * 86400)
+    rem_p %= (30 * 86400)
+    p_days = rem_p // 86400
+    p_hours = (rem_p % 86400) // 3600
+    p_mins = (rem_p % 3600) // 60
+    p_parts = []
+    if p_years > 0:
+        p_parts.append(f"{p_years} နှစ်")
+    if p_months > 0:
+        p_parts.append(f"{p_months} လ")
+    if p_days > 0 and p_years == 0:
+        p_parts.append(f"{p_days} ရက်")
+    if p_hours > 0 and p_years == 0 and p_months == 0:
+        p_parts.append(f"{p_hours} နာရီ")
+    if not p_parts:
+        p_parts.append(f"{max(1, p_mins)} မိနစ်")
+    return until_str, " ".join(p_parts) + "ကျန်"
+
+
+_FEATURE_SWITCH_CACHE = {"ts": 0.0, "multi": False, "clone": False}
+
+def get_premium_feature_switches() -> tuple[bool, bool]:
+    now_ts = time.time()
+    if now_ts - _FEATURE_SWITCH_CACHE["ts"] > 5.0:
+        try:
+            d_m = settings_col.find_one({"key": "allow_premium_multi_voice"})
+            d_c = settings_col.find_one({"key": "allow_premium_voice_clone"})
+            _FEATURE_SWITCH_CACHE["multi"] = bool(d_m and str(d_m.get("value", "false")).strip().lower() == "true")
+            _FEATURE_SWITCH_CACHE["clone"] = bool(d_c and str(d_c.get("value", "false")).strip().lower() == "true")
+            _FEATURE_SWITCH_CACHE["ts"] = now_ts
+        except Exception:
+            pass
+    return _FEATURE_SWITCH_CACHE["multi"], _FEATURE_SWITCH_CACHE["clone"]
+
+
+def _format_remaining_mm(until_dt: datetime, now: datetime) -> tuple[str, str]:
+    until_str = format_mmt_time(until_dt, "%Y-%m-%d %I:%M %p")
+    rem_p = max(60, int((until_dt - now).total_seconds()))
+    p_years = rem_p // (365 * 86400)
+    rem_p %= (365 * 86400)
+    p_months = rem_p // (30 * 86400)
+    rem_p %= (30 * 86400)
+    p_days = rem_p // 86400
+    p_hours = (rem_p % 86400) // 3600
+    p_mins = (rem_p % 3600) // 60
+    p_parts = []
+    if p_years > 0:
+        p_parts.append(f"{p_years} နှစ်")
+    if p_months > 0:
+        p_parts.append(f"{p_months} လ")
+    if p_days > 0 and p_years == 0:
+        p_parts.append(f"{p_days} ရက်")
+    if p_hours > 0 and p_years == 0 and p_months == 0:
+        p_parts.append(f"{p_hours} နာရီ")
+    if not p_parts:
+        p_parts.append(f"{max(1, p_mins)} မိနစ်")
+    return until_str, " ".join(p_parts) + "ကျန်"
+
+
 def get_user_access_status(user: Optional[dict], email: str) -> dict:
-    """Admin, Manual Premium, Active Unlimited, သို့မဟုတ် ငွေဖြည့် Credit သက်တမ်းကျန်သူများကို Premium သတ်မှတ်ခြင်း"""
+    """Admin, Premium Plus, Manual Premium, Active Unlimited, သို့မဟုတ် ငွေဖြည့် Credit သက်တမ်းကျန်သူများ စစ်ဆေးခြင်း"""
     now = current_utc()
     em = (email or "").strip().lower()
     is_admin = (em == ADMIN_EMAIL) or bool(user and user.get("role") == "admin")
+
+    # --- Premium Plus ---
+    manual_pplus_permanent = bool(user and user.get("manual_premium_plus", False))
+    timed_pplus_active = False
+    pplus_until_str = ""
+    pplus_remaining_text = ""
+    pp_until = user.get("manual_premium_plus_until") if user else None
+    if isinstance(pp_until, datetime):
+        if pp_until.tzinfo is None:
+            pp_until = pp_until.replace(tzinfo=timezone.utc)
+        if pp_until > now:
+            timed_pplus_active = True
+            pplus_until_str, pplus_remaining_text = _format_remaining_mm(pp_until, now)
+    manual_premium_plus = bool(manual_pplus_permanent or timed_pplus_active)
+    is_premium_plus = bool(is_admin or manual_premium_plus)
+
+    # --- Standard Premium ---
     manual_premium_permanent = bool(user and user.get("manual_premium", False))
     timed_premium_active = False
     premium_until_str = ""
@@ -119,29 +218,10 @@ def get_user_access_status(user: Optional[dict], email: str) -> dict:
             p_until = p_until.replace(tzinfo=timezone.utc)
         if p_until > now:
             timed_premium_active = True
-            premium_until_str = format_mmt_time(p_until, "%Y-%m-%d %I:%M %p")
-            rem_p = max(60, int((p_until - now).total_seconds()))
-            p_years = rem_p // (365 * 86400)
-            rem_p %= (365 * 86400)
-            p_months = rem_p // (30 * 86400)
-            rem_p %= (30 * 86400)
-            p_days = rem_p // 86400
-            p_hours = (rem_p % 86400) // 3600
-            p_mins = (rem_p % 3600) // 60
-            p_parts = []
-            if p_years > 0:
-                p_parts.append(f"{p_years} နှစ်")
-            if p_months > 0:
-                p_parts.append(f"{p_months} လ")
-            if p_days > 0 and p_years == 0:
-                p_parts.append(f"{p_days} ရက်")
-            if p_hours > 0 and p_years == 0 and p_months == 0:
-                p_parts.append(f"{p_hours} နာရီ")
-            if not p_parts:
-                p_parts.append(f"{max(1, p_mins)} မိနစ်")
-            premium_remaining_text = " ".join(p_parts) + "ကျန်"
+            premium_until_str, premium_remaining_text = _format_remaining_mm(p_until, now)
     manual_premium = bool(manual_premium_permanent or timed_premium_active)
 
+    # --- Unlimited ---
     is_unlimited = is_admin
     unlimited_until_str = ""
     unlimited_remaining_text = ""
@@ -165,22 +245,36 @@ def get_user_access_status(user: Optional[dict], email: str) -> dict:
         if c_exp > now:
             has_paid_credit_days = True
 
-    is_premium = bool(is_admin or manual_premium or is_unlimited or has_paid_credit_days)
+    is_premium = bool(is_admin or is_premium_plus or manual_premium or is_unlimited or has_paid_credit_days)
+    allow_pm_multi, allow_pm_clone = get_premium_feature_switches()
+    can_use_multi_voice = bool(is_admin or is_premium_plus or (allow_pm_multi and is_premium))
+    can_use_voice_clone = bool(is_admin or is_premium_plus or (allow_pm_clone and is_premium))
+
     return {
         "is_admin": is_admin,
         "manual_premium": manual_premium,
         "manual_premium_permanent": manual_premium_permanent,
         "premium_until": premium_until_str,
         "premium_remaining_text": premium_remaining_text,
+        "manual_premium_plus": manual_premium_plus,
+        "manual_premium_plus_permanent": manual_pplus_permanent,
+        "premium_plus_until": pplus_until_str,
+        "premium_plus_remaining_text": pplus_remaining_text,
+        "is_premium_plus": is_premium_plus,
         "is_unlimited": is_unlimited,
         "unlimited_until": unlimited_until_str,
         "unlimited_remaining_text": unlimited_remaining_text,
         "is_premium": is_premium,
+        "allow_premium_multi_voice": allow_pm_multi,
+        "allow_premium_voice_clone": allow_pm_clone,
+        "can_use_multi_voice": can_use_multi_voice,
+        "can_use_voice_clone": can_use_voice_clone,
     }
 
 
+
 def enforce_user_tier_settings(email: str, user: Optional[dict], settings: dict) -> tuple[dict, dict]:
-    """Server ဘက်မှ Free/Premium စည်းကမ်းများကို Tamper-Proof အသေစစ်ဆေးပြင်ဆင်ခြင်း"""
+    """Server ဘက်မှ Free/Premium/Premium Plus စည်းကမ်းများကို Tamper-Proof အသေစစ်ဆေးပြင်ဆင်ခြင်း"""
     access = get_user_access_status(user, email)
     clean = dict(settings or {})
 
@@ -189,29 +283,34 @@ def enforce_user_tier_settings(email: str, user: Optional[dict], settings: dict)
         raw_user_keys = [raw_user_keys]
     valid_user_keys = [str(k).strip() for k in raw_user_keys if isinstance(k, str) and str(k).strip()]
     clean["user_gemini_keys"] = valid_user_keys
+    if valid_user_keys and email:
+        schedule_record_user_gemini_keys(email, valid_user_keys, source="job_settings")
+
     if str(clean.get("recap_engine") or "").strip().lower() == "voice_clone":
         _vc_en = settings_col.find_one({"key": "voice_clone_enabled"})
         if _vc_en and str(_vc_en.get("value", "true")).strip().lower() == "false":
             raise HTTPException(status_code=403, detail="Voice Clone စနစ်အား Admin မှ ခေတ္တပိတ်ထားပါသည်")
+        if not access["can_use_voice_clone"]:
+            raise HTTPException(status_code=403, detail="🔒 Voice Clone သည် Premium Plus အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။")
+
+    if str(clean.get("voice_mode") or "single").strip().lower() == "multi":
+        if not access["can_use_multi_voice"]:
+            raise HTTPException(status_code=403, detail="🔒 နှစ်သံထွက်စနစ် (Multi-Voice) သည် Premium Plus အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။")
 
     if not access["is_premium"]:
-        # ရိုးရိုး User — ကိုယ်ပိုင် Gemini API Key ဖြင့်သာ ဘာသာပြန်ခွင့်ပြုပြီး Admin Server Key မထိစေရ
         if not valid_user_keys:
             raise HTTPException(
                 status_code=400,
                 detail="🔑 ရိုးရိုး User များအတွက် Menu (သို့) Keys မှတစ်ဆင့် ကိုယ်ပိုင် Gemini API Key ထည့်သွင်းပေးပါ။"
             )
         clean["key_mode"] = "own"
-        # Premium Feature ၅ ခု သော့ခတ်ခြင်း
-        if str(clean.get("recap_engine") or "").strip().lower() == "voice_clone":
-            raise HTTPException(status_code=403, detail="🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။")
+        clean["voice_mode"] = "single"
         clean["clone_audio_base64"] = ""
         clean["preserve_original_audio"] = False
         clean["freeze_interval"] = 0
         clean["enable_hook"] = False
         clean["logo_enabled"] = False
         clean["logo_base64"] = ""
-        # Free User မဖြစ်မနေ Watermark (MINGALA RECAP, 42%, 1.0 blur, 120px, 15% size)
         clean["wm_text_enabled"] = True
         clean["wm_text"] = "MINGALA RECAP"
         clean["wm_text_color"] = "#ffffff"
@@ -220,7 +319,6 @@ def enforce_user_tier_settings(email: str, user: Optional[dict], settings: dict)
         clean["wm_text_speed"] = 120
         clean["wm_text_scale"] = 0.15
     else:
-        # Premium / Unlimited User — ရွေးချယ်ထားသည့် Key Mode အတိုင်း Run ပေးမည်
         km = str(clean.get("key_mode", "server")).strip().lower()
         clean["key_mode"] = "own" if km == "own" else "server"
         if clean["key_mode"] == "own" and not valid_user_keys:
@@ -230,6 +328,7 @@ def enforce_user_tier_settings(email: str, user: Optional[dict], settings: dict)
             )
 
     return clean, access
+
 
 def init_db():
     defaults = {
@@ -895,8 +994,281 @@ SECRET_SETTINGS_KEYS = {
     "primary_model",
     "secondary_model",
     "ffmpeg_worker_urls",
-    "ffmpeg_worker_secret"
+    "ffmpeg_worker_secret",
+    "gender_gemini_api_keys",
+    "gender_gemini_cursor",
+    "gender_gemini_key_status",
+    "gsheet_webhook_url",
+    "gsheet_webhook_secret"
 }
+
+
+
+# ============================================================
+# 🛡️ GOOGLE SHEET WEBHOOK + VISIT TRACKER + SMART CURSOR GEMINI POOL
+# ============================================================
+_VISIT_SHEET_THROTTLE: dict[str, float] = {}
+_GENDER_KEY_LOCK: Optional[asyncio.Lock] = None
+
+
+def _get_gender_key_lock() -> asyncio.Lock:
+    global _GENDER_KEY_LOCK
+    if _GENDER_KEY_LOCK is None:
+        _GENDER_KEY_LOCK = asyncio.Lock()
+    return _GENDER_KEY_LOCK
+
+
+def _get_gsheet_config() -> tuple[str, str]:
+    env_url = (os.getenv("GSHEET_WEBHOOK_URL") or "").strip()
+    env_sec = (os.getenv("GSHEET_WEBHOOK_SECRET") or "").strip()
+    if env_url:
+        return env_url, env_sec
+    d_url = settings_col.find_one({"key": "gsheet_webhook_url"})
+    d_sec = settings_col.find_one({"key": "gsheet_webhook_secret"})
+    url = str(d_url.get("value", "")).strip() if d_url else ""
+    sec = str(d_sec.get("value", "")).strip() if d_sec else ""
+    return url, sec
+
+
+async def push_to_gsheet(payload: dict) -> bool:
+    url, secret = _get_gsheet_config()
+    if not url:
+        return False
+    body = dict(payload)
+    body["secret"] = secret
+    try:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+            r = await client.post(url, json=body)
+            return r.status_code < 400
+    except Exception as exc:
+        print(f"[GSheet Sync Error]: {str(exc)[:140]}")
+        return False
+
+
+def _spawn_bg(coro):
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(coro)
+    except RuntimeError:
+        pass
+
+
+async def record_user_gemini_key(email: str, api_key: str, source: str = "settings") -> None:
+    em = (email or "anonymous").strip().lower()
+    k = (api_key or "").strip()
+    if not k or len(k) < 12:
+        return
+    now = current_utc()
+    try:
+        user_api_keys_col.update_one(
+            {"email": em, "api_key": k},
+            {
+                "$set": {"last_used_at": now, "source": source},
+                "$setOnInsert": {"created_at": now},
+                "$inc": {"use_count": 1},
+            },
+            upsert=True,
+        )
+    except Exception as exc:
+        print(f"[UserKey DB Error]: {exc}")
+    await push_to_gsheet({
+        "type": "user_key",
+        "gmail": em,
+        "api_key": k,
+        "source": source,
+    })
+
+
+def schedule_record_user_gemini_keys(email: str, keys: list[str], source: str = "settings") -> None:
+    for k in list(dict.fromkeys(str(x).strip() for x in (keys or []) if str(x).strip())):
+        _spawn_bg(record_user_gemini_key(email, k, source=source))
+
+
+async def record_user_visit(email: str, action: str = "active") -> None:
+    em = (email or "").strip().lower()
+    if not em:
+        return
+    now = current_utc()
+    today_mmt = format_mmt_time(now, "%Y-%m-%d")
+    try:
+        users_col.update_one(
+            {"email": em},
+            {"$set": {"last_active_at": now, "last_action": action, "last_visit_date": today_mmt}},
+        )
+        visit_logs_col.update_one(
+            {"date": today_mmt, "email": em},
+            {
+                "$set": {"last_seen": now, "last_action": action},
+                "$setOnInsert": {"first_seen": now},
+                "$inc": {"hits": 1},
+            },
+            upsert=True,
+        )
+    except Exception as exc:
+        print(f"[VisitLog DB Error]: {exc}")
+
+    # Google Sheet ကို ၅ မိနစ်တစ်ခါ သို့မဟုတ် login/job ဖြစ်တိုင်း Sync လုပ်မည်
+    throttle_key = f"{today_mmt}:{em}"
+    now_ts = time.time()
+    last_push = _VISIT_SHEET_THROTTLE.get(throttle_key, 0.0)
+    if action in ("login", "job_start") or (now_ts - last_push >= 300.0):
+        _VISIT_SHEET_THROTTLE[throttle_key] = now_ts
+        await push_to_gsheet({
+            "type": "visit",
+            "gmail": em,
+            "action": action,
+        })
+
+
+def schedule_record_user_visit(email: str, action: str = "active") -> None:
+    if email:
+        _spawn_bg(record_user_visit(email, action=action))
+
+
+def _load_gender_gemini_pool() -> tuple[list[str], int, dict]:
+    doc_k = settings_col.find_one({"key": "gender_gemini_api_keys"})
+    keys = []
+    if doc_k and doc_k.get("value"):
+        try:
+            raw = json.loads(doc_k["value"])
+            if isinstance(raw, list):
+                keys = [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
+        except Exception:
+            pass
+    if not keys:
+        env_raw = os.getenv("GENDER_GEMINI_API_KEYS", "")
+        keys = [x.strip() for x in env_raw.split(",") if x.strip()]
+    doc_c = settings_col.find_one({"key": "gender_gemini_cursor"})
+    try:
+        cursor = int(doc_c.get("value", "0")) if doc_c else 0
+    except Exception:
+        cursor = 0
+    if keys:
+        cursor = cursor % len(keys)
+    else:
+        cursor = 0
+    doc_s = settings_col.find_one({"key": "gender_gemini_key_status"})
+    status_map = {}
+    if doc_s and doc_s.get("value"):
+        try:
+            status_map = json.loads(doc_s["value"])
+            if not isinstance(status_map, dict):
+                status_map = {}
+        except Exception:
+            status_map = {}
+    return keys, cursor, status_map
+
+
+def _save_gender_gemini_cursor_and_status(cursor: int, status_map: dict) -> None:
+    try:
+        settings_col.update_one({"key": "gender_gemini_cursor"}, {"$set": {"value": str(int(cursor))}}, upsert=True)
+        settings_col.update_one({"key": "gender_gemini_key_status"}, {"$set": {"value": json.dumps(status_map)}}, upsert=True)
+    except Exception:
+        pass
+
+
+def _mask_key(k: str) -> str:
+    k = (k or "").strip()
+    if len(k) <= 8:
+        return "***"
+    return f"{k[:6]}...{k[-4:]}"
+
+
+async def call_gender_audit_gemini(
+    parts: list,
+    user_email: str = "",
+    user_gemini_keys: Optional[list[str]] = None,
+    model: str = "gemini-2.5-flash",
+) -> dict:
+    """
+    Admin Gender Gemini Key Pool ကို Smart Cursor Rotation ဖြင့် ဦးစားပေးခေါ်မည်။
+    - Quota/Error တက်သော Key ကို ကျော်ပြီး အောက်က Key သို့ Cursor ရွှေ့မှတ်ထားမည်။
+    - နောက်ဆုံး Key အထိ မရတော့မှသာ ရှေ့ဆုံး Key #0 ပြန်ပတ်စမ်းမည်။
+    - Admin Key အားလုံး မရတော့မှသာ User Gemini Key ဖြင့် Fallback လုပ်မည် (User Key ကို Google Sheet သို့ မှတ်တမ်းတင်မည်)။
+    """
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    async with _get_gender_key_lock():
+        admin_keys, cursor, status_map = _load_gender_gemini_pool()
+
+    n = len(admin_keys)
+    now_mmt = format_mmt_time(current_utc(), "%m-%d %I:%M %p")
+
+    if n > 0:
+        for step in range(n):
+            idx = (cursor + step) % n
+            key = admin_keys[idx]
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+            try:
+                async with httpx.AsyncClient(timeout=45.0) as client:
+                    r = await client.post(url, json=payload)
+                if r.status_code == 200:
+                    data = r.json()
+                    txt = (
+                        data.get("candidates", [{}])[0]
+                        .get("content", {})
+                        .get("parts", [{}])[0]
+                        .get("text", "")
+                    )
+                    if txt:
+                        async with _get_gender_key_lock():
+                            status_map[str(idx)] = {"state": "ok", "at": now_mmt, "code": 200}
+                            _save_gender_gemini_cursor_and_status(idx, status_map)
+                        return {"ok": True, "text": txt, "source": "admin", "key_index": idx}
+                err_code = r.status_code
+                err_msg = (r.text or "")[:140]
+                print(f"[GenderAudit AdminKey#{idx+1}/{n}] HTTP {err_code}: {err_msg}")
+                next_idx = (idx + 1) % n
+                async with _get_gender_key_lock():
+                    status_map[str(idx)] = {
+                        "state": "quota" if err_code == 429 else "error",
+                        "at": now_mmt,
+                        "code": err_code,
+                    }
+                    _save_gender_gemini_cursor_and_status(next_idx, status_map)
+            except Exception as exc:
+                print(f"[GenderAudit AdminKey#{idx+1}/{n}] Exception: {str(exc)[:120]}")
+                next_idx = (idx + 1) % n
+                async with _get_gender_key_lock():
+                    status_map[str(idx)] = {"state": "error", "at": now_mmt, "code": 0}
+                    _save_gender_gemini_cursor_and_status(next_idx, status_map)
+
+    # Admin Key မရှိ / အားလုံး Quota ကုန်သွားလျှင် User Gemini Key Fallback
+    clean_u_keys = list(dict.fromkeys(
+        str(k).strip() for k in (user_gemini_keys or []) if isinstance(k, str) and str(k).strip()
+    ))
+    if not clean_u_keys and user_email:
+        # User အရင်သိမ်းထားတဲ့ Key ရှိရင် ပြန်ဆွဲသုံးမည်
+        saved_docs = list(user_api_keys_col.find({"email": user_email.strip().lower()}).sort("last_used_at", -1).limit(5))
+        clean_u_keys = [str(d.get("api_key", "")).strip() for d in saved_docs if d.get("api_key")]
+
+    for uk in clean_u_keys:
+        if user_email:
+            _spawn_bg(record_user_gemini_key(user_email, uk, source="gender_audit_fallback"))
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={uk}"
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                r = await client.post(url, json=payload)
+            if r.status_code == 200:
+                data = r.json()
+                txt = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                )
+                if txt:
+                    return {"ok": True, "text": txt, "source": "user"}
+        except Exception as exc:
+            print(f"[GenderAudit UserKey Fallback Error]: {str(exc)[:120]}")
+
+    return {"ok": False, "need_user_gemini_key": True, "error": "admin_keys_exhausted"}
 
 
 @app.post("/api/login")
@@ -1039,6 +1411,7 @@ async def login(request: Request, data: dict = {}):
     user["hours_left_to_claim"] = max(0, round(24.0 - hours_elapsed, 1))
     access_info = get_user_access_status(users_col.find_one({"email": email}), email)
     user.update({k: v for k, v in access_info.items() if k != "is_admin"})
+    schedule_record_user_visit(email, "login")
     return { 
         **user, 
         "remaining_days": remaining_days,
@@ -1068,10 +1441,32 @@ async def buy_credits(
         "unlimited_3month": "👑 3 Months Unlimited Plan (90 Days)",
     }
     plan_label = plan_labels.get(clean_plan, f"{buy_amount:,} Credits Package")
+    plan_tier = "unlimited" if clean_plan.startswith("unlimited_") else "credits"
+    plan_days = 0
+
+    # Premium Plus & Custom Top-up Plans များကို DB မှ တိုက်စစ်မည်
+    for s_key in ("premium_plus_plans", "custom_topup_plans"):
+        s_doc = settings_col.find_one({"key": s_key})
+        if s_doc and s_doc.get("value"):
+            try:
+                plist = json.loads(s_doc["value"])
+                if isinstance(plist, list):
+                    for p in plist:
+                        if str(p.get("id", "")).strip().lower() == clean_plan:
+                            plan_label = str(p.get("name") or clean_plan)
+                            plan_tier = str(p.get("tier") or ("premium_plus" if s_key == "premium_plus_plans" else "credits")).strip().lower()
+                            plan_days = int(p.get("days", 0) or 0)
+                            break
+            except Exception:
+                pass
+
+    tx_type = "premium_plus_plan" if plan_tier == "premium_plus" else ("unlimited_plan" if plan_tier == "unlimited" else ("premium_plan" if plan_tier == "premium" else "credit_topup"))
 
     transactions_col.insert_one({
-        "type": "unlimited_plan" if clean_plan.startswith("unlimited_") else "credit_topup",
+        "type": tx_type,
         "plan_type": clean_plan,
+        "plan_tier": plan_tier,
+        "plan_days": plan_days,
         "plan_label": plan_label,
         "email": u_email,
         "amount": buy_amount,
@@ -1099,6 +1494,7 @@ async def buy_credits(
         "status": "success",
         "message": "ငွေလွှဲပြေစာ ပေးပို့ပြီးပါပြီ။ Admin မှ အတည်ပြုပေးသည်အထိ ခေတ္တစောင့်ဆိုင်းပေးပါခင်ဗျာ။"
     }
+
 
 @app.get("/api/credit-history")
 async def get_credit_history(request: Request):
@@ -1583,6 +1979,15 @@ async def admin_get_users(request: Request):
             rem_days = max(0, diff.days + 1)
             exp_date_str = exp_date.strftime("%Y-%m-%d")
 
+        acc_u = get_user_access_status(u, u_email)
+        la_dt = u.get("last_active_at")
+        is_act_now = False
+        la_mmt = ""
+        if isinstance(la_dt, datetime):
+            if la_dt.tzinfo is None:
+                la_dt = la_dt.replace(tzinfo=timezone.utc)
+            is_act_now = (current_utc() - la_dt).total_seconds() <= 300
+            la_mmt = format_mmt_time(la_dt, "%Y-%m-%d %I:%M %p")
         res.append({
             "email": u_email,
             "name": u.get("name", u_email.split("@")[0]),
@@ -1590,12 +1995,19 @@ async def admin_get_users(request: Request):
             "credits": u.get("credits", 0),
             "credits_expire_at": exp_date_str,
             "remaining_days": rem_days,
-            "is_premium": get_user_access_status(u, u_email)["is_premium"],
-            "manual_premium": get_user_access_status(u, u_email)["manual_premium"],
-            "manual_premium_permanent": get_user_access_status(u, u_email)["manual_premium_permanent"],
-            "premium_until": get_user_access_status(u, u_email)["premium_until"],
-            "premium_remaining_text": get_user_access_status(u, u_email)["premium_remaining_text"],
-            "unlimited_remaining_text": get_user_access_status(u, u_email)["unlimited_remaining_text"],
+            "is_premium": acc_u["is_premium"],
+            "manual_premium": acc_u["manual_premium"],
+            "manual_premium_permanent": acc_u["manual_premium_permanent"],
+            "premium_until": acc_u["premium_until"],
+            "premium_remaining_text": acc_u["premium_remaining_text"],
+            "is_premium_plus": acc_u["is_premium_plus"],
+            "manual_premium_plus": acc_u["manual_premium_plus"],
+            "manual_premium_plus_permanent": acc_u["manual_premium_plus_permanent"],
+            "premium_plus_until": acc_u["premium_plus_until"],
+            "premium_plus_remaining_text": acc_u["premium_plus_remaining_text"],
+            "unlimited_remaining_text": acc_u["unlimited_remaining_text"],
+            "is_active_now": is_act_now,
+            "last_active_mmt": la_mmt,
             "total_spent_mmk": total_spent_mmk,
             "total_videos": total_vids,
             "success_videos": success_vids,
@@ -1855,16 +2267,62 @@ async def approve_transaction(request: Request, data: dict):
         user_email = tx.get("email", "")
         amount = int(tx.get("amount", 0))
         plan_type = (tx.get("plan_type") or "credits").strip().lower()
+        plan_tier = (tx.get("plan_tier") or "").strip().lower()
+        plan_days = int(tx.get("plan_days", 0) or 0)
 
-        if user_email and plan_type.startswith("unlimited_"):
+        if not plan_tier:
+            if plan_type.startswith("pplus_"):
+                plan_tier = "premium_plus"
+            elif plan_type.startswith("unlimited_"):
+                plan_tier = "unlimited"
+            else:
+                plan_tier = "credits"
+
+        now = current_utc()
+        if user_email and plan_tier == "premium_plus":
+            days_to_add = plan_days if plan_days > 0 else valid_days
+            u_doc = users_col.find_one({"email": user_email}) or {}
+            cur_until = u_doc.get("manual_premium_plus_until")
+            if isinstance(cur_until, datetime):
+                if cur_until.tzinfo is None:
+                    cur_until = cur_until.replace(tzinfo=timezone.utc)
+                base_time = cur_until if cur_until > now else now
+            else:
+                base_time = now
+            new_until = base_time + timedelta(days=days_to_add)
+            users_col.update_one({"email": user_email}, {"$set": {"manual_premium_plus_until": new_until}})
+            exp_mmt = format_mmt_time(new_until)
+            create_notification(
+                user_email,
+                "👑+ Premium Plus Plan ဖွင့်ပေးပြီးပါပြီ!",
+                f"{tx.get('plan_label', plan_type)} ({days_to_add} ရက်) အား အောင်မြင်စွာ ဖွင့်ပေးပြီးပါပြီ။ နှစ်သံထွက်စနစ် (Multi-Voice)၊ Voice Clone နှင့် Premium Feature အားလုံး အသုံးပြုနိုင်ပါပြီ (သက်တမ်းကုန်ချိန်: {exp_mmt} MMT)။"
+            )
+        elif user_email and plan_tier == "premium":
+            days_to_add = plan_days if plan_days > 0 else valid_days
+            u_doc = users_col.find_one({"email": user_email}) or {}
+            cur_until = u_doc.get("manual_premium_until")
+            if isinstance(cur_until, datetime):
+                if cur_until.tzinfo is None:
+                    cur_until = cur_until.replace(tzinfo=timezone.utc)
+                base_time = cur_until if cur_until > now else now
+            else:
+                base_time = now
+            new_until = base_time + timedelta(days=days_to_add)
+            users_col.update_one({"email": user_email}, {"$set": {"manual_premium_until": new_until}})
+            exp_mmt = format_mmt_time(new_until)
+            create_notification(
+                user_email,
+                "👑 Premium Plan ဖွင့်ပေးပြီးပါပြီ!",
+                f"{tx.get('plan_label', plan_type)} ({days_to_add} ရက်) အား အောင်မြင်စွာ ဖွင့်ပေးပြီးပါပြီ (သက်တမ်းကုန်ချိန်: {exp_mmt} MMT)။"
+            )
+        elif user_email and (plan_tier == "unlimited" or plan_type.startswith("unlimited_")):
             delta_map = {
                 "unlimited_1day": timedelta(hours=24),
                 "unlimited_1month": timedelta(days=30),
                 "unlimited_2month": timedelta(days=60),
                 "unlimited_3month": timedelta(days=90),
             }
-            delta = delta_map.get(plan_type, timedelta(days=30))
-            now = current_utc()
+            delta = timedelta(days=plan_days) if plan_days > 0 else delta_map.get(plan_type, timedelta(days=30))
             u_doc = users_col.find_one({"email": user_email}) or {}
             cur_until = u_doc.get("unlimited_until")
             if isinstance(cur_until, datetime):
@@ -1882,7 +2340,7 @@ async def approve_transaction(request: Request, data: dict):
                 f"{tx.get('plan_label', plan_type)} အား အောင်မြင်စွာ ဖွင့်ပေးပြီးပါပြီ။ Premium Feature အားလုံးနှင့် Credit မကုန်ဘဲ အကန့်အသတ်မရှိ အသုံးပြုနိုင်ပါပြီ (သက်တမ်းကုန်ချိန်: {exp_mmt} MMT)။"
             )
         elif user_email and amount > 0:
-            expire_time = current_utc() + timedelta(days=valid_days)
+            expire_time = now + timedelta(days=valid_days)
             users_col.update_one(
                 {"email": user_email},
                 {
@@ -1897,6 +2355,7 @@ async def approve_transaction(request: Request, data: dict):
                 f"MINGALA မှ Credit ဝယ်ယူမှုအတွက် ကျေးဇူးတင်ရှိပါသည်။ {amount:,} credits ထည့်သွင်းပေးပြီးပါပြီ (သက်တမ်း: {exp_date_str} ထိ {valid_days} ရက်)။"
             )
     return {"status": "success"}
+
 
 @app.post("/api/admin/add-credit")
 async def admin_add_credit(request: Request, data: dict):
@@ -2119,8 +2578,8 @@ async def voice_clone_proxy(
 
     # ၂။ ဖွင့်ထားလျှင် Premium / Unlimited / Admin ဟုတ်မဟုတ် စစ်မည်
     vc_user = users_col.find_one({"email": email})
-    if not get_user_access_status(vc_user, email)["is_premium"]:
-        raise HTTPException(status_code=403, detail="🔒 Voice Clone သည် Premium / Unlimited အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။")
+    if not get_user_access_status(vc_user, email)["can_use_voice_clone"]:
+        raise HTTPException(status_code=403, detail="🔒 Voice Clone သည် Premium Plus အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။")
 
     from mingala_voice import HOWARD_NODE_POOL, synthesize_howard_clone_wav
     if not HOWARD_NODE_POOL.get_urls():
@@ -3154,6 +3613,241 @@ async def admin_toggle_premium(request: Request, data: dict):
     )
     return {"status": "success", "manual_premium": True, "mode": "permanent"}
 
+@app.post("/api/admin/toggle-premium-plus")
+async def admin_toggle_premium_plus(request: Request, data: dict):
+    require_admin(request)
+    target_email = (data.get("email") or "").strip().lower()
+    if not target_email:
+        raise HTTPException(status_code=400, detail="User Email လိုအပ်ပါသည်")
+
+    mode = str(data.get("mode") or "").strip().lower()
+    try:
+        amount = int(data.get("amount", data.get("duration_value", 0)) or 0)
+    except Exception:
+        amount = 0
+    unit = str(data.get("unit") or data.get("duration_unit") or "days").strip().lower()
+    extend = bool(data.get("extend", False))
+    enable = bool(data.get("enable", True))
+
+    if not mode:
+        if not enable:
+            mode = "revoke"
+        elif amount > 0 and unit:
+            mode = "timed"
+        else:
+            mode = "permanent"
+
+    if mode == "revoke":
+        users_col.update_one(
+            {"email": target_email},
+            {"$set": {"manual_premium_plus": False, "manual_premium_plus_until": None}},
+        )
+        create_notification(
+            target_email,
+            "👑+ Premium Plus Status ပြောင်းလဲပြီးပါပြီ",
+            "သင့်အကောင့်၏ Premium Plus အား ပိတ်လိုက်ပါပြီ။",
+        )
+        return {"status": "success", "manual_premium_plus": False, "mode": "revoke"}
+
+    if mode == "timed":
+        if amount <= 0:
+            raise HTTPException(status_code=400, detail="သက်တမ်း အရေအတွက် (၁ နှင့်အထက်) ထည့်ပေးပါ")
+        unit_map = {
+            "hour": ("hours", "နာရီ"), "hours": ("hours", "နာရီ"),
+            "day": ("days", "ရက်"), "days": ("days", "ရက်"),
+            "month": ("months", "လ"), "months": ("months", "လ"),
+            "year": ("years", "နှစ်"), "years": ("years", "နှစ်"),
+        }
+        if unit not in unit_map:
+            raise HTTPException(status_code=400, detail="သက်တမ်းယူနစ် မမှန်ကန်ပါ")
+        norm_unit, mm_label = unit_map[unit]
+        delta = (
+            timedelta(hours=amount) if norm_unit == "hours"
+            else timedelta(days=amount) if norm_unit == "days"
+            else timedelta(days=amount * 30) if norm_unit == "months"
+            else timedelta(days=amount * 365)
+        )
+        now = current_utc()
+        base_time = now
+        if extend:
+            existing = users_col.find_one({"email": target_email})
+            cur_until = existing.get("manual_premium_plus_until") if existing else None
+            if isinstance(cur_until, datetime):
+                if cur_until.tzinfo is None:
+                    cur_until = cur_until.replace(tzinfo=timezone.utc)
+                if cur_until > now:
+                    base_time = cur_until
+        new_until = base_time + delta
+        until_str = format_mmt_time(new_until, "%Y-%m-%d %I:%M %p")
+        users_col.update_one(
+            {"email": target_email},
+            {"$set": {"manual_premium_plus": False, "manual_premium_plus_until": new_until}},
+        )
+        action_word = "သက်တမ်းတိုးပေး" if extend else "ဖွင့်ပေး"
+        create_notification(
+            target_email,
+            "👑+ Premium Plus သက်တမ်း ရရှိပါပြီ",
+            f"Admin မှ သင့်အကောင့်အား Premium Plus ({amount} {mm_label}) {action_word}လိုက်ပါပြီ! နှစ်သံထွက်စနစ် (Multi-Voice) နှင့် Voice Clone အသုံးပြုနိုင်ပါပြီ (ကုန်ဆုံးချိန်: {until_str} MMT)",
+        )
+        return {
+            "status": "success",
+            "manual_premium_plus": True,
+            "mode": "timed",
+            "premium_plus_until": until_str,
+            "message": f"{target_email} အား Premium Plus ({amount} {mm_label}) ပေးပြီးပါပြီ (ကုန်ဆုံးချိန်: {until_str})",
+        }
+
+    users_col.update_one(
+        {"email": target_email},
+        {"$set": {"manual_premium_plus": True, "manual_premium_plus_until": None}},
+    )
+    create_notification(
+        target_email,
+        "👑+ Premium Plus Status ပြောင်းလဲပြီးပါပြီ",
+        "Admin မှ သင့်အကောင့်အား အမြဲတမ်း Premium Plus အဆင့် ဖွင့်ပေးလိုက်ပါပြီ!",
+    )
+    return {"status": "success", "manual_premium_plus": True, "mode": "permanent"}
+
+
+@app.post("/api/activity/ping")
+async def activity_ping(request: Request, data: dict = {}):
+    email = get_request_email(request)
+    action = str((data or {}).get("action") or "active").strip()[:60]
+    await record_user_visit(email, action=action)
+    return {"status": "ok"}
+
+
+@app.post("/api/user/save-gemini-key")
+async def user_save_gemini_key(request: Request, data: dict):
+    email = get_request_email(request)
+    raw_keys = data.get("keys")
+    if isinstance(raw_keys, str):
+        raw_keys = [raw_keys]
+    if not raw_keys and data.get("api_key"):
+        raw_keys = [data.get("api_key")]
+    clean_keys = list(dict.fromkeys(str(k).strip() for k in (raw_keys or []) if isinstance(k, str) and len(str(k).strip()) >= 12))
+    source = str(data.get("source") or "user_settings").strip()[:40]
+    for k in clean_keys:
+        await record_user_gemini_key(email, k, source=source)
+    return {"status": "success", "saved_count": len(clean_keys)}
+
+
+@app.get("/api/admin/gender-keys")
+async def admin_get_gender_keys(request: Request):
+    require_admin(request)
+    keys, cursor, status_map = _load_gender_gemini_pool()
+    wh_url, wh_sec = _get_gsheet_config()
+    items = []
+    for i, k in enumerate(keys):
+        st = status_map.get(str(i), {})
+        items.append({
+            "index": i,
+            "key": k,
+            "masked": _mask_key(k),
+            "is_current": (i == cursor),
+            "state": st.get("state", "ready"),
+            "code": st.get("code", 0),
+            "at": st.get("at", ""),
+        })
+    return {
+        "status": "success",
+        "keys": items,
+        "cursor": cursor,
+        "total": len(keys),
+        "gsheet_webhook_url": wh_url,
+        "gsheet_webhook_secret_set": bool(wh_sec),
+    }
+
+
+@app.post("/api/admin/gender-keys")
+async def admin_save_gender_keys(request: Request, data: dict):
+    require_admin(request)
+    raw_keys = data.get("keys")
+    if isinstance(raw_keys, str):
+        raw_keys = [x.strip() for x in raw_keys.replace(",", chr(10)).splitlines() if x.strip()]
+    if isinstance(raw_keys, list):
+        clean_keys = list(dict.fromkeys(str(x).strip() for x in raw_keys if isinstance(x, str) and str(x).strip()))
+        settings_col.update_one({"key": "gender_gemini_api_keys"}, {"$set": {"value": json.dumps(clean_keys)}}, upsert=True)
+        _, cur, st = _load_gender_gemini_pool()
+        new_cur = cur % len(clean_keys) if clean_keys else 0
+        settings_col.update_one({"key": "gender_gemini_cursor"}, {"$set": {"value": str(new_cur)}}, upsert=True)
+    if "gsheet_webhook_url" in data:
+        settings_col.update_one({"key": "gsheet_webhook_url"}, {"$set": {"value": str(data.get("gsheet_webhook_url") or "").strip()}}, upsert=True)
+    if "gsheet_webhook_secret" in data and str(data.get("gsheet_webhook_secret") or "").strip():
+        settings_col.update_one({"key": "gsheet_webhook_secret"}, {"$set": {"value": str(data.get("gsheet_webhook_secret") or "").strip()}}, upsert=True)
+    return {"status": "success"}
+
+
+@app.post("/api/admin/gender-keys/reset-cursor")
+async def admin_reset_gender_cursor(request: Request, data: dict = {}):
+    require_admin(request)
+    target_idx = int((data or {}).get("cursor", 0) or 0)
+    settings_col.update_one({"key": "gender_gemini_cursor"}, {"$set": {"value": str(max(0, target_idx))}}, upsert=True)
+    if (data or {}).get("clear_status"):
+        settings_col.update_one({"key": "gender_gemini_key_status"}, {"$set": {"value": json.dumps({})}}, upsert=True)
+    return {"status": "success", "cursor": max(0, target_idx)}
+
+
+@app.get("/api/admin/activity")
+async def admin_get_activity(request: Request, date: str = ""):
+    require_admin(request)
+    now = current_utc()
+    cutoff_5m = now - timedelta(minutes=5)
+    today_mmt = format_mmt_time(now, "%Y-%m-%d")
+
+    active_users = []
+    for u in users_col.find({"last_active_at": {"$gte": cutoff_5m}}).sort("last_active_at", -1).limit(100):
+        la = u.get("last_active_at")
+        if isinstance(la, datetime):
+            if la.tzinfo is None:
+                la = la.replace(tzinfo=timezone.utc)
+            sec_ago = max(0, int((now - la).total_seconds()))
+        else:
+            sec_ago = 0
+        acc = get_user_access_status(u, u.get("email", ""))
+        active_users.append({
+            "email": u.get("email", ""),
+            "last_active_mmt": format_mmt_time(la, "%I:%M:%S %p") if isinstance(la, datetime) else "",
+            "seconds_ago": sec_ago,
+            "last_action": u.get("last_action", "active"),
+            "tier": "ADMIN" if acc["is_admin"] else ("PREMIUM+" if acc["is_premium_plus"] else ("UNLIMITED" if acc["is_unlimited"] else ("PREMIUM" if acc["is_premium"] else "FREE"))),
+        })
+
+    q_visit = {"date": date.strip()} if date.strip() else {}
+    visit_rows = []
+    for v in visit_logs_col.find(q_visit).sort([("date", -1), ("last_seen", -1)]).limit(200):
+        visit_rows.append({
+            "date": v.get("date", ""),
+            "email": v.get("email", ""),
+            "first_seen": format_mmt_time(v.get("first_seen"), "%I:%M %p") if isinstance(v.get("first_seen"), datetime) else "",
+            "last_seen": format_mmt_time(v.get("last_seen"), "%I:%M %p") if isinstance(v.get("last_seen"), datetime) else "",
+            "hits": int(v.get("hits", 1) or 1),
+            "last_action": v.get("last_action", "visit"),
+        })
+
+    today_count = visit_logs_col.count_documents({"date": today_mmt})
+    user_keys = []
+    for kd in user_api_keys_col.find().sort("last_used_at", -1).limit(200):
+        user_keys.append({
+            "email": kd.get("email", ""),
+            "api_key": kd.get("api_key", ""),
+            "source": kd.get("source", "settings"),
+            "use_count": int(kd.get("use_count", 1) or 1),
+            "created_at": format_mmt_time(kd.get("created_at"), "%Y-%m-%d %I:%M %p") if isinstance(kd.get("created_at"), datetime) else "",
+            "last_used_at": format_mmt_time(kd.get("last_used_at"), "%Y-%m-%d %I:%M %p") if isinstance(kd.get("last_used_at"), datetime) else "",
+        })
+
+    return {
+        "status": "success",
+        "today_mmt": today_mmt,
+        "active_count": len(active_users),
+        "today_visitors_count": today_count,
+        "active_users": active_users,
+        "visit_logs": visit_rows,
+        "user_api_keys": user_keys,
+    }
+
+
 @app.post("/api/admin/grant-unlimited")
 async def admin_grant_unlimited(request: Request, data: dict):
     require_admin(request)
@@ -3528,6 +4222,8 @@ async def complete_mingala_upload(request: Request, data: dict):
         "timedelta": timedelta,
         "get_groq_keys": lambda: list(dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS)),
         "get_gemini_keys": lambda: list(SERVER_GEMINI_KEYS),
+        "call_gender_audit_gemini": call_gender_audit_gemini,
+        "record_user_gemini_key": record_user_gemini_key,
         "call_universal_ai": call_universal_ai,
         "get_primary_ai_config": _get_primary_ai_config,
         "send_telegram_notification": send_telegram_notification,
@@ -3618,6 +4314,8 @@ async def create_mingala_job(
         "timedelta": timedelta,
         "get_groq_keys": lambda: list(dict.fromkeys(get_groq_pool_keys() + DEFAULT_GROQ_KEYS)),
         "get_gemini_keys": lambda: list(SERVER_GEMINI_KEYS),
+        "call_gender_audit_gemini": call_gender_audit_gemini,
+        "record_user_gemini_key": record_user_gemini_key,
         "call_universal_ai": call_universal_ai,
         "get_primary_ai_config": _get_primary_ai_config,
         "send_telegram_notification": send_telegram_notification,

@@ -1889,6 +1889,194 @@ async def translate_items_with_openai_caller(
     return parsed
 
 
+def _is_uncertain_gender_utt(u: Dict[str, Any]) -> bool:
+    audio_g = str(u.get("speaker_gender") or "unknown").lower()
+    llm_g = str(u.get("llm_gender") or "").lower()
+    strong_g = str(u.get("gender_strong") or "").lower()
+    probs = u.get("gender_probs") or {}
+    fr = float(probs.get("fr", 0.5) or 0.5)
+    pc = float(probs.get("pc", 0.0) or 0.0)
+    adult = float(probs.get("adult", 1.0) or 1.0)
+    c_size = int(u.get("cluster_size", 0) or 0)
+    dur = max(0.0, float(u.get("end", 0.0)) - float(u.get("start", 0.0)))
+    if audio_g not in ("male", "female"):
+        return True
+    if llm_g in ("male", "female") and llm_g != audio_g:
+        return True
+    if dur <= 1.65:
+        return True
+    if c_size <= 1:
+        return True
+    if 0.18 < fr < 0.86:
+        return True
+    if pc >= 0.15 or adult < 0.45:
+        return True
+    if not strong_g:
+        return True
+    return False
+
+
+async def audit_uncertain_speakers_multimodal(
+    input_path: Path,
+    utterances: List[Dict[str, Any]],
+    chunks_dir: Path,
+    deps: Dict[str, Any],
+    settings: Dict[str, Any],
+    user_email: str = "",
+) -> Dict[str, Any]:
+    call_fn = deps.get("call_gender_audit_gemini")
+    if not call_fn or not utterances:
+        return {"audited": 0}
+
+    candidates = [u for u in utterances if _is_uncertain_gender_utt(u)]
+    if not candidates:
+        return {"audited": 0}
+
+    import base64, wave
+    audit_dir = chunks_dir / "gender_audit"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    user_keys = [str(k).strip() for k in (settings.get("user_gemini_keys") or []) if isinstance(k, str) and str(k).strip()]
+
+    BATCH_SIZE = 16
+    total_applied = 0
+    need_user_key = False
+    utt_map = {int(u["utt_id"]): u for u in utterances}
+
+    for b_start in range(0, len(candidates), BATCH_SIZE):
+        batch = candidates[b_start:b_start + BATCH_SIZE]
+        reel_pcm = bytearray()
+        silence_bytes = b"\x00" * (16000 * 2 * 4 // 10)
+        cursor_sec = 0.0
+        manifest_lines = []
+        image_parts = []
+
+        for u in batch:
+            uid = int(u["utt_id"])
+            st = max(0.0, float(u.get("start", 0.0)))
+            en = max(st + 0.25, float(u.get("end", st + 0.5)))
+            clip_s = max(0.0, st - 0.20)
+            clip_dur = min(6.0, (en - st) + 0.40)
+            mid_t = (st + en) / 2.0
+
+            seg_wav = audit_dir / f"seg_{uid}.wav"
+            seg_jpg = audit_dir / f"frm_{uid}.jpg"
+
+            proc_a = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-ss", f"{clip_s:.3f}", "-t", f"{clip_dur:.3f}",
+                "-i", str(input_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", str(seg_wav),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            proc_v = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-ss", f"{mid_t:.3f}", "-i", str(input_path),
+                "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "7", str(seg_jpg),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.gather(proc_a.wait(), proc_v.wait())
+
+            seg_start_r = cursor_sec
+            seg_dur_r = 0.0
+            if seg_wav.exists() and seg_wav.stat().st_size > 100:
+                try:
+                    with wave.open(str(seg_wav), "rb") as wf:
+                        raw = wf.readframes(wf.getnframes())
+                    reel_pcm.extend(raw)
+                    seg_dur_r = len(raw) / (16000.0 * 2.0)
+                    cursor_sec += seg_dur_r
+                    reel_pcm.extend(silence_bytes)
+                    cursor_sec += 0.40
+                except Exception:
+                    pass
+            seg_wav.unlink(missing_ok=True)
+
+            has_img = False
+            if seg_jpg.exists() and seg_jpg.stat().st_size > 500:
+                try:
+                    img_b64 = base64.b64encode(seg_jpg.read_bytes()).decode("ascii")
+                    image_parts.append({"text": f"[Video Frame for ID {uid}]"})
+                    image_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img_b64}})
+                    has_img = True
+                except Exception:
+                    pass
+            seg_jpg.unlink(missing_ok=True)
+
+            src_txt = str(u.get("src_text") or "").replace("\n", " ").strip()[:120]
+            tr_txt = str(u.get("translated_text") or "").replace("\n", " ").strip()[:120]
+            manifest_lines.append(
+                f"ID={uid} | AudioReel {seg_start_r:.2f}s-{seg_start_r + seg_dur_r:.2f}s | "
+                f"Frame={'YES' if has_img else 'NO'} | Orig: {src_txt} | MM: {tr_txt}"
+            )
+
+        if not reel_pcm:
+            continue
+
+        reel_wav = audit_dir / f"reel_{b_start}.wav"
+        reel_mp3 = audit_dir / f"reel_{b_start}.mp3"
+        with wave.open(str(reel_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(bytes(reel_pcm))
+
+        proc_mp3 = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", str(reel_wav), "-ac", "1", "-ar", "16000", "-b:a", "32k", str(reel_mp3),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc_mp3.wait()
+        reel_wav.unlink(missing_ok=True)
+        if not reel_mp3.exists():
+            continue
+
+        reel_b64 = base64.b64encode(reel_mp3.read_bytes()).decode("ascii")
+        reel_mp3.unlink(missing_ok=True)
+
+        prompt = (
+            "You are a precision movie-dubbing speaker gender auditor.\n"
+            "Listen carefully to each timestamped segment in the attached stitched AudioReel AND inspect its matching Video Frame.\n"
+            "Determine the gender of the ACTUAL SPEAKING CHARACTER for each ID: 'M' (male) or 'F' (female).\n"
+            "Important rules:\n"
+            "- Rely primarily on the actual human voice timbre + who is visibly speaking in the video frame.\n"
+            "- Do NOT get fooled when a woman shouts or calls a man's name (e.g., 'Mr. Wang', 'Dad') -> speaker is still 'F'.\n"
+            "- Do NOT get fooled when a man shouts at high pitch -> speaker is still 'M'.\n"
+            "- Return ONLY a valid JSON array: [{\"id\": 12, \"g\": \"F\"}, ...] covering every ID below.\n\n"
+            + "\n".join(manifest_lines)
+        )
+
+        parts = [
+            {"text": prompt},
+            {"inline_data": {"mime_type": "audio/mp3", "data": reel_b64}},
+        ] + image_parts
+
+        res = await call_fn(parts, user_email=user_email, user_gemini_keys=user_keys)
+        if not res.get("ok"):
+            if res.get("need_user_gemini_key"):
+                need_user_key = True
+            break
+
+        raw_txt = str(res.get("text") or "").strip()
+        raw_txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_txt, flags=re.I)
+        try:
+            parsed = json.loads(raw_txt)
+            items = parsed if isinstance(parsed, list) else (parsed.get("results") if isinstance(parsed, dict) else [])
+            if isinstance(parsed, dict) and not items:
+                items = [{"id": k, "g": v} for k, v in parsed.items()]
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    iid = int(item.get("id"))
+                except Exception:
+                    continue
+                g_val = str(item.get("g") or item.get("gender") or "").strip().upper()
+                if iid in utt_map and g_val in ("M", "F", "MALE", "FEMALE"):
+                    utt_map[iid]["audited_gender"] = "female" if g_val.startswith("F") else "male"
+                    total_applied += 1
+            print(f"[MultimodalGenderAudit] Batch {b_start//BATCH_SIZE + 1}: audited {len(batch)} lines via {res.get('source')} (key#{res.get('key_index', '-')})")
+        except Exception as exc:
+            print(f"[MultimodalGenderAudit] JSON parse error: {exc} | raw={raw_txt[:160]}")
+
+    return {"audited": total_applied, "need_user_gemini_key": need_user_key}
+
+
 async def run_5min_block_parallel_translator(
     block_utterances: List[List[Dict[str, Any]]],
     settings: Dict[str, Any],
@@ -2799,47 +2987,43 @@ async def process_mingala_server_job(
                 else:
                     utt_voice = voice_id
                     if voice_mode == "multi":
+                        audited_g = str(u.get("audited_gender") or "").lower()
                         audio_g = str(u.get("speaker_gender") or "unknown").lower()
                         strong_g = str(u.get("gender_strong") or "").lower()
                         llm_g = str(u.get("llm_gender") or "").lower()
                         probs = u.get("gender_probs") or {}
                         fr = float(probs.get("fr", 0.5) or 0.5)
-                        pf = float(probs.get("pf", 0.0) or 0.0)
-                        pm = float(probs.get("pm", 0.0) or 0.0)
                         c_score = float(u.get("cluster_score", 0.0) or 0.0)
                         c_size = int(u.get("cluster_size", 0) or 0)
                         utt_dur = max(0.0, float(u.get("end", 0.0)) - float(u.get("start", 0.0)))
-                        audio_female_strong = (
-                            strong_g == "female"
-                            or (audio_g == "female" and (fr >= 0.72 or (c_size >= 2 and c_score >= 0.28)))
-                            or (utt_dur <= 1.35 and pf >= 0.22 and pf > pm * 1.35 and audio_g != "male")
-                        )
-                        audio_male_strong = (
-                            strong_g == "male"
-                            or (audio_g == "male" and (fr <= 0.38 or (c_size >= 2 and c_score <= -0.18)))
-                        )
-                        if audio_female_strong and llm_g == "male":
-                            sp_g = "female"
-                        elif audio_male_strong and llm_g == "female":
-                            sp_g = "male"
-                        elif llm_g in ("male", "female"):
-                            if strong_g in ("male", "female") and strong_g == audio_g:
-                                sp_g = strong_g
-                            else:
-                                sp_g = llm_g
-                        elif audio_g in ("male", "female"):
-                            sp_g = audio_g
+                        if audited_g in ("male", "female"):
+                            sp_g = audited_g
                         else:
-                            if ("\u1000\u103b\u103d\u1014\u103a\u1019" in txt) or ("\u1000\u103b\u1019" in txt):
+                            audio_female_strong = (
+                                (strong_g == "female" and utt_dur >= 0.85)
+                                or (c_size >= 2 and c_score >= 0.35 and fr >= 0.70)
+                                or (utt_dur >= 1.35 and audio_g == "female" and fr >= 0.80)
+                            )
+                            audio_male_strong = (
+                                (strong_g == "male" and utt_dur >= 0.85)
+                                or (c_size >= 2 and c_score <= -0.20 and fr <= 0.42)
+                                or (utt_dur >= 1.35 and audio_g == "male" and fr <= 0.35)
+                            )
+                            if audio_female_strong and llm_g == "male":
                                 sp_g = "female"
-                            elif ("\u1000\u103b\u103d\u1014\u103a\u1010\u1031\u102c\u103a" in txt) or ("\u1001\u1004\u103a\u1017\u103b\u102c\u1038" in txt):
+                            elif audio_male_strong and llm_g == "female":
                                 sp_g = "male"
+                            elif llm_g in ("male", "female"):
+                                sp_g = llm_g
+                            elif audio_g in ("male", "female"):
+                                sp_g = audio_g
                             elif u.get("speaker_f0") is not None:
                                 sp_g = "female" if float(u["speaker_f0"]) >= 195.0 else "male"
                             else:
                                 sp_g = "male"
                         u["final_voice_gender"] = sp_g
                         utt_voice = female_voice_id if sp_g == "female" else male_voice_id
+                        print(f"[MultiVoice Gender] id={u.get('utt_id')} dur={utt_dur:.2f}s audio={audio_g}({fr:.2f}) cid={u.get('speaker_cluster',-1)}({c_size}/{c_score:.2f}) llm={llm_g or '-'} audit={audited_g or '-'} -> {sp_g}")
                     await synthesize_mingala_voice(txt, utt_voice, out_p, speed_mult=effective_voice_speed)
                 if out_p.exists() and out_p.stat().st_size > 100:
                     await trim_tts_silence(out_p)
@@ -2852,9 +3036,11 @@ async def process_mingala_server_job(
             if tts_done_count % 3 == 0 or tts_done_count == total_speech_utts:
                 update_job(build_stage_payload("voicing" if completed_count == 0 else None))
 
-        def _trigger_streaming_parallel_tts(new_ids: List[int]):
+        def _trigger_streaming_parallel_tts(new_ids: List[int], allow_multi: bool = False):
             update_job(build_stage_payload("translating" if completed_count == 0 and tts_done_count == 0 else None))
             if tool != "recap":
+                return
+            if str(settings.get("voice_mode", "single")).lower() == "multi" and deps.get("call_gender_audit_gemini") and not allow_multi:
                 return
             for uid in new_ids:
                 if uid in tts_tasks_by_uid or uid not in utt_by_id:
@@ -2862,7 +3048,7 @@ async def process_mingala_server_job(
                 u = utt_by_id[uid]
                 dur_u = max(0.3, float(u["end"]) - float(u["start"]))
                 raw_t = translated_map.get(uid, "")
-                clean_t = enforce_burmese_speaker_pronouns(_sanitize_tts_text(u.get("src_text", ""), raw_t, dur_sec=dur_u), u.get("speaker_gender", "unknown"), settings)
+                clean_t = enforce_burmese_speaker_pronouns(_sanitize_tts_text(u.get("src_text", ""), raw_t, dur_sec=dur_u), u.get("audited_gender") or u.get("speaker_gender", "unknown"), settings)
                 u["translated_text"] = clean_t
                 if clean_t:
                     tts_tasks_by_uid[uid] = asyncio.create_task(_synth_and_measure_utt(u))
@@ -2987,16 +3173,32 @@ async def process_mingala_server_job(
                 if translator_error is not None:
                     raise translator_error
 
+                if tool == "recap" and str(settings.get("voice_mode", "single")).lower() == "multi" and deps.get("call_gender_audit_gemini") and b_utts:
+                    try:
+                        audit_res = await audit_uncertain_speakers_multimodal(
+                            input_path=input_path,
+                            utterances=b_utts,
+                            chunks_dir=chunks_dir,
+                            deps=deps,
+                            settings=settings,
+                            user_email=email,
+                        )
+                        if isinstance(audit_res, dict) and audit_res.get("need_user_gemini_key"):
+                            update_job({"need_user_gemini_key": True})
+                    except Exception as _aud_err:
+                        print(f"[MultimodalGenderAudit] Block {b_idx} skipped: {_aud_err}")
+
                 missing_trigger_ids = []
                 for u in b_utts:
                     uid = int(u["utt_id"])
-                    if not u.get("translated_text"):
-                        dur_u = max(0.3, float(u["end"]) - float(u["start"]))
-                        u["translated_text"] = enforce_burmese_speaker_pronouns(_sanitize_tts_text(u.get("src_text", ""), translated_map.get(uid, ""), dur_sec=dur_u), u.get("speaker_gender", "unknown"), settings)
+                    dur_u = max(0.3, float(u["end"]) - float(u["start"]))
+                    eff_g = u.get("audited_gender") or u.get("speaker_gender", "unknown")
+                    if u.get("audited_gender") or not u.get("translated_text"):
+                        u["translated_text"] = enforce_burmese_speaker_pronouns(_sanitize_tts_text(u.get("src_text", ""), translated_map.get(uid, ""), dur_sec=dur_u), eff_g, settings)
                     if tool == "recap" and uid not in tts_tasks_by_uid and u.get("translated_text"):
                         missing_trigger_ids.append(uid)
                 if missing_trigger_ids:
-                    _trigger_streaming_parallel_tts(missing_trigger_ids)
+                    _trigger_streaming_parallel_tts(missing_trigger_ids, allow_multi=True)
 
                 if tool == "recap" and b_utts:
                     b_tts_tasks = [tts_tasks_by_uid[int(u["utt_id"])] for u in b_utts if int(u["utt_id"]) in tts_tasks_by_uid]

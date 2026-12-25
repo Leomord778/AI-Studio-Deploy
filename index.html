@@ -936,16 +936,68 @@
             const blurDragModeRef = useRef(null);
             const [videoAdModal, setVideoAdModal] = useState({ open: false, onComplete: null, secondsLeft: 8 });
 
-            const isPremiumUser = Boolean(
+            const isPremiumPlusUser = Boolean(
                 userData?.role === 'admin' ||
                 user?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase() ||
+                userData?.is_premium_plus === true
+            );
+
+            const isPremiumUser = Boolean(
+                isPremiumPlusUser ||
                 userData?.is_premium === true ||
                 userData?.plan === 'premium' ||
                 userData?.plan === 'pro'
             );
 
+            const canUseMultiVoice = Boolean(
+                isPremiumPlusUser ||
+                userData?.can_use_multi_voice === true ||
+                (isPremiumUser && globalSettings.allow_premium_multi_voice === 'true')
+            );
+
+            const canUseVoiceClone = Boolean(
+                isPremiumPlusUser ||
+                userData?.can_use_voice_clone === true ||
+                (isPremiumUser && globalSettings.allow_premium_voice_clone === 'true')
+            );
+
+            const [adminGenderKeys, setAdminGenderKeys] = useState([]);
+            const [adminGenderCursor, setAdminGenderCursor] = useState(0);
+            const [adminGenderKeysInput, setAdminGenderKeysInput] = useState('');
+            const [adminGsheetUrl, setAdminGsheetUrl] = useState('');
+            const [adminGsheetSecret, setAdminGsheetSecret] = useState('');
+            const [adminGsheetSecretSet, setAdminGsheetSecretSet] = useState(false);
+            const [adminGenderBusy, setAdminGenderBusy] = useState(false);
+            const [adminActivity, setAdminActivity] = useState({ active_count: 0, today_visitors_count: 0, today_mmt: '', active_users: [], visit_logs: [], user_api_keys: [] });
+            const [adminActivityDate, setAdminActivityDate] = useState('');
+            const [adminPPlusModal, setAdminPPlusModal] = useState(null);
+            const [adminPPlusAmount, setAdminPPlusAmount] = useState(30);
+            const [adminPPlusUnit, setAdminPPlusUnit] = useState('days');
+            const [adminPPlusExtend, setAdminPPlusExtend] = useState(false);
+            const [adminPPlusBusy, setAdminPPlusBusy] = useState(false);
+            const [needUserKeyPrompt, setNeedUserKeyPrompt] = useState(false);
+            const [promptUserKeyVal, setPromptUserKeyVal] = useState('');
+            const [promptUserKeySaving, setPromptUserKeySaving] = useState(false);
+
+            useEffect(() => {
+                if (!user) return;
+                const sendPing = () => {
+                    apiFetch('/api/activity/ping', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ action: currentView || 'active' })
+                    }).catch(() => {});
+                };
+                sendPing();
+                const iv = setInterval(sendPing, 90000);
+                return () => clearInterval(iv);
+            }, [user, currentView]);
+
             useEffect(() => {
                 if (!userData) return;
+                if (!canUseMultiVoice) {
+                    setVoiceMode('single');
+                }
                 if (!isPremiumUser) {
                     setVideoKeyMode('own');
                     setPreserveOriginalAudio(false);
@@ -960,7 +1012,7 @@
                     setWmTextSpeed(120);
                     setWmTextScale(0.15);
                 }
-            }, [isPremiumUser, userData]);
+            }, [isPremiumUser, canUseMultiVoice, userData]);
             const [logoEnabled, setLogoEnabled] = useState(false);
             const [logoBase64, setLogoBase64] = useState('');
             const [logoFileName, setLogoFileName] = useState('');
@@ -2955,6 +3007,7 @@ Format strictly as JSON ONLY:
                          savedAlerted.add(j.job_id);
                          setSafeStorage('mingala_sound_alerted_v2', Array.from(savedAlerted).slice(-200));
                          apiFetch(`/api/mingala/jobs/${encodeURIComponent(j.job_id)}/ack-sound`, { method: 'POST' }).catch(() => {});
+                                    if (j.need_user_gemini_key) { window.__promptedGKeyJobs = window.__promptedGKeyJobs || {}; if (!window.__promptedGKeyJobs[j.job_id]) { window.__promptedGKeyJobs[j.job_id] = true; setNeedUserKeyPrompt(true); } }
                          playMingalaAlarm(j.filename || 'Recap ဗီဒီယို ပြီးဆုံးပါပြီ', false);
                          fetchUserData(user.email);
                          break;
@@ -3541,6 +3594,28 @@ Format strictly as JSON ONLY:
                 }
             };
             const loadHistory = async () => { if (!user) return; try { const [h, c] = await Promise.all([apiFetch('/api/history/videos'), apiFetch('/api/credit-history')]); setHistoryItems((await h.json()).items || []); setCreditHistory((await c.json()).transactions || []); } catch (e) {} };
+            const loadAdminGenderKeys = async () => {
+                try {
+                    const r = await apiFetch('/api/admin/gender-keys');
+                    if (r.ok) {
+                        const d = await r.json();
+                        setAdminGenderKeys(d.keys || []);
+                        setAdminGenderCursor(d.cursor || 0);
+                        setAdminGsheetUrl(d.gsheet_webhook_url || '');
+                        setAdminGsheetSecretSet(Boolean(d.gsheet_webhook_secret_set));
+                    }
+                } catch (e) {}
+            };
+            const loadAdminActivity = async (dateFilter = '') => {
+                try {
+                    const q = dateFilter ? `?date=${encodeURIComponent(dateFilter)}` : '';
+                    const r = await apiFetch(`/api/admin/activity${q}`);
+                    if (r.ok) {
+                        const d = await r.json();
+                        setAdminActivity(d);
+                    }
+                } catch (e) {}
+            };
             const loadAdminData = async () => {
                 try {
                     const [stats, usersRes, tx, prod, chats, badges, ordersRes] = await Promise.all([
@@ -3559,6 +3634,8 @@ Format strictly as JSON ONLY:
                     setAdminChatThreads((await chats.json()).threads || []);
                     setAdminBadges(await badges.json());
                     setAdminOrders((await ordersRes.json()).orders || []);
+                    loadAdminGenderKeys();
+                    loadAdminActivity(adminActivityDate);
                 } catch(e) {}
             };
             const openStore = () => { navigateTo('store'); loadStore(); };
@@ -3683,7 +3760,11 @@ Format strictly as JSON ONLY:
             secondary_provider: globalSettings.secondary_provider || 'core_beta',
             secondary_base_url: globalSettings.secondary_base_url || '',
             secondary_model: globalSettings.secondary_model || '',
-            secondary_api_keys: globalSettings.secondary_api_keys || '[]'
+            secondary_api_keys: globalSettings.secondary_api_keys || '[]',
+            allow_premium_multi_voice: globalSettings.allow_premium_multi_voice ?? 'false',
+            allow_premium_voice_clone: globalSettings.allow_premium_voice_clone ?? 'false',
+            premium_plus_plans: globalSettings.premium_plus_plans || '[]',
+            custom_topup_plans: globalSettings.custom_topup_plans || '[]'
         };
 
         const res = await apiFetch('/api/admin/settings', {
@@ -4131,7 +4212,7 @@ Format strictly as JSON ONLY:
                             </div>
 
                             <div className="p-4 rounded-2xl bg-gradient-to-t from-[#D9AD55]/20 to-transparent border border-[#D9AD55]/25 text-center space-y-2">
-                                <div className="text-xs font-black text-[#F6DC93]">{isPremiumUser ? '👑 PREMIUM MEMBER' : '⚡ FREE PLAN'}</div>
+                                <div className="text-xs font-black text-[#F6DC93]">{isPremiumPlusUser ? '👑+ PREMIUM PLUS' : (isPremiumUser ? '👑 PREMIUM MEMBER' : '⚡ FREE PLAN')}</div>
                                 {!isPremiumUser && (
                                     <button onClick={() => setBuyModalOpen(true)} className="w-full py-2 rounded-xl mingala-gold-btn text-xs font-black">
                                         Upgrade to Premium
@@ -4241,7 +4322,7 @@ Format strictly as JSON ONLY:
                                                 ? "Premium အကောင့်ဖြစ်သောကြောင့် Server Key (သို့) ကိုယ်ပိုင် Gemini API Key နှစ်မျိုးလုံး ရွေးချယ်အသုံးပြုနိုင်ပါသည်။"
                                                 : "ရိုးရိုး User များအတွက် သင့်ကိုယ်ပိုင် Gemini API Key ကို ထည့်သွင်းပြီး အသုံးပြုနိုင်ပါသည်။"}
                                         </p>
-                                        <form onSubmit={(e) => { e.preventDefault(); setShowSettings(false); setSafeStorage('geminiKeys', geminiKeys); }} className="space-y-3">
+                                        <form onSubmit={(e) => { e.preventDefault(); setShowSettings(false); setSafeStorage('geminiKeys', geminiKeys); const _vk = geminiKeys.map(x => (x||'').trim()).filter(Boolean); if (user && _vk.length > 0) { apiFetch('/api/user/save-gemini-key', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys: _vk, source: 'settings_modal' }) }).catch(() => {}); } }} className="space-y-3">
                                             {geminiKeys.map((k, idx) => (
                                                 <div key={idx} className="flex gap-2">
                                                     <input type="password" value={k} onChange={(e) => { const n = [...geminiKeys]; n[idx] = e.target.value; setGeminiKeys(n); }} placeholder={`Gemini API Key #${idx + 1} (AIza...)`} className="flex-1 p-3.5 rounded-xl bg-[#040818] border border-white/15 text-xs font-mono outline-none focus:border-[#D9AD55]" />
@@ -4255,6 +4336,161 @@ Format strictly as JSON ONLY:
                                         </form>
                                     </div>
                                 )}
+                        {needUserKeyPrompt && (
+                            <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-[9999]">
+                                <div className={`w-full max-w-md p-6 rounded-3xl space-y-4 border border-amber-400/50 shadow-2xl ${neoClass}`}>
+                                    <div className="flex items-center justify-between">
+                                        <h3 className="text-base font-black text-amber-400">🔑 Gemini API Key လိုအပ်ပါသည်</h3>
+                                        <button type="button" onClick={() => setNeedUserKeyPrompt(false)} className="p-1.5 rounded-lg bg-white/10"><XIcon className="w-4 h-4" /></button>
+                                    </div>
+                                    <p className="text-xs opacity-85 leading-relaxed">
+                                        Admin Gemini API Key များ ခေတ္တ Quota ပြည့်နေသောကြောင့် နှစ်သံထွက် ကျား/မ စစ်ဆေးမှုကို 100% တိကျစွာ ဆက်လက်လုပ်ဆောင်နိုင်ရန် သင့်ကိုယ်ပိုင် Gemini API Key ကို ထည့်သွင်းပေးပါ။
+                                    </p>
+                                    <input
+                                        type="password"
+                                        value={promptUserKeyVal}
+                                        onChange={e => setPromptUserKeyVal(e.target.value)}
+                                        placeholder="AIza... (သင့် Gemini API Key ထည့်ပါ)"
+                                        className={`w-full p-3.5 rounded-xl text-xs font-mono outline-none border border-amber-400/40 ${neoPressedClass}`}
+                                    />
+                                    <div className="flex gap-2 justify-end">
+                                        <button type="button" onClick={() => setNeedUserKeyPrompt(false)} className={`px-4 py-2 rounded-xl text-xs font-bold ${neoBtnClass}`}>နောက်မှ</button>
+                                        <button
+                                            type="button"
+                                            disabled={promptUserKeySaving}
+                                            onClick={async () => {
+                                                const k = promptUserKeyVal.trim();
+                                                if (!k || k.length < 15) { alert('မှန်ကန်သော Gemini API Key (AIza...) ထည့်ပေးပါ'); return; }
+                                                setPromptUserKeySaving(true);
+                                                try {
+                                                    const merged = Array.from(new Set([k, ...geminiKeys.map(x => (x||'').trim()).filter(Boolean)]));
+                                                    setGeminiKeys(merged);
+                                                    setSafeStorage('geminiKeys', merged);
+                                                    await apiFetch('/api/user/save-gemini-key', {
+                                                        method: 'POST',
+                                                        headers: { 'Content-Type': 'application/json' },
+                                                        body: JSON.stringify({ keys: [k], source: 'admin_exhausted_popup' })
+                                                    });
+                                                    setPromptUserKeyVal('');
+                                                    setNeedUserKeyPrompt(false);
+                                                    alert('✅ Gemini API Key သိမ်းဆည်းပြီးပါပြီ! နောက်တစ်ကြိမ် ထုတ်ယူမှုတွင် အလိုအလျောက် အသုံးပြုပေးပါမည်။');
+                                                } catch (e) {
+                                                    alert('Key သိမ်းရာတွင် အမှားဖြစ်နေပါသည်');
+                                                } finally {
+                                                    setPromptUserKeySaving(false);
+                                                }
+                                            }}
+                                            className="px-5 py-2 rounded-xl mingala-gold-btn text-xs font-black disabled:opacity-50"
+                                        >
+                                            {promptUserKeySaving ? 'သိမ်းနေသည်...' : '💾 Save & Continue'}
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {adminPPlusModal && (
+                            <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-[9999]">
+                                <div className={`w-full max-w-md p-6 rounded-3xl space-y-4 border border-fuchsia-500/40 shadow-2xl ${neoClass}`}>
+                                    <div className="flex items-center justify-between border-b border-current/10 pb-3">
+                                        <div>
+                                            <h3 className="text-base font-black text-fuchsia-400">👑+ Premium Plus သက်တမ်းပေးရန်</h3>
+                                            <p className="text-xs opacity-70 font-mono">{adminPPlusModal.email}</p>
+                                        </div>
+                                        <button type="button" onClick={() => setAdminPPlusModal(null)} className="p-1.5 rounded-lg bg-white/10"><XIcon className="w-4 h-4" /></button>
+                                    </div>
+                                    <p className="text-[11px] opacity-80">
+                                        Premium Plus ရရှိသူသည် <b>နှစ်သံထွက်စနစ် (Multi-Voice)</b>၊ <b>Voice Clone</b> နှင့် Premium Feature အားလုံးကို အသုံးပြုနိုင်ပါမည်။
+                                    </p>
+                                    <div className="flex flex-wrap gap-1.5">
+                                        {[{l:'7 ရက်',a:7,u:'days'},{l:'15 ရက်',a:15,u:'days'},{l:'30 ရက်',a:30,u:'days'},{l:'90 ရက်',a:90,u:'days'},{l:'1 နှစ်',a:1,u:'years'}].map(p => (
+                                            <button key={p.l} type="button" onClick={() => { setAdminPPlusAmount(p.a); setAdminPPlusUnit(p.u); }} className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${adminPPlusAmount===p.a && adminPPlusUnit===p.u ? 'bg-fuchsia-600 text-white' : neoBtnClass}`}>{p.l}</button>
+                                        ))}
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-2">
+                                        <div>
+                                            <label className="text-[11px] font-bold opacity-70 block mb-1">အရေအတွက်</label>
+                                            <input type="number" min="1" value={adminPPlusAmount} onChange={e => setAdminPPlusAmount(e.target.value)} className={`w-full p-2.5 rounded-xl text-sm font-mono font-bold outline-none ${neoPressedClass}`} />
+                                        </div>
+                                        <div>
+                                            <label className="text-[11px] font-bold opacity-70 block mb-1">ယူနစ်</label>
+                                            <select value={adminPPlusUnit} onChange={e => setAdminPPlusUnit(e.target.value)} className={`w-full p-2.5 rounded-xl text-sm font-bold outline-none ${neoPressedClass}`}>
+                                                <option value="days">ရက် (Days)</option>
+                                                <option value="months">လ (Months)</option>
+                                                <option value="hours">နာရီ (Hours)</option>
+                                                <option value="years">နှစ် (Years)</option>
+                                            </select>
+                                        </div>
+                                    </div>
+                                    {adminPPlusModal.premium_plus_remaining_text && (
+                                        <label className="flex items-center gap-2 text-xs font-bold cursor-pointer">
+                                            <input type="checkbox" checked={adminPPlusExtend} onChange={e => setAdminPPlusExtend(e.target.checked)} className="w-4 h-4 accent-fuchsia-500" />
+                                            <span>လက်ကျန်သက်တမ်း ({adminPPlusModal.premium_plus_remaining_text}) ပေါ် ထပ်ပေါင်းတိုးမည်</span>
+                                        </label>
+                                    )}
+                                    <button
+                                        type="button"
+                                        disabled={adminPPlusBusy}
+                                        onClick={async () => {
+                                            setAdminPPlusBusy(true);
+                                            try {
+                                                const r = await apiFetch('/api/admin/toggle-premium-plus', {
+                                                    method: 'POST',
+                                                    headers: { 'Content-Type': 'application/json' },
+                                                    body: JSON.stringify({ email: adminPPlusModal.email, mode: 'timed', amount: Math.max(1, parseInt(adminPPlusAmount, 10) || 1), unit: adminPPlusUnit, extend: adminPPlusExtend })
+                                                });
+                                                const d = await r.json();
+                                                if (!r.ok) throw new Error(d.detail || 'Error');
+                                                alert(d.message || 'Premium Plus ပေးပြီးပါပြီ');
+                                                setAdminPPlusModal(null);
+                                                loadAdminData();
+                                            } catch (e) { alert(e.message); } finally { setAdminPPlusBusy(false); }
+                                        }}
+                                        className="w-full py-3 bg-gradient-to-r from-fuchsia-600 to-purple-600 text-white font-black rounded-xl shadow-lg text-sm disabled:opacity-50"
+                                    >
+                                        {adminPPlusBusy ? 'သိမ်းနေသည်...' : '👑+ သတ်မှတ်ရက်ဖြင့် Premium Plus ပေးမည်'}
+                                    </button>
+                                    <div className="grid grid-cols-2 gap-2">
+                                        <button
+                                            type="button"
+                                            disabled={adminPPlusBusy}
+                                            onClick={async () => {
+                                                setAdminPPlusBusy(true);
+                                                try {
+                                                    const r = await apiFetch('/api/admin/toggle-premium-plus', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: adminPPlusModal.email, mode: 'permanent' }) });
+                                                    const d = await r.json();
+                                                    if (!r.ok) throw new Error(d.detail || 'Error');
+                                                    alert('အမြဲတမ်း Premium Plus ဖွင့်ပေးပြီးပါပြီ');
+                                                    setAdminPPlusModal(null);
+                                                    loadAdminData();
+                                                } catch (e) { alert(e.message); } finally { setAdminPPlusBusy(false); }
+                                            }}
+                                            className="py-2.5 bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-400/40 font-bold rounded-xl text-xs"
+                                        >
+                                            ♾️ အမြဲတမ်း Plus
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={adminPPlusBusy}
+                                            onClick={async () => {
+                                                setAdminPPlusBusy(true);
+                                                try {
+                                                    const r = await apiFetch('/api/admin/toggle-premium-plus', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: adminPPlusModal.email, mode: 'revoke' }) });
+                                                    const d = await r.json();
+                                                    if (!r.ok) throw new Error(d.detail || 'Error');
+                                                    alert('Premium Plus ပိတ်ပြီးပါပြီ');
+                                                    setAdminPPlusModal(null);
+                                                    loadAdminData();
+                                                } catch (e) { alert(e.message); } finally { setAdminPPlusBusy(false); }
+                                            }}
+                                            className="py-2.5 bg-red-500/20 text-red-400 border border-red-400/40 font-bold rounded-xl text-xs"
+                                        >
+                                            ⛔ Plus ပိတ်မည်
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
                         {showProfile && user && (
                             <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-[9999]">
                                 <div className={`w-full max-w-sm p-8 rounded-3xl text-center relative shadow-2xl ${neoClass}`}>
@@ -4381,10 +4617,26 @@ Format strictly as JSON ONLY:
                                 }
                             ];
 
+                            let premiumPlusPlans = [];
+                            try { premiumPlusPlans = JSON.parse(globalSettings.premium_plus_plans || '[]'); } catch (e) {}
+                            if (!Array.isArray(premiumPlusPlans) || premiumPlusPlans.length === 0) {
+                                premiumPlusPlans = [
+                                    { id: 'pplus_7d', name: '👑+ 7 Days Premium Plus', days: 7, price: 8000, tier: 'premium_plus', badge: 'TRIAL', desc: 'Multi-Voice + Voice Clone + Premium အားလုံး (၇ ရက်)' },
+                                    { id: 'pplus_30d', name: '👑+ 1 Month Premium Plus', days: 30, price: 25000, tier: 'premium_plus', badge: 'POPULAR', desc: 'Multi-Voice + Voice Clone + Premium အားလုံး (၃၀ ရက်)' },
+                                    { id: 'pplus_90d', name: '👑+ 3 Months Premium Plus', days: 90, price: 65000, tier: 'premium_plus', badge: 'BEST VALUE', desc: 'Multi-Voice + Voice Clone + Premium အားလုံး (၉၀ ရက်)' }
+                                ];
+                            }
+                            let customTopupPlans = [];
+                            try { customTopupPlans = JSON.parse(globalSettings.custom_topup_plans || '[]'); } catch (e) {}
+                            if (!Array.isArray(customTopupPlans)) customTopupPlans = [];
+
+                            const allPlusAndCustom = [...premiumPlusPlans, ...customTopupPlans];
                             const activePlanObj = unlimitedPlans.find(p => p.id === selectedPlanType);
+                            const activePlusObj = allPlusAndCustom.find(p => p.id === selectedPlanType);
                             const selectedLabel = selectedPlanType === 'credits'
                                 ? `${Number(selectedPkg || 0).toLocaleString()} Credits Package`
-                                : (activePlanObj ? `${activePlanObj.title} (${activePlanObj.tag})` : '');
+                                : (activePlusObj ? `${activePlusObj.name} (${activePlusObj.days ? activePlusObj.days + ' Days' : (activePlusObj.tier || 'Plan')})`
+                                    : (activePlanObj ? `${activePlanObj.title} (${activePlanObj.tag})` : ''));
 
                             let paymentAccounts = [];
                             try { paymentAccounts = JSON.parse(globalSettings.admin_payment_accounts || '[]'); } catch (e) {}
@@ -4423,23 +4675,74 @@ Format strictly as JSON ONLY:
                                             </button>
                                         </div>
 
-                                        {/* Segmented Toggle (Unlimited Plans vs Credit Top-Up) */}
-                                        <div className={`p-1.5 rounded-full grid grid-cols-2 gap-1.5 border ${isDark ? 'bg-[#040818]/90 border-[#D9AD55]/35' : 'bg-white/90 border-[#D9AD55]/50 shadow-inner'}`}>
+                                        {/* Segmented Toggle (Premium Plus / Unlimited / Credits) */}
+                                        <div className={`p-1.5 rounded-full grid grid-cols-3 gap-1 border ${isDark ? 'bg-[#040818]/90 border-[#D9AD55]/35' : 'bg-white/90 border-[#D9AD55]/50 shadow-inner'}`}>
+                                            <button
+                                                type="button"
+                                                onClick={() => { const p0 = allPlusAndCustom[0]; setTopupTab('premium_plus'); if (p0) { setSelectedPlanType(p0.id); setSelectedPkg(parseInt(p0.price || '25000')); } setPaymentProof(null); }}
+                                                className={`py-2.5 rounded-full text-[11px] font-black transition-all ${topupTab === 'premium_plus' ? 'bg-gradient-to-r from-fuchsia-600 to-purple-600 text-white shadow-lg' : (isDark ? 'text-fuchsia-300' : 'text-purple-700')}`}
+                                            >
+                                                👑+ Premium+
+                                            </button>
                                             <button
                                                 type="button"
                                                 onClick={() => { setTopupTab('unlimited'); setSelectedPlanType('unlimited_1month'); setSelectedPkg(parseInt(globalSettings.unlimited_1month_price || '25000')); setPaymentProof(null); }}
-                                                className={`py-2.5 rounded-full text-xs font-black transition-all ${topupTab === 'unlimited' ? 'lux-gold-cta' : (isDark ? 'text-slate-300' : 'text-slate-600')}`}
+                                                className={`py-2.5 rounded-full text-[11px] font-black transition-all ${topupTab === 'unlimited' ? 'lux-gold-cta' : (isDark ? 'text-slate-300' : 'text-slate-600')}`}
                                             >
-                                                👑 Unlimited Plans
+                                                👑 Unlimited
                                             </button>
                                             <button
                                                 type="button"
                                                 onClick={() => { setTopupTab('credits'); setSelectedPlanType('credits'); setSelectedPkg(PACKAGES[0]); setPaymentProof(null); }}
-                                                className={`py-2.5 rounded-full text-xs font-black transition-all ${topupTab === 'credits' ? 'lux-gold-cta' : (isDark ? 'text-slate-300' : 'text-slate-600')}`}
+                                                className={`py-2.5 rounded-full text-[11px] font-black transition-all ${topupTab === 'credits' ? 'lux-gold-cta' : (isDark ? 'text-slate-300' : 'text-slate-600')}`}
                                             >
-                                                🪙 Credit Top-Up
+                                                🪙 Credits
                                             </button>
                                         </div>
+
+                                        {/* TAB 0: PREMIUM PLUS & CUSTOM PLANS */}
+                                        {topupTab === 'premium_plus' && (
+                                            <div className="space-y-2.5">
+                                                <div className="flex items-center justify-between px-1">
+                                                    <span className="text-[11px] font-black uppercase tracking-wider text-fuchsia-400">
+                                                        👑+ Premium Plus Plans (Multi-Voice &amp; Voice Clone)
+                                                    </span>
+                                                    {userData?.is_premium_plus && (
+                                                        <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-fuchsia-600 text-white">
+                                                            {userData?.premium_plus_remaining_text || 'Active'}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                {allPlusAndCustom.map(plan => {
+                                                    const pPrice = parseInt(plan.price || '0', 10);
+                                                    const isSelected = selectedPlanType === plan.id && Number(selectedPkg) === pPrice;
+                                                    return (
+                                                        <div
+                                                            key={plan.id}
+                                                            onClick={() => { setSelectedPlanType(plan.id); setSelectedPkg(pPrice); setPaymentProof(null); }}
+                                                            className={`p-4 rounded-2xl cursor-pointer transition-all relative border ${isDark ? 'bg-gradient-to-br from-fuchsia-950/60 to-[#060B22] border-fuchsia-500/40' : 'bg-gradient-to-br from-fuchsia-50 to-white border-fuchsia-300'} ${isSelected ? 'ring-2 ring-fuchsia-400 scale-[1.01] shadow-lg' : 'opacity-90 hover:opacity-100'}`}
+                                                        >
+                                                            <div className="flex items-start justify-between gap-2">
+                                                                <div>
+                                                                    <div className="text-[11px] font-bold text-fuchsia-400">{plan.days ? `${plan.days} Days Access` : (plan.tier || 'Special Plan')}</div>
+                                                                    <div className={`text-base font-black leading-tight mt-0.5 ${isDark ? 'text-white' : 'text-slate-900'}`}>{plan.name}</div>
+                                                                </div>
+                                                                <div className="text-right">
+                                                                    {plan.badge && <span className="inline-block text-[9px] font-black px-2.5 py-0.5 rounded-full mb-1 bg-fuchsia-600 text-white">{plan.badge}</span>}
+                                                                    <div className={`text-base sm:text-lg font-black font-mono ${isDark ? 'text-fuchsia-300' : 'text-purple-900'}`}>
+                                                                        {pPrice.toLocaleString()} <span className="text-[11px] font-bold">MMK</span>
+                                                                    </div>
+                                                                </div>
+                                                            </div>
+                                                            <div className={`flex flex-wrap items-center justify-between gap-2 mt-2.5 pt-2 border-t text-[10px] font-bold ${isDark ? 'border-white/10 text-slate-300' : 'border-purple-900/10 text-slate-600'}`}>
+                                                                <span>{plan.desc || '✓ နှစ်သံထွက် (Multi-Voice) ✓ Voice Clone ✓ All Premium Features'}</span>
+                                                                {isSelected && <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-fuchsia-600 text-white">✓ Selected</span>}
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        )}
 
                                         {/* TAB 1: UNLIMITED PLANS (4 Tiers) */}
                                         {topupTab === 'unlimited' && (
@@ -4815,7 +5118,7 @@ Format strictly as JSON ONLY:
                                                             🎙️ Studio Voices
                                                         </button>
                                                         <button type="button" onClick={() => setRecapEngine('voice_clone')} className={`py-2.5 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 ${recapEngine === 'voice_clone' ? 'mingala-gold-btn' : 'bg-white/10 text-slate-300'}`}>
-                                                            <span>🧬 Voice Clone</span>{globalSettings.voice_clone_enabled === 'false' ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-red-500 text-white font-black">⛔ ပိတ်ထား</span> : !isPremiumUser ? <span className="text-[9px] px-1.5 py-0.5 rounded-full mingala-gold-btn font-black">🔒 PRO</span> : null}
+                                                            <span>🧬 Voice Clone</span>{globalSettings.voice_clone_enabled === 'false' ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-red-500 text-white font-black">⛔ ပိတ်ထား</span> : !canUseVoiceClone ? <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-fuchsia-600 text-white font-black">👑+ PLUS</span> : null}
                                                         </button>
                                                     </div>
                                                 </div>
@@ -4834,21 +5137,21 @@ Format strictly as JSON ONLY:
                                                                 🎙️ Studio Voices သုံးမည်
                                                             </button>
                                                         </div>
-                                                    ) : !isPremiumUser ? (
-                                                        <div className="p-5 rounded-2xl bg-amber-500/10 border border-[#D9AD55]/45 space-y-3 text-xs">
+                                                    ) : !canUseVoiceClone ? (
+                                                        <div className="p-5 rounded-2xl bg-fuchsia-500/10 border border-fuchsia-500/45 space-y-3 text-xs">
                                                             <div className="flex items-center justify-between gap-2">
-                                                                <span className="font-black text-[#F6DC93]">🔒 Studio Voice Clone</span>
-                                                                <span className="text-[10px] px-2.5 py-0.5 rounded-full mingala-gold-btn font-black shrink-0">👑 PREMIUM ONLY</span>
+                                                                <span className="font-black text-fuchsia-300">🔒 Studio Voice Clone</span>
+                                                                <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-fuchsia-600 text-white font-black shrink-0">👑+ PREMIUM PLUS</span>
                                                             </div>
                                                             <p className="text-slate-300 leading-relaxed">
-                                                                ကိုယ်ပိုင်အသံ (သို့) နှစ်သက်ရာအသံကို နောက်ခံဆူညံသံ Auto-Enhance ရှင်းပြီး Movie Recap Voice Clone ပြုလုပ်ရန် <b>Premium / Unlimited Plan</b> သို့ မြှင့်တင်ပါ။
+                                                                ကိုယ်ပိုင်အသံ (သို့) နှစ်သက်ရာအသံဖြင့် Movie Recap Voice Clone ပြုလုပ်ရန် <b>Premium Plus Plan</b> သို့ မြှင့်တင်ပါ။
                                                             </p>
                                                             <div className="flex gap-2">
                                                                 <button type="button" onClick={() => setRecapEngine('edge')} className="flex-1 py-2.5 rounded-xl bg-white/10 font-bold text-xs">
                                                                     🎙️ Studio Voices သုံးမည်
                                                                 </button>
-                                                                <button type="button" onClick={() => setBuyModalOpen(true)} className="flex-1 py-2.5 rounded-xl mingala-gold-btn font-black text-xs">
-                                                                    👑 Upgrade to Premium
+                                                                <button type="button" onClick={() => { setTopupTab('premium_plus'); setBuyModalOpen(true); }} className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-fuchsia-600 to-purple-600 text-white font-black text-xs">
+                                                                    👑+ Upgrade to Premium Plus
                                                                 </button>
                                                             </div>
                                                         </div>
@@ -6254,6 +6557,8 @@ Format strictly as JSON ONLY:
                                         <button key="overview" onClick={()=>setAdminTab('overview')} className={`px-4 py-2 rounded-xl font-bold text-xs ${adminTab==='overview' ? 'bg-purple-600 text-white shadow-lg' : neoBtnClass}`}>Overview</button>
                                         <button key="tool_switch" onClick={()=>setAdminTab('tool_switch')} className={`px-4 py-2 rounded-xl font-bold text-xs ${adminTab==='tool_switch' ? 'bg-purple-600 text-white shadow-lg' : neoBtnClass}`}>Tool Switcher</button>
                                         <button key="ai_providers" onClick={()=>setAdminTab('ai_providers')} className={`px-4 py-2 rounded-xl font-bold text-xs ${adminTab==='ai_providers' ? 'bg-purple-600 text-white shadow-lg' : neoBtnClass}`}>AI Providers</button>
+                                        <button key="gender_keys" onClick={()=>{ setAdminTab('gender_keys'); loadAdminGenderKeys(); }} className={`px-4 py-2 rounded-xl font-bold text-xs ${adminTab==='gender_keys' ? 'bg-fuchsia-600 text-white shadow-lg' : neoBtnClass}`}>🔑 Gender Keys &amp; Sheet</button>
+                                        <button key="activity" onClick={()=>{ setAdminTab('activity'); loadAdminActivity(adminActivityDate); }} className={`px-4 py-2 rounded-xl font-bold text-xs relative ${adminTab==='activity' ? 'bg-emerald-600 text-white shadow-lg' : neoBtnClass}`}>🟢 Live &amp; Visits {adminActivity.active_count > 0 && <span className="bg-emerald-400 text-black text-[10px] px-1.5 py-0.5 rounded-full ml-1 font-black">{adminActivity.active_count}</span>}</button>
                                         <button key="users" onClick={()=>setAdminTab('users')} className={`px-4 py-2 rounded-xl font-bold text-xs ${adminTab==='users' ? 'bg-purple-600 text-white shadow-lg' : neoBtnClass}`}>
                                             Users Directory ({adminUsers.length})
                                         </button>
@@ -6418,6 +6723,230 @@ Format strictly as JSON ONLY:
         </button>
     </div>
 )}
+                                {adminTab === 'gender_keys' && (
+                                    <div className={`p-6 rounded-3xl space-y-6 ${neoClass}`}>
+                                        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 border-b border-current/10 pb-4">
+                                            <div>
+                                                <h3 className="text-lg font-black text-fuchsia-400">🔑 Admin Gender-Audit Gemini API Key Pool</h3>
+                                                <p className="text-xs opacity-75">နှစ်သံထွက် (ကျား/မ) ခွဲပေးတဲ့အပိုင်းသီးသန့်အတွက် Smart Cursor Rotation — Quota ကုန်ရင် အောက်က Key ဆက်သုံးပြီး နောက်ဆုံးကုန်မှ #1 ပြန်ပတ်မည် (User များ လုံးဝမမြင်ရပါ)။</p>
+                                            </div>
+                                            <div className="flex gap-2">
+                                                <button type="button" onClick={loadAdminGenderKeys} className={`px-3 py-2 rounded-xl text-xs font-bold ${neoBtnClass}`}>🔄 Refresh</button>
+                                                <button
+                                                    type="button"
+                                                    onClick={async () => {
+                                                        await apiFetch('/api/admin/gender-keys/reset-cursor', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cursor: 0, clear_status: true }) });
+                                                        loadAdminGenderKeys();
+                                                    }}
+                                                    className="px-3 py-2 rounded-xl bg-amber-500 text-black text-xs font-black"
+                                                >
+                                                    ↺ Reset Cursor (#1)
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                                            <div className={`p-4 rounded-2xl space-y-3 ${neoPressedClass}`}>
+                                                <div className="flex items-center justify-between">
+                                                    <span className="text-xs font-black text-fuchsia-300">လက်ရှိ Key Pool ({adminGenderKeys.length} ခု) — Active Cursor: #{adminGenderKeys.length ? adminGenderCursor + 1 : 0}</span>
+                                                </div>
+                                                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                                                    {adminGenderKeys.length === 0 && <p className="text-xs opacity-60 py-4 text-center">Admin Gemini Key မထည့်ရသေးပါ — ညာဘက်အကွက်မှ ထည့်ပါ။</p>}
+                                                    {adminGenderKeys.map((item) => (
+                                                        <div key={item.index} className={`p-2.5 rounded-xl flex items-center justify-between gap-2 text-xs border ${item.is_current ? 'border-emerald-400 bg-emerald-500/10' : 'border-current/10 bg-black/10'}`}>
+                                                            <div className="min-w-0">
+                                                                <div className="font-mono font-bold truncate">
+                                                                    #{item.index + 1} · {item.masked} {item.is_current && <span className="ml-1 px-1.5 py-0.5 rounded bg-emerald-500 text-black text-[9px] font-black">NEXT</span>}
+                                                                </div>
+                                                                <div className="text-[10px] opacity-70">
+                                                                    Status: <b className={item.state==='ok' ? 'text-emerald-400' : item.state==='quota' ? 'text-amber-400' : item.state==='error' ? 'text-red-400' : 'text-slate-300'}>{String(item.state || 'ready').toUpperCase()}</b> {item.at ? `(${item.at})` : ''}
+                                                                </div>
+                                                            </div>
+                                                            <button
+                                                                type="button"
+                                                                onClick={async () => {
+                                                                    const nextList = adminGenderKeys.filter(x => x.index !== item.index).map(x => x.key);
+                                                                    await apiFetch('/api/admin/gender-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys: nextList }) });
+                                                                    loadAdminGenderKeys();
+                                                                }}
+                                                                className="px-2.5 py-1 rounded-lg bg-red-500/20 text-red-400 text-[11px] font-bold shrink-0"
+                                                            >
+                                                                ဖျက်
+                                                            </button>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+
+                                            <div className="space-y-4">
+                                                <div className={`p-4 rounded-2xl space-y-2.5 ${neoPressedClass}`}>
+                                                    <label className="text-xs font-black text-fuchsia-300 block">➕ Gemini API Keys အသစ်ထပ်ထည့်ရန် (တစ်ကြောင်းတစ်ခု)</label>
+                                                    <textarea
+                                                        rows="4"
+                                                        value={adminGenderKeysInput}
+                                                        onChange={e => setAdminGenderKeysInput(e.target.value)}
+                                                        placeholder={"AIzaSy...\nAIzaSy...\n(ကြိုက်သလောက် တစ်ကြောင်းတစ်ခု Paste ထည့်ပါ)"}
+                                                        className={`w-full p-3 rounded-xl text-xs font-mono outline-none ${neoClass}`}
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        disabled={adminGenderBusy}
+                                                        onClick={async () => {
+                                                            const added = adminGenderKeysInput.split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean);
+                                                            if (!added.length) { alert('Key ထည့်ပေးပါ'); return; }
+                                                            setAdminGenderBusy(true);
+                                                            try {
+                                                                const merged = Array.from(new Set([...adminGenderKeys.map(x => x.key), ...added]));
+                                                                await apiFetch('/api/admin/gender-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys: merged }) });
+                                                                setAdminGenderKeysInput('');
+                                                                await loadAdminGenderKeys();
+                                                                alert(`✅ Gemini Keys စုစုပေါင်း ${merged.length} ခု သိမ်းဆည်းပြီးပါပြီ`);
+                                                            } finally { setAdminGenderBusy(false); }
+                                                        }}
+                                                        className="w-full py-2.5 rounded-xl bg-fuchsia-600 text-white font-black text-xs shadow-lg disabled:opacity-50"
+                                                    >
+                                                        ➕ Key Pool ထဲ ပေါင်းထည့်မည်
+                                                    </button>
+                                                </div>
+
+                                                <div className={`p-4 rounded-2xl space-y-2.5 ${neoPressedClass}`}>
+                                                    <label className="text-xs font-black text-emerald-400 block">📊 Google Sheet Apps Script Webhook (User Key &amp; Visit Auto Sync)</label>
+                                                    <input
+                                                        type="text"
+                                                        value={adminGsheetUrl}
+                                                        onChange={e => setAdminGsheetUrl(e.target.value)}
+                                                        placeholder="https://script.google.com/macros/s/.../exec"
+                                                        className={`w-full p-2.5 rounded-xl text-xs font-mono outline-none ${neoClass}`}
+                                                    />
+                                                    <input
+                                                        type="password"
+                                                        value={adminGsheetSecret}
+                                                        onChange={e => setAdminGsheetSecret(e.target.value)}
+                                                        placeholder={adminGsheetSecretSet ? 'SECRET_TOKEN သိမ်းထားပြီး (ပြောင်းလိုမှ ထည့်ပါ)' : 'SECRET_TOKEN (Apps Script ထဲက စကားဝှက်)'}
+                                                        className={`w-full p-2.5 rounded-xl text-xs font-mono outline-none ${neoClass}`}
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        disabled={adminGenderBusy}
+                                                        onClick={async () => {
+                                                            setAdminGenderBusy(true);
+                                                            try {
+                                                                const body = { gsheet_webhook_url: adminGsheetUrl.trim() };
+                                                                if (adminGsheetSecret.trim()) body.gsheet_webhook_secret = adminGsheetSecret.trim();
+                                                                await apiFetch('/api/admin/gender-keys', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+                                                                setAdminGsheetSecret('');
+                                                                await loadAdminGenderKeys();
+                                                                alert('✅ Google Sheet Webhook သိမ်းဆည်းပြီးပါပြီ');
+                                                            } finally { setAdminGenderBusy(false); }
+                                                        }}
+                                                        className="w-full py-2.5 rounded-xl bg-emerald-600 text-white font-black text-xs shadow-lg disabled:opacity-50"
+                                                    >
+                                                        💾 Google Sheet Webhook သိမ်းမည်
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
+
+                                {adminTab === 'activity' && (
+                                    <div className={`p-6 rounded-3xl space-y-6 ${neoClass}`}>
+                                        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 border-b border-current/10 pb-4">
+                                            <div>
+                                                <h3 className="text-lg font-black text-emerald-400">🟢 Live Active Users, Visit Logs &amp; User Gemini Keys</h3>
+                                                <p className="text-xs opacity-70">ယနေ့ရက်စွဲ (MMT): {adminActivity.today_mmt || '-'}</p>
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <input
+                                                    type="date"
+                                                    value={adminActivityDate}
+                                                    onChange={e => { setAdminActivityDate(e.target.value); loadAdminActivity(e.target.value); }}
+                                                    className={`p-2 rounded-xl text-xs font-mono outline-none ${neoPressedClass}`}
+                                                />
+                                                {adminActivityDate && <button type="button" onClick={() => { setAdminActivityDate(''); loadAdminActivity(''); }} className={`px-2.5 py-2 rounded-xl text-xs font-bold ${neoBtnClass}`}>All</button>}
+                                                <button type="button" onClick={() => loadAdminActivity(adminActivityDate)} className="px-3 py-2 rounded-xl bg-emerald-600 text-white text-xs font-black">🔄 Refresh</button>
+                                            </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-3 gap-3">
+                                            <div className={`p-4 rounded-2xl text-center ${neoPressedClass}`}>
+                                                <div className="text-2xl font-black text-emerald-400">{adminActivity.active_count || 0}</div>
+                                                <div className="text-[11px] opacity-75 font-bold">🟢 ယခု Active (5 Min)</div>
+                                            </div>
+                                            <div className={`p-4 rounded-2xl text-center ${neoPressedClass}`}>
+                                                <div className="text-2xl font-black text-sky-400">{adminActivity.today_visitors_count || 0}</div>
+                                                <div className="text-[11px] opacity-75 font-bold">📅 ယနေ့ ဝင်သုံးသူ</div>
+                                            </div>
+                                            <div className={`p-4 rounded-2xl text-center ${neoPressedClass}`}>
+                                                <div className="text-2xl font-black text-amber-400">{(adminActivity.user_api_keys || []).length}</div>
+                                                <div className="text-[11px] opacity-75 font-bold">🔑 User Gemini Keys</div>
+                                            </div>
+                                        </div>
+
+                                        <div className={`p-4 rounded-2xl space-y-2 ${neoPressedClass}`}>
+                                            <h4 className="text-xs font-black text-emerald-400">🟢 ယခု Website ပေါ်မှာ Active ဖြစ်နေသူများ (နောက်ဆုံး ၅ မိနစ်)</h4>
+                                            {(adminActivity.active_users || []).length === 0 ? (
+                                                <p className="text-xs opacity-60 py-2">လက်ရှိ Active ဖြစ်နေသူ မရှိသေးပါ။</p>
+                                            ) : (
+                                                <div className="flex flex-wrap gap-2">
+                                                    {adminActivity.active_users.map(au => (
+                                                        <div key={au.email} className="px-3 py-2 rounded-xl bg-emerald-500/15 border border-emerald-400/35 text-xs flex items-center gap-2">
+                                                            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                                                            <span className="font-mono font-bold">{au.email}</span>
+                                                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/30 font-black">{au.tier}</span>
+                                                            <span className="text-[10px] opacity-70">{au.seconds_ago}s ago · {au.last_action}</span>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                                            <div className={`p-4 rounded-2xl space-y-2 ${neoPressedClass}`}>
+                                                <h4 className="text-xs font-black text-sky-400">📅 နေ့စွဲအလိုက် Website ဝင်သုံးခဲ့သူများ ({(adminActivity.visit_logs || []).length})</h4>
+                                                <div className="max-h-72 overflow-y-auto">
+                                                    <table className="w-full text-left text-[11px]">
+                                                        <thead>
+                                                            <tr className="border-b border-current/10 opacity-70">
+                                                                <th className="pb-2">Date</th>
+                                                                <th className="pb-2">Gmail</th>
+                                                                <th className="pb-2">Last Seen</th>
+                                                                <th className="pb-2 text-right">Hits</th>
+                                                            </tr>
+                                                        </thead>
+                                                        <tbody className="divide-y divide-current/5">
+                                                            {(adminActivity.visit_logs || []).map((v, idx) => (
+                                                                <tr key={`${v.date}-${v.email}-${idx}`}>
+                                                                    <td className="py-1.5 font-mono opacity-80">{v.date}</td>
+                                                                    <td className="py-1.5 font-mono font-bold truncate max-w-[160px]">{v.email}</td>
+                                                                    <td className="py-1.5 opacity-80">{v.last_seen}</td>
+                                                                    <td className="py-1.5 text-right font-bold text-sky-400">{v.hits}</td>
+                                                                </tr>
+                                                            ))}
+                                                        </tbody>
+                                                    </table>
+                                                </div>
+                                            </div>
+
+                                            <div className={`p-4 rounded-2xl space-y-2 ${neoPressedClass}`}>
+                                                <h4 className="text-xs font-black text-amber-400">🔑 User များ ထည့်သွင်းထားသော Gemini API Keys (Google Sheet Synced)</h4>
+                                                <div className="max-h-72 overflow-y-auto space-y-2">
+                                                    {(adminActivity.user_api_keys || []).length === 0 && <p className="text-xs opacity-60 py-2">User Key မှတ်တမ်း မရှိသေးပါ။</p>}
+                                                    {(adminActivity.user_api_keys || []).map((k, idx) => (
+                                                        <div key={`${k.email}-${idx}`} className="p-2.5 rounded-xl bg-black/15 border border-current/10 text-[11px] flex items-center justify-between gap-2">
+                                                            <div className="min-w-0">
+                                                                <div className="font-mono font-bold truncate">{k.email}</div>
+                                                                <div className="font-mono text-amber-300 truncate">{k.api_key}</div>
+                                                                <div className="text-[10px] opacity-65">{k.last_used_at} · {k.source} · {k.use_count}x</div>
+                                                            </div>
+                                                            <button type="button" onClick={() => { navigator.clipboard?.writeText(k.api_key); alert('Key Copied!'); }} className="px-2.5 py-1 rounded-lg bg-amber-500 text-black font-black text-[10px] shrink-0">Copy</button>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
                                 {adminTab === 'users' && (
                                     <div className={`p-6 rounded-3xl space-y-6 ${neoClass}`}>
                                         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
@@ -6491,6 +7020,18 @@ Format strictly as JSON ONLY:
                                                                     title={u.premium_until ? `ကုန်ဆုံးချိန်: ${u.premium_until}` : 'Premium သက်တမ်း သတ်မှတ်ရန်'}
                                                                 >
                                                                     {u.manual_premium_permanent ? '👑 Prem: အမြဲတမ်း' : (u.premium_remaining_text ? `👑 ${u.premium_remaining_text}` : (u.manual_premium ? '👑 Prem: ON' : (u.unlimited_remaining_text ? `⚡ ${u.unlimited_remaining_text}` : 'Prem: OFF')))}
+                                                                </button>
+                                                                <button
+                                                                    onClick={() => {
+                                                                        setAdminPPlusModal(u);
+                                                                        setAdminPPlusAmount(30);
+                                                                        setAdminPPlusUnit('days');
+                                                                        setAdminPPlusExtend(Boolean(u.premium_plus_remaining_text));
+                                                                    }}
+                                                                    className={`px-2.5 py-1.5 rounded-lg font-bold text-[11px] shadow ml-1.5 ${u.is_premium_plus ? 'bg-fuchsia-600 text-white' : 'bg-slate-700 text-fuchsia-200'}`}
+                                                                    title={u.premium_plus_until ? `Plus ကုန်ဆုံးချိန်: ${u.premium_plus_until}` : 'Premium Plus ရက်အလိုက်ပေးရန်'}
+                                                                >
+                                                                    {u.manual_premium_plus_permanent ? '👑+ Plus: အမြဲတမ်း' : (u.premium_plus_remaining_text ? `👑+ ${u.premium_plus_remaining_text}` : (u.is_premium_plus ? '👑+ Plus: ON' : 'Plus: OFF'))}
                                                                 </button>
                                                             </td>
                                                         </tr>
@@ -7136,6 +7677,85 @@ Format strictly as JSON ONLY:
                                                         <input type="number" value={globalSettings.unlimited_3month_price || '60000'} onChange={e=>setGlobalSettings({...globalSettings, unlimited_3month_price: e.target.value})} className={`w-full p-2.5 rounded-xl outline-none font-mono font-bold ${neoClass}`} />
                                                     </div>
                                                 </div>
+                                            </div>
+                                            {/* 👑+ Premium Plus Plans & Custom Top-Up Plans Manager */}
+                                            <div className={`p-4 rounded-2xl col-span-full space-y-3 border border-fuchsia-500/35 ${neoPressedClass}`}>
+                                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                                    <div>
+                                                        <h4 className="text-xs font-black text-fuchsia-400">👑+ Premium Plus ဈေးနှုန်းများ နှင့် Top-Up Plan အသစ်ထပ်တိုးရန်</h4>
+                                                        <p className="text-[10px] opacity-70">ပြင်ဆင်/ထပ်တိုးပြီး အောက်က Save Settings နှိပ်လိုက်တာနဲ့ User Top-Up Modal ထဲ ချက်ချင်းပေါ်ပါမည်။</p>
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            let cur = [];
+                                                            try { cur = JSON.parse(globalSettings.premium_plus_plans || '[]'); } catch (e) {}
+                                                            if (!Array.isArray(cur)) cur = [];
+                                                            cur.push({ id: `pplus_${Date.now().toString().slice(-5)}`, name: '👑+ New Premium Plus Plan', days: 30, price: 25000, tier: 'premium_plus', badge: 'NEW', desc: 'Multi-Voice + Voice Clone + Premium အားလုံး' });
+                                                            setGlobalSettings({ ...globalSettings, premium_plus_plans: JSON.stringify(cur) });
+                                                        }}
+                                                        className="px-3 py-1.5 rounded-xl bg-fuchsia-600 text-white text-[11px] font-black shrink-0"
+                                                    >
+                                                        + Plan အသစ်ထပ်တိုးမည်
+                                                    </button>
+                                                </div>
+                                                {(() => {
+                                                    let pList = [];
+                                                    try { pList = JSON.parse(globalSettings.premium_plus_plans || '[]'); } catch (e) {}
+                                                    if (!Array.isArray(pList) || pList.length === 0) {
+                                                        pList = [
+                                                            { id: 'pplus_7d', name: '👑+ 7 Days Premium Plus', days: 7, price: 8000, tier: 'premium_plus', badge: 'TRIAL', desc: 'Multi-Voice + Voice Clone + Premium အားလုံး (၇ ရက်)' },
+                                                            { id: 'pplus_30d', name: '👑+ 1 Month Premium Plus', days: 30, price: 25000, tier: 'premium_plus', badge: 'POPULAR', desc: 'Multi-Voice + Voice Clone + Premium အားလုံး (၃၀ ရက်)' },
+                                                            { id: 'pplus_90d', name: '👑+ 3 Months Premium Plus', days: 90, price: 65000, tier: 'premium_plus', badge: 'BEST VALUE', desc: 'Multi-Voice + Voice Clone + Premium အားလုံး (၉၀ ရက်)' }
+                                                        ];
+                                                    }
+                                                    const updateItem = (idx, patch) => {
+                                                        const next = pList.map((it, i) => i === idx ? { ...it, ...patch } : it);
+                                                        setGlobalSettings({ ...globalSettings, premium_plus_plans: JSON.stringify(next) });
+                                                    };
+                                                    const removeItem = (idx) => {
+                                                        const next = pList.filter((_, i) => i !== idx);
+                                                        setGlobalSettings({ ...globalSettings, premium_plus_plans: JSON.stringify(next) });
+                                                    };
+                                                    return (
+                                                        <div className="space-y-2.5">
+                                                            {pList.map((pl, idx) => (
+                                                                <div key={pl.id || idx} className="p-3 rounded-xl bg-black/15 border border-current/10 grid grid-cols-1 md:grid-cols-12 gap-2 text-xs items-end">
+                                                                    <div className="md:col-span-3">
+                                                                        <label className="text-[10px] opacity-70 block mb-0.5">Plan နာမည်</label>
+                                                                        <input type="text" value={pl.name || ''} onChange={e => updateItem(idx, { name: e.target.value })} className={`w-full p-2 rounded-lg outline-none ${neoClass}`} />
+                                                                    </div>
+                                                                    <div className="md:col-span-2">
+                                                                        <label className="text-[10px] opacity-70 block mb-0.5">အမျိုးအစား</label>
+                                                                        <select value={pl.tier || 'premium_plus'} onChange={e => updateItem(idx, { tier: e.target.value })} className={`w-full p-2 rounded-lg outline-none ${neoClass}`}>
+                                                                            <option value="premium_plus">Premium Plus</option>
+                                                                            <option value="premium">Premium</option>
+                                                                            <option value="unlimited">Unlimited</option>
+                                                                        </select>
+                                                                    </div>
+                                                                    <div className="md:col-span-2">
+                                                                        <label className="text-[10px] opacity-70 block mb-0.5">ရက်အရေအတွက်</label>
+                                                                        <input type="number" value={pl.days || 30} onChange={e => updateItem(idx, { days: parseInt(e.target.value, 10) || 1 })} className={`w-full p-2 rounded-lg font-mono outline-none ${neoClass}`} />
+                                                                    </div>
+                                                                    <div className="md:col-span-2">
+                                                                        <label className="text-[10px] opacity-70 block mb-0.5">ဈေးနှုန်း (MMK)</label>
+                                                                        <input type="number" value={pl.price || 0} onChange={e => updateItem(idx, { price: parseInt(e.target.value, 10) || 0 })} className={`w-full p-2 rounded-lg font-mono font-bold outline-none ${neoClass}`} />
+                                                                    </div>
+                                                                    <div className="md:col-span-2">
+                                                                        <label className="text-[10px] opacity-70 block mb-0.5">Badge</label>
+                                                                        <input type="text" value={pl.badge || ''} onChange={e => updateItem(idx, { badge: e.target.value })} className={`w-full p-2 rounded-lg outline-none ${neoClass}`} />
+                                                                    </div>
+                                                                    <div className="md:col-span-1 text-right">
+                                                                        <button type="button" onClick={() => removeItem(idx)} className="w-full py-2 rounded-lg bg-red-500/20 text-red-400 font-bold">ဖျက်</button>
+                                                                    </div>
+                                                                    <div className="md:col-span-12">
+                                                                        <input type="text" value={pl.desc || ''} onChange={e => updateItem(idx, { desc: e.target.value })} placeholder="Plan ဖော်ပြချက်..." className={`w-full p-2 rounded-lg text-[11px] outline-none ${neoClass}`} />
+                                                                    </div>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    );
+                                                })()}
                                             </div>
                                             {/* Free Minutes Setting */}
                                             <div className={`p-4 rounded-2xl ${neoPressedClass}`}>
