@@ -83,6 +83,7 @@ class SmartHowardNodePool(SmartNaraNodePool):
 
     def __init__(self, max_per_node: int = 1):
         super().__init__(max_per_node=max_per_node)
+        self._rr_idx = 0
 
     def get_urls(self, extra_urls: Optional[List[str]] = None) -> List[str]:
         raw = (os.getenv("HOWARD_VOICE_URLS") or os.getenv("HOWARD_VOICE_URL") or "").strip()
@@ -116,7 +117,10 @@ class SmartHowardNodePool(SmartNaraNodePool):
                 if healthy:
                     under_cap = [u for u in healthy if self._active.get(u, 0) < self._max_per_node]
                     if under_cap:
-                        chosen = min(under_cap, key=lambda u: self._active.get(u, 0))
+                        min_act = min(self._active.get(u, 0) for u in under_cap)
+                        tied = [u for u in under_cap if self._active.get(u, 0) == min_act]
+                        chosen = tied[self._rr_idx % len(tied)]
+                        self._rr_idx += 1
                         self._active[chosen] = self._active.get(chosen, 0) + 1
                         return chosen
                 else:
@@ -696,6 +700,7 @@ async def synthesize_howard_clone_wav(
                                 "voice": voice_name,
                                 "max_chars": 160,
                                 "pause_sec": 0.15,
+                                "steps": 7,
                             },
                         )
                         if resp.status_code == 200 and len(resp.content) > 500:
@@ -716,6 +721,7 @@ async def synthesize_howard_clone_wav(
                                     "voice": voice_name,
                                     "max_chars": 160,
                                     "pause_sec": 0.15,
+                                    "steps": 7,
                                 },
                             )
                             if resp2.status_code == 200 and len(resp2.content) > 500:

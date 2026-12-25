@@ -201,7 +201,14 @@ async def trim_tts_silence(mp3_path: Path):
             str(tmp_out),
         ])
         if code == 0 and tmp_out.exists() and tmp_out.stat().st_size > 250:
-            tmp_out.replace(mp3_path)
+            orig_info = await get_media_info(str(mp3_path))
+            trim_info = await get_media_info(str(tmp_out))
+            orig_d = float(orig_info.get("format", {}).get("duration", 0.0))
+            trim_d = float(trim_info.get("format", {}).get("duration", 0.0))
+            if trim_d >= 0.14 and (orig_d <= 0.45 or trim_d >= orig_d * 0.35):
+                tmp_out.replace(mp3_path)
+            else:
+                tmp_out.unlink(missing_ok=True)
         else:
             tmp_out.unlink(missing_ok=True)
     except Exception:
@@ -514,6 +521,7 @@ async def groq_stt_block_verbose(
         ("response_format", (None, "verbose_json")),
         ("timestamp_granularities[]", (None, "segment")),
         ("timestamp_granularities[]", (None, "word")),
+        ("temperature", (None, "0")),
     ]
 
     async with httpx.AsyncClient(timeout=180.0) as client:
@@ -1349,7 +1357,7 @@ def _is_corrupted_translation(
         return True
 
     compact = _normalize_for_dup(t)
-    if re.search(r"(.{10,45}?)\1", compact):
+    if re.search(r"(.{14,45}?)\1{2,}", compact):
         return True
     if re.search(r"(.{4,9}?)\1{2,}", compact) or re.search(r"(.{2,30}?)\1{3,}", compact):
         return True
@@ -1446,7 +1454,7 @@ def _validate_translation_batch(
             line_valid.pop(cid, None)
             bad_count += 1
 
-    if bad_count >= 2 and bad_count >= max(2, math.ceil(len(todo) * 0.25)):
+    if not line_valid or (bad_count >= 4 and len(line_valid) < max(2, len(todo) // 3)):
         return {}, bad_count, f"HIGH_REJECT_RATE({bad_count}/{len(todo)})"
 
     return line_valid, bad_count, "OK"
@@ -1495,7 +1503,7 @@ async def _call_single_key_openai_api(
         "temperature": temperature,
         "max_tokens": 2048,
     }
-    async with httpx.AsyncClient(timeout=28.0, http1=True) as client:
+    async with httpx.AsyncClient(timeout=45.0, http1=True) as client:
         resp = await client.post(endpoint, headers=headers, json=payload)
         if resp.status_code != 200:
             raise RuntimeError(f"{worker_label} HTTP {resp.status_code}: {resp.text[:160]}")
@@ -1790,19 +1798,20 @@ async def run_5min_block_parallel_translator(
         # ကျန်နေသေးသော စာကြောင်းများကို ၁ ကြောင်းချင်း သီးသန့် Retry ပြန်ဘာသာပြန်ခြင်း (English Leak 0%)
         still_left = [it for it in missing if it["id"] not in translated_map]
         for item in still_left:
-            for _ in range(2):
+            for _att in range(3):
                 try:
                     res_one = await _call_backup_page(b_idx, [item], prev_ctx)
                     if res_one:
                         await _commit_lines(res_one)
                         break
                 except Exception:
-                    await asyncio.sleep(0.8)
+                    await asyncio.sleep(0.8 * (_att + 1))
 
         # လုံးဝမရတော့သည့် ရှားပါးစာကြောင်းကို မူရင်း English အသံထွက်မသွားစေရန် အသံတိတ် "" ထားမည်
         final_left = [it for it in missing if it["id"] not in translated_map]
         if final_left:
             is_mm = _is_burmese_target(target_lang)
+            print(f"[Rescue Dropped] Block {b_idx + 1}: ids={[it['id'] for it in final_left]}")
             await _commit_lines({it["id"]: ("" if is_mm else it["text"]) for it in final_left})
 
     async def _finish_block_via_backup(b_idx: int):
@@ -2288,7 +2297,13 @@ async def build_dramatic_hook_chunk(
                 pass
 
     hook_mp3 = chunks_dir / "hook_tts.mp3"
-    await synthesize_mingala_voice(hook_text, voice_id, hook_mp3, speed_mult=effective_voice_speed)
+    if clone_ref_path is not None:
+        await synthesize_mingala_clone_voice(
+            hook_text, clone_ref_path, hook_mp3,
+            ref_text=clone_ref_text, speed_mult=effective_voice_speed, fallback_gender=clone_ref_gender,
+        )
+    else:
+        await synthesize_mingala_voice(hook_text, voice_id, hook_mp3, speed_mult=effective_voice_speed)
     if not hook_mp3.exists() or hook_mp3.stat().st_size < 100:
         return None
     await trim_tts_silence(hook_mp3)
@@ -2460,7 +2475,7 @@ async def process_mingala_server_job(
                 c_norm, _, _ = await run_cmd([
                     "ffmpeg", "-y", "-threads", "1",
                     "-i", str(raw_cp),
-                    "-vn", "-ac", "1", "-ar", "24000", "-t", "12",
+                    "-vn", "-ac", "1", "-ar", "24000", "-t", "7",
                     "-c:a", "pcm_s16le", str(norm_cp),
                 ])
                 raw_cp.unlink(missing_ok=True)
@@ -2660,7 +2675,8 @@ async def process_mingala_server_job(
         hook_chunk_ready: Optional[Dict[str, Any]] = None
         if settings.get("enable_hook") and tool == "recap":
             hook_chunk_ready = await build_dramatic_hook_chunk(
-                block_utterances, total_dur, chunks_dir, settings, deps, voice_id, effective_voice_speed
+                block_utterances, total_dur, chunks_dir, settings, deps, voice_id, effective_voice_speed,
+                clone_ref_path=clone_ref_path, clone_ref_text=clone_ref_text, clone_ref_gender=clone_ref_gender,
             )
             if hook_chunk_ready is not None:
                 for b_list in block_render_chunks:
