@@ -826,11 +826,12 @@ async def _detect_gender_via_neural_nodes(
                             elif c_size >= 2 and c_score <= -0.05:
                                 g, strong = "male", ""
                             else:
-                                if adult >= 0.42 and fr >= 0.90:
+                                utt_dur = max(0.0, float(u.get("end", 0.0)) - float(u.get("start", 0.0)))
+                                if utt_dur >= 1.45 and adult >= 0.45 and fr >= 0.92 and (f0 is None or f0 >= 195.0):
                                     g, strong = "female", "female"
-                                elif adult >= 0.35 and fr <= 0.30:
+                                elif adult >= 0.35 and fr <= 0.32:
                                     g, strong = "male", "male"
-                                elif adult >= 0.32 and fr >= 0.78 and (f0 is None or f0 >= 190.0):
+                                elif utt_dur >= 1.30 and adult >= 0.35 and fr >= 0.80 and (f0 is None or f0 >= 195.0):
                                     g, strong = "female", ""
                                 elif adult >= 0.25 and fr <= 0.46:
                                     g, strong = "male", ""
