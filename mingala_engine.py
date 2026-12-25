@@ -763,6 +763,13 @@ async def _detect_gender_via_neural_nodes(
     finally:
         tmp_mp3.unlink(missing_ok=True)
 
+    # Compute fast 4kHz F0 in parallel/locally for shouting-male cross-check
+    pcm_4k = b""
+    try:
+        pcm_4k = await _extract_bandpass_4k_pcm(audio_path)
+    except Exception:
+        pcm_4k = b""
+
     seg_payload = _gd_json.dumps(segs)
     for base_url in ordered:
         try:
@@ -782,23 +789,95 @@ async def _detect_gender_via_neural_nodes(
                 if len(res_list) == len(utterances):
                     if base_url not in _GENDER_NODE_OK_CACHE:
                         _GENDER_NODE_OK_CACHE.insert(0, base_url)
-                    counts = {"male": 0, "female": 0, "unknown": 0}
-                    for u, r in zip(utterances, res_list):
-                        g = str(r.get("gender") or "unknown").lower()
-                        if g not in ("male", "female", "unknown"):
+
+                    def _refine_all():
+                        confs = []
+                        borderline_logs = []
+                        for idx, (u, r) in enumerate(zip(utterances, res_list)):
+                            pf = float(r.get("pf", 0.0) or 0.0)
+                            pm = float(r.get("pm", 0.0) or 0.0)
+                            pc = float(r.get("pc", 0.0) or 0.0)
+                            adult = pf + pm
+                            fr = (pf / adult) if adult > 1e-6 else 0.5
+
+                            f0 = None
+                            if pcm_4k:
+                                rs = max(0.0, float(u.get("start", block_start)) - block_start)
+                                re_t = max(rs + 0.12, float(u.get("end", rs + 0.12)) - block_start)
+                                f0 = _yin_median_f0_from_pcm(pcm_4k, 4000, rs, re_t)
+                                if f0 is not None:
+                                    u["speaker_f0"] = round(f0, 1)
+
+                            # Strict shouting-male resistant scoring:
+                            # Real female speakers usually have fr >= 0.75 (0.85-0.99).
+                            # Shouting young men land in fr 0.50-0.73 or high pc (child/scream).
                             g = "unknown"
-                        u["speaker_gender"] = g
-                        u["gender_probs"] = {"pf": r.get("pf", 0.0), "pm": r.get("pm", 0.0), "pc": r.get("pc", 0.0)}
-                        counts[g] += 1
-                    for i, u in enumerate(utterances):
-                        if u.get("speaker_gender") == "unknown" and i > 0:
-                            prev = utterances[i - 1]
-                            gap = float(u.get("start", 0.0)) - float(prev.get("end", 0.0))
-                            if -0.2 <= gap <= 1.0 and prev.get("speaker_gender") in ("male", "female"):
-                                u["speaker_gender"] = prev["speaker_gender"]
-                                counts["unknown"] -= 1
-                                counts[prev["speaker_gender"]] += 1
-                    print(f"[Neural Speaker Gender ({base_url[:28]})] male={counts['male']} female={counts['female']} unknown={counts['unknown']}")
+                            conf = 0.0
+                            if adult >= 0.30 and fr >= 0.75:
+                                g, conf = "female", fr
+                            elif adult >= 0.25 and fr >= 0.64 and (f0 is not None and f0 >= 198.0):
+                                g, conf = "female", fr
+                            elif adult >= 0.25 and fr <= 0.48:
+                                g, conf = "male", 1.0 - fr
+                            elif adult >= 0.25 and 0.48 < fr < 0.75:
+                                if f0 is not None and f0 <= 178.0:
+                                    g, conf = "male", 0.70
+                                elif fr <= 0.60 and f0 is None:
+                                    g, conf = "male", 0.58
+                                else:
+                                    g, conf = "unknown", 0.0
+                            else:
+                                # Low adult prob (high child/scream/short burst like shouting 1-word call)
+                                if f0 is not None and f0 <= 165.0:
+                                    g, conf = "male", 0.65
+                                elif f0 is not None and f0 >= 225.0 and pf > pm * 2.0 and adult >= 0.15:
+                                    g, conf = "female", 0.62
+                                else:
+                                    g, conf = "unknown", 0.0
+
+                            u["speaker_gender"] = g
+                            u["gender_probs"] = {"pf": round(pf, 3), "pm": round(pm, 3), "pc": round(pc, 3), "fr": round(fr, 3)}
+                            confs.append(conf)
+                            if 0.45 <= fr <= 0.82 or adult < 0.28:
+                                borderline_logs.append(f"#{idx}({round(float(u.get('start',0)),1)}s):fr={fr:.2f},ad={adult:.2f},f0={round(f0,0) if f0 else 'NA'}->{g}")
+
+                        # Pass 2: A-B-A sandwich anti-flicker (fixes isolated wrong flip mid-monologue)
+                        for i in range(1, len(utterances) - 1):
+                            gp = utterances[i - 1].get("speaker_gender")
+                            gc = utterances[i].get("speaker_gender")
+                            gn = utterances[i + 1].get("speaker_gender")
+                            if gp in ("male", "female") and gp == gn and gc != gp:
+                                gap_l = float(utterances[i].get("start", 0.0)) - float(utterances[i - 1].get("end", 0.0))
+                                gap_r = float(utterances[i + 1].get("start", 0.0)) - float(utterances[i].get("end", 0.0))
+                                if -0.25 <= gap_l <= 0.90 and -0.25 <= gap_r <= 0.90 and confs[i] < 0.90:
+                                    utterances[i]["speaker_gender"] = gp
+                                    confs[i] = min(confs[i - 1], confs[i + 1])
+
+                        # Pass 3: Fill remaining unknowns from closest high-confidence neighbor within 0.9s
+                        for i, u in enumerate(utterances):
+                            if u.get("speaker_gender") != "unknown":
+                                continue
+                            best_g, best_gap = None, 999.0
+                            if i > 0 and utterances[i - 1].get("speaker_gender") in ("male", "female") and confs[i - 1] >= 0.65:
+                                gap = abs(float(u.get("start", 0.0)) - float(utterances[i - 1].get("end", 0.0)))
+                                if gap <= 0.90 and gap < best_gap:
+                                    best_g, best_gap = utterances[i - 1]["speaker_gender"], gap
+                            if i + 1 < len(utterances) and utterances[i + 1].get("speaker_gender") in ("male", "female") and confs[i + 1] >= 0.65:
+                                gap = abs(float(utterances[i + 1].get("start", 0.0)) - float(u.get("end", 0.0)))
+                                if gap <= 0.90 and gap < best_gap:
+                                    best_g, best_gap = utterances[i + 1]["speaker_gender"], gap
+                            if best_g:
+                                u["speaker_gender"] = best_g
+
+                        counts = {"male": 0, "female": 0, "unknown": 0}
+                        for u in utterances:
+                            counts[u.get("speaker_gender", "unknown")] += 1
+                        return counts, borderline_logs
+
+                    counts, bl = await asyncio.to_thread(_refine_all)
+                    print(f"[Neural Speaker Gender v2 ({base_url[:28]})] male={counts['male']} female={counts['female']} unknown={counts['unknown']}")
+                    if bl:
+                        print(f"[Neural Borderline] " + " | ".join(bl[:10]))
                     return True
         except Exception as ne:
             print(f"[Neural Speaker Gender skip {base_url[:28]}]: {type(ne).__name__}: {ne}")
