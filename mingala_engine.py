@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 import httpx
 
-from mingala_voice import synthesize_mingala_voice, synthesize_mingala_clone_voice, resolve_voice_preset, HOWARD_NODE_POOL
+from mingala_voice import synthesize_mingala_voice, synthesize_mingala_clone_voice, resolve_voice_preset, HOWARD_NODE_POOL, pre_register_howard_voice_all_nodes
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -182,12 +182,13 @@ async def trim_tts_silence(mp3_path: Path):
     tmp_out = mp3_path.with_suffix(".trim.mp3")
     try:
         af = (
-            "silenceremove=start_periods=1:start_duration=0.025:start_threshold=-46dB,"
-            "afade=t=in:d=0.015,"
+            "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-54dB,"
+            "afade=t=in:d=0.010,"
             "areverse,"
-            "silenceremove=start_periods=1:start_duration=0.03:start_threshold=-46dB,"
-            "afade=t=in:d=0.025,"
-            "areverse"
+            "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-56dB,"
+            "afade=t=in:d=0.012,"
+            "areverse,"
+            "apad=pad_dur=0.06"
         )
         code, _, _ = await run_cmd([
             "ffmpeg", "-y", "-threads", "1",
@@ -701,9 +702,9 @@ async def detect_utterances_speaker_gender(
                 med = _yin_median_f0_from_pcm(pcm, 4000, rel_s, rel_e)
                 if med is None:
                     g = "unknown"
-                elif med < 162.0:
+                elif med < 168.0:
                     g = "male"
-                elif med > 178.0:
+                elif med > 198.0:
                     g = "female"
                 else:
                     g = "unknown"
@@ -734,6 +735,8 @@ def enforce_burmese_speaker_pronouns(text: str, speaker_gender: str, settings: D
         t = t.replace("ကျွန်မ", "ကျွန်တော်")
         t = t.replace("ကျမရဲ့", "ကျွန်တော့်")
         t = re.sub(r"(?<![က-အ္])ကျမ(?!ယ်|လား|လဲ|ဘူး|သေး|နေ|တော့|မှာ|ပါ|ပေ)", "ကျွန်တော်", t)
+        t = re.sub(r"(?<![က-အ္ာါိီုူေဲ])ရှင့်", "မင်းရဲ့", t)
+        t = re.sub(r"(?<![က-အ္ာါိီုူေဲ])ရှင်(?=တို့|က|ကို|နဲ့|မှာ|ပဲ|လား)", "ခင်ဗျား", t)
     elif g == "female":
         t = t.replace("ကျွန်တော့်ရဲ့", "ကျွန်မရဲ့")
         t = t.replace("ကျွန်တော့်", "ကျွန်မရဲ့")
@@ -1209,6 +1212,12 @@ def _build_translation_prompts(
             "- ACCURATE MEANING FIRST: Translate everyday verbs and idioms faithfully. NEVER invent unrelated words or places like ရန်ကုန် or လက်ယာ.\n"
             "- LIP-SYNC DURATION MATCH: Match the exact duration in seconds shown on each line (~5 to 6 Burmese syllables per second). Keep short lines punchy and concise so dubbed speech matches the video frame-for-frame.\n"
             "- Translate EVERY single line faithfully to its OWN input meaning. NEVER copy or repeat a previous line's translation onto another ID.\n"
+            "- STRICT SPEAKER GENDER & NATURAL SPOKEN BURMESE PRONOUNS:\n"
+            "  * Use [SPEAKER: MALE] / [SPEAKER: FEMALE] tags and story context for EVERY line.\n"
+            "  * MALE speaker: ALWAYS use male/natural spoken pronouns (ကျွန်တော်, ငါ, မင်း, ခင်ဗျား, ကွာ, ဗျာ). NEVER use ကျွန်မ or ရှင် for a male character!\n"
+            "  * FEMALE speaker: Use female/natural spoken pronouns (ကျွန်မ, ငါ, နင်, ရှင်). NEVER use ကျွန်တော် or ဗျာ for a female character!\n"
+            "  * For friends, arguments, action, or casual scenes, prefer natural ငါ / မင်း / နင် instead of stiff repeated ကျွန်တော် / ကျွန်မ.\n"
+            "  * When SPEAKER tag is missing, infer gender from PREVIOUS CONTEXT or use neutral ငါ ? NEVER default blindly to ကျွန်မ.\n"
             "- ABSOLUTELY ZERO ENGLISH / LATIN WORDS: Transliterate ALL character names, places, and titles into Myanmar Unicode script (e.g., Blanca -> ဘလန်ကာ, Fahai -> ဖာဟိုင်း, Xu Xian -> ရှူရှန်, Green Snake -> မြွေစိမ်း, Sheriff Lee -> ရှဲရစ်လီ). NEVER output English sentences or English words.\n"
             "- NEVER use literary/bookish Burmese words (NO သည်, ၏, ၌, ၍, သော, မှ, မည်, ဖြစ်သည်, လိမ့်မည်, သော်လည်း).\n"
             "- ALWAYS use natural colloquial endings/connectors (တယ်, နေတယ်, တာပါ, ပေါ့, လေ, မယ်, သွားပြီ, လိုက်တယ်, က, မှာ, နဲ့, ဒါပေမဲ့, အဲ့ဒါကြောင့်).\n"
@@ -2463,33 +2472,16 @@ async def process_mingala_server_job(
                 c_norm, _, _ = await run_cmd([
                     "ffmpeg", "-y", "-threads", "1",
                     "-i", str(raw_cp),
-                    "-vn", "-ac", "1", "-ar", "24000", "-t", "14",
+                    "-vn", "-ac", "1", "-ar", "24000", "-t", "12",
                     "-c:a", "pcm_s16le", str(norm_cp),
                 ])
                 raw_cp.unlink(missing_ok=True)
                 if c_norm == 0 and norm_cp.exists() and norm_cp.stat().st_size > 1000:
                     clone_ref_path = norm_cp
                     clone_ref_gender = await detect_single_audio_gender(clone_ref_path)
-                    if not clone_ref_text and groq_keys:
-                        try:
-                            _rb = clone_ref_path.read_bytes()
-                            async with httpx.AsyncClient(timeout=20.0) as _gc:
-                                for _gk in groq_keys[:3]:
-                                    _gr = await _gc.post(
-                                        "https://api.groq.com/openai/v1/audio/transcriptions",
-                                        headers={"Authorization": f"Bearer {_gk.strip()}"},
-                                        files={"file": ("ref.wav", _rb, "audio/wav")},
-                                        data={"model": "whisper-large-v3-turbo"},
-                                    )
-                                    if _gr.status_code == 200:
-                                        _rt = (_gr.json().get("text") or "").strip()
-                                        if _rt:
-                                            clone_ref_text = _rt
-                                            print(f"[Voice Clone Auto ref_text OK] {clone_ref_text[:60]}")
-                                            break
-                        except Exception as _re:
-                            print(f"[Voice Clone Auto ref_text Warn]: {_re}")
-                    asyncio.create_task(HOWARD_NODE_POOL.wake_all())
+                    asyncio.create_task(pre_register_howard_voice_all_nodes(
+                        norm_cp.read_bytes(), ref_text=clone_ref_text, enhance=False, ref_filename=norm_cp.name
+                    ))
                     print(f"[Voice Clone Ready] normalized 24kHz WAV ({norm_cp.stat().st_size} bytes) gender={clone_ref_gender}")
             except Exception as ce:
                 print(f"[Voice Clone Decode Err]: {ce}")
@@ -2747,13 +2739,14 @@ async def process_mingala_server_job(
                         sub_audio_paths.append(tp)
                         mode = "tts"
 
-                        if tts_d <= raw_d:
+                        safe_tts_d = tts_d + 0.06
+                        if safe_tts_d <= raw_d:
                             target_d = raw_d
                             audio_speed = 1.0
                             sub_dur = round(min(target_d, tts_d), 3)
-                        elif tts_d <= raw_d * MAX_DUB_AUDIO_SPEED:
+                        elif safe_tts_d <= raw_d * MAX_DUB_AUDIO_SPEED:
                             target_d = raw_d
-                            audio_speed = round(max(1.0, min(MAX_DUB_AUDIO_SPEED, tts_d / raw_d)), 4)
+                            audio_speed = round(max(1.0, min(MAX_DUB_AUDIO_SPEED, safe_tts_d / max(0.25, raw_d))), 4)
                             sub_dur = round(min(target_d, tts_d / audio_speed), 3)
                         else:
                             max_slow_d = round(raw_d * MAX_VIDEO_SLOWDOWN, 3)

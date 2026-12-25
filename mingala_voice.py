@@ -165,12 +165,12 @@ MINGALA_VOICE_MODELS: Dict[str, Dict[str, Any]] = {
         "base_voice": "my-MM-ThihaNeural",
         "fallback_neural": "my-MM-ThihaNeural",
         "edge_only": True,
-        "edge_rate": "+12%",
-        "edge_pitch": "-2Hz",
-        "trim_silence": True,
-        "semitones": 0.0,
-        "tempo": 1.0,
-        "eq": "highpass=f=85,equalizer=f=180:t=q:w=1.2:g=2.5,equalizer=f=3200:t=q:w=1.5:g=2.0",
+        "edge_rate": "+7%",
+        "edge_pitch": "-7Hz",
+        "trim_silence": False,
+        "semitones": -1.35,
+        "tempo": 1.02,
+        "eq": "highpass=f=75,equalizer=f=145:t=q:w=1.1:g=4.5,equalizer=f=950:t=q:w=1.2:g=-3.0,equalizer=f=2400:t=q:w=1.4:g=-1.5,equalizer=f=4200:t=q:w=1.5:g=2.5,lowpass=f=9500",
         "raw_passthrough": False,
     },
     "my-MM-NilarNeural": {
@@ -427,7 +427,7 @@ async def _synthesize_base_audio(
 
     global _EDGE_TTS_SEM
     if _EDGE_TTS_SEM is None:
-        _EDGE_TTS_SEM = asyncio.Semaphore(2)
+        _EDGE_TTS_SEM = asyncio.Semaphore(6)
 
     neural_voice = preset.get("fallback_neural", "my-MM-ThihaNeural")
     if preset.get("raw_passthrough"):
@@ -460,7 +460,7 @@ async def _synthesize_base_audio(
                 if idx_try > 0:
                     await asyncio.sleep(min(5.0, 1.0 * (idx_try + 1)) + random.uniform(0.2, 0.7))
                 else:
-                    await asyncio.sleep(random.uniform(0.10, 0.25))
+                    await asyncio.sleep(random.uniform(0.02, 0.06))
                 comm = edge_tts.Communicate(clean_text, v_name, rate=v_rate, pitch=pitch_str)
                 await asyncio.wait_for(comm.save(str(raw_out_path)), timeout=35.0)
             if raw_out_path.exists() and raw_out_path.stat().st_size > 200:
@@ -488,7 +488,7 @@ async def apply_human_voice_sculpting(
     has_rb = await _check_rubberband()
     filters = ["aresample=24000"]
     if preset.get("trim_silence"):
-        filters.append("silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB:stop_periods=-1:stop_duration=0.14:stop_threshold=-45dB")
+        filters.append("silenceremove=start_periods=1:start_duration=0.02:start_threshold=-54dB")
 
     if abs(semitones) > 0.05:
         if has_rb:
@@ -620,6 +620,38 @@ async def _ensure_howard_voice_registered(
         print(f"[Howard Voice Registered] voice={voice_name} enhance={enhance} node={node_url}")
 
 
+
+
+async def pre_register_howard_voice_all_nodes(
+    ref_audio_bytes: bytes,
+    ref_text: str = "",
+    enhance: bool = False,
+    ref_filename: str = "ref.wav",
+    custom_urls: Optional[List[str]] = None,
+) -> str:
+    """Register Seed-VC voice profile across all 5 Instabox nodes in parallel."""
+    h = hashlib.sha256()
+    h.update(ref_audio_bytes)
+    h.update(b"|")
+    h.update((ref_text or "").strip().encode("utf-8"))
+    h.update(b"|1" if enhance else b"|0")
+    voice_name = f"vc_{h.hexdigest()[:12]}"
+    urls = HOWARD_NODE_POOL.get_urls(extra_urls=custom_urls)
+    if not urls:
+        return voice_name
+    async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=12.0), verify=False) as client:
+        async def _reg_one(u: str):
+            try:
+                await _ensure_howard_voice_registered(
+                    client, u, voice_name, ref_audio_bytes, ref_text,
+                    enhance=enhance, ref_filename=ref_filename, force=False,
+                )
+            except Exception as exc:
+                print(f"[Seed-VC Pre-Reg Warn] {u}: {str(exc)[:100]}")
+        await asyncio.gather(*(_reg_one(u) for u in urls), return_exceptions=True)
+    return voice_name
+
+
 async def synthesize_howard_clone_wav(
     text: str,
     ref_audio_bytes: bytes,
@@ -641,7 +673,7 @@ async def synthesize_howard_clone_wav(
     voice_name = f"vc_{h.hexdigest()[:12]}"
 
     last_err = "no healthy Howard nodes"
-    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0), verify=False) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(240.0, connect=15.0), verify=False) as client:
         for _round in range(1):
             tried: set = set()
             while True:
