@@ -75,6 +75,8 @@ DEFAULT_HOWARD_VOICE_URLS: List[str] = [
     "https://8091-agq46hnnuknng2whikvzj5v5pa.instabox.tech",
     "https://8091-agrjezt42w6eg27j5jmba6vz3q.instabox.tech",
     "https://8091-agrjnij3ml7d2cozsuq2ratrmi.instabox.tech",
+    "https://8091-agraiuiwlmcyorqacc75m6wtha.instabox.tech",
+    "https://8091-agretnbubs5gllgni3stcxaoce.instabox.tech",
 ]
 
 
