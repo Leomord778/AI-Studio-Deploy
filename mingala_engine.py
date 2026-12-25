@@ -697,6 +697,115 @@ async def detect_single_audio_gender(audio_path: Path) -> str:
     return "male"
 
 
+_GENDER_PRIORITY_URLS: List[str] = [
+    "https://8091-agrjezt42w6eg27j5jmba6vz3q.instabox.tech",
+    "https://8091-agrjewnbddx4dlezlcy7ysdwuy.instabox.tech",
+    "https://8091-agq46hnnuknng2whikvzj5v5pa.instabox.tech",
+]
+_GENDER_RR_IDX: int = 0
+_GENDER_NODE_OK_CACHE: List[str] = []
+_GENDER_NODE_404_CACHE: set = set()
+
+
+async def _detect_gender_via_neural_nodes(
+    audio_path: Path,
+    utterances: List[Dict[str, Any]],
+    block_start: float,
+) -> bool:
+    global _GENDER_RR_IDX
+    import uuid as _gd_uuid, json as _gd_json, httpx as _gd_httpx
+
+    prio = [u.rstrip("/") for u in _GENDER_PRIORITY_URLS if u]
+    if prio:
+        rot = _GENDER_RR_IDX % len(prio)
+        _GENDER_RR_IDX += 1
+        ordered = prio[rot:] + prio[:rot]
+    else:
+        ordered = []
+
+    try:
+        from mingala_voice import HOWARD_NODE_POOL
+        pool_urls = [u.rstrip("/") for u in (HOWARD_NODE_POOL.get_urls() or []) if u]
+    except Exception:
+        pool_urls = []
+
+    for u in _GENDER_NODE_OK_CACHE:
+        if u not in ordered:
+            ordered.append(u)
+    for u in pool_urls:
+        if u not in ordered and u not in _GENDER_NODE_404_CACHE:
+            ordered.append(u)
+    if not ordered:
+        return False
+
+    segs = []
+    for idx, u in enumerate(utterances):
+        rs = max(0.0, float(u.get("start", block_start)) - block_start)
+        re_t = max(rs + 0.15, float(u.get("end", rs + 0.15)) - block_start)
+        segs.append({"id": idx, "start": round(rs, 3), "end": round(re_t, 3)})
+
+    tmp_mp3 = audio_path.parent / f"_gd_{_gd_uuid.uuid4().hex[:8]}.mp3"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-threads", "1",
+            "-i", str(audio_path),
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+            str(tmp_mp3),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.communicate()
+        upload_bytes = tmp_mp3.read_bytes() if (proc.returncode == 0 and tmp_mp3.exists() and tmp_mp3.stat().st_size > 200) else audio_path.read_bytes()
+        upload_name = "block.mp3" if (tmp_mp3.exists() and proc.returncode == 0) else audio_path.name
+    except Exception:
+        upload_bytes = audio_path.read_bytes()
+        upload_name = audio_path.name
+    finally:
+        tmp_mp3.unlink(missing_ok=True)
+
+    seg_payload = _gd_json.dumps(segs)
+    for base_url in ordered:
+        try:
+            async with _gd_httpx.AsyncClient(timeout=_gd_httpx.Timeout(60.0, connect=6.0), verify=False) as client:
+                resp = await client.post(
+                    f"{base_url}/api/voice/detect-gender",
+                    data={"segments_json": seg_payload},
+                    files={"file": (upload_name, upload_bytes, "audio/mpeg")},
+                )
+            if resp.status_code in (404, 405):
+                if base_url not in prio:
+                    _GENDER_NODE_404_CACHE.add(base_url)
+                continue
+            if resp.status_code == 200:
+                data = resp.json()
+                res_list = data.get("results") or []
+                if len(res_list) == len(utterances):
+                    if base_url not in _GENDER_NODE_OK_CACHE:
+                        _GENDER_NODE_OK_CACHE.insert(0, base_url)
+                    counts = {"male": 0, "female": 0, "unknown": 0}
+                    for u, r in zip(utterances, res_list):
+                        g = str(r.get("gender") or "unknown").lower()
+                        if g not in ("male", "female", "unknown"):
+                            g = "unknown"
+                        u["speaker_gender"] = g
+                        u["gender_probs"] = {"pf": r.get("pf", 0.0), "pm": r.get("pm", 0.0), "pc": r.get("pc", 0.0)}
+                        counts[g] += 1
+                    for i, u in enumerate(utterances):
+                        if u.get("speaker_gender") == "unknown" and i > 0:
+                            prev = utterances[i - 1]
+                            gap = float(u.get("start", 0.0)) - float(prev.get("end", 0.0))
+                            if -0.2 <= gap <= 1.0 and prev.get("speaker_gender") in ("male", "female"):
+                                u["speaker_gender"] = prev["speaker_gender"]
+                                counts["unknown"] -= 1
+                                counts[prev["speaker_gender"]] += 1
+                    print(f"[Neural Speaker Gender ({base_url[:28]})] male={counts['male']} female={counts['female']} unknown={counts['unknown']}")
+                    return True
+        except Exception as ne:
+            print(f"[Neural Speaker Gender skip {base_url[:28]}]: {type(ne).__name__}: {ne}")
+            continue
+    return False
+
+
 async def detect_utterances_speaker_gender(
     audio_path: Path,
     utterances: List[Dict[str, Any]],
@@ -705,6 +814,9 @@ async def detect_utterances_speaker_gender(
     if not utterances or not audio_path.exists():
         return
     try:
+        if await _detect_gender_via_neural_nodes(audio_path, utterances, block_start):
+            return
+
         pcm = await _extract_bandpass_4k_pcm(audio_path)
         if not pcm:
             return
@@ -717,9 +829,9 @@ async def detect_utterances_speaker_gender(
                 med = _yin_median_f0_from_pcm(pcm, 4000, rel_s, rel_e)
                 if med is None:
                     g = "unknown"
-                elif med < 148.0:
+                elif med < 155.0:
                     g = "male"
-                elif med > 215.0:
+                elif med > 195.0:
                     g = "female"
                 else:
                     g = "unknown"
@@ -730,7 +842,7 @@ async def detect_utterances_speaker_gender(
             return counts
 
         counts = await asyncio.to_thread(_classify_all)
-        print(f"[Acoustic Speaker Gender] male={counts['male']} female={counts['female']} unknown={counts['unknown']}")
+        print(f"[Acoustic Speaker Gender Fallback] male={counts['male']} female={counts['female']} unknown={counts['unknown']}")
     except Exception as e:
         print(f"[Acoustic Speaker Gender Warn]: {e}")
 
