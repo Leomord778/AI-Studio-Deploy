@@ -2223,6 +2223,9 @@ async def build_dramatic_hook_chunk(
     deps: Dict[str, Any],
     voice_id: str,
     effective_voice_speed: float,
+    clone_ref_path: Optional[Path] = None,
+    clone_ref_text: str = "",
+    clone_ref_gender: str = "male",
 ) -> Optional[Dict[str, Any]]:
     """Step 8 Dramatic Hook — ဗီဒီယို၏ အစိတ်လှုပ်ရှားဆုံး Highlight (3-5s) + အဖွင့်စကား Chunk ဖန်တီးခြင်း"""
     hook_sec = max(2.0, min(6.0, float(settings.get("hook_seconds", 3))))
