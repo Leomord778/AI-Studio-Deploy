@@ -1178,6 +1178,8 @@ def _mask_key(k: str) -> str:
 
 _DISCOVERED_GEMINI_MODELS_CACHE = {"ts": 0.0, "models": []}
 
+_DISCOVERED_GEMINI_MODELS_CACHE = {"ts": 0.0, "models": []}
+
 def _extract_gemini_text(data: dict) -> str:
     cands = data.get("candidates") or []
     if not cands:
