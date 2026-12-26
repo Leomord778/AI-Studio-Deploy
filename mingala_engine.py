@@ -1937,9 +1937,10 @@ async def audit_uncertain_speakers_multimodal(
     audit_dir.mkdir(parents=True, exist_ok=True)
     user_keys = [str(k).strip() for k in (settings.get("user_gemini_keys") or []) if isinstance(k, str) and str(k).strip()]
 
-    BATCH_SIZE = 16
+    BATCH_SIZE = 8
     total_applied = 0
     need_user_key = False
+    last_audit_err = ""
     utt_map = {int(u["utt_id"]): u for u in utterances}
 
     for b_start in range(0, len(candidates), BATCH_SIZE):
@@ -1993,7 +1994,7 @@ async def audit_uncertain_speakers_multimodal(
                 try:
                     img_b64 = base64.b64encode(seg_jpg.read_bytes()).decode("ascii")
                     image_parts.append({"text": f"[Video Frame for ID {uid}]"})
-                    image_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img_b64}})
+                    image_parts.append({"inlineData": {"mimeType": "image/jpeg", "data": img_b64}})
                     has_img = True
                 except Exception:
                     pass
@@ -2043,11 +2044,13 @@ async def audit_uncertain_speakers_multimodal(
 
         parts = [
             {"text": prompt},
-            {"inline_data": {"mime_type": "audio/mp3", "data": reel_b64}},
+            {"inlineData": {"mimeType": "audio/mp3", "data": reel_b64}},
         ] + image_parts
 
         res = await call_fn(parts, user_email=user_email, user_gemini_keys=user_keys)
         if not res.get("ok"):
+            last_audit_err = str(res.get("error") or "")
+            print(f"[MultimodalGenderAudit] Failed: {last_audit_err}")
             if res.get("need_user_gemini_key"):
                 need_user_key = True
             break
@@ -2074,7 +2077,7 @@ async def audit_uncertain_speakers_multimodal(
         except Exception as exc:
             print(f"[MultimodalGenderAudit] JSON parse error: {exc} | raw={raw_txt[:160]}")
 
-    return {"audited": total_applied, "need_user_gemini_key": need_user_key}
+    return {"audited": total_applied, "need_user_gemini_key": need_user_key, "error": last_audit_err}
 
 
 async def run_5min_block_parallel_translator(
@@ -3175,6 +3178,11 @@ async def process_mingala_server_job(
 
                 if tool == "recap" and str(settings.get("voice_mode", "single")).lower() == "multi" and deps.get("call_gender_audit_gemini") and b_utts:
                     try:
+                        for _u_tr in b_utts:
+                            if not _u_tr.get("translated_text"):
+                                _u_tr["translated_text"] = translated_map.get(int(_u_tr["utt_id"]), "")
+                        producer_note = f"ကျား/မ အသံ+မျက်နှာ Gemini စစ်နေသည် (Block {b_idx + 1}/{num_blocks})"
+                        update_job(build_stage_payload())
                         audit_res = await audit_uncertain_speakers_multimodal(
                             input_path=input_path,
                             utterances=b_utts,
@@ -3183,8 +3191,9 @@ async def process_mingala_server_job(
                             settings=settings,
                             user_email=email,
                         )
+                        print(f"[MultimodalGenderAudit] Block {b_idx + 1} result: {audit_res}")
                         if isinstance(audit_res, dict) and audit_res.get("need_user_gemini_key"):
-                            update_job({"need_user_gemini_key": True})
+                            update_job({"need_user_gemini_key": True, "gender_audit_error": str(audit_res.get("error") or "")[:180]})
                     except Exception as _aud_err:
                         print(f"[MultimodalGenderAudit] Block {b_idx} skipped: {_aud_err}")
 

@@ -1138,6 +1138,8 @@ def _load_gender_gemini_pool() -> tuple[list[str], int, dict]:
     if not keys:
         env_raw = os.getenv("GENDER_GEMINI_API_KEYS", "")
         keys = [x.strip() for x in env_raw.split(",") if x.strip()]
+    if not keys and SERVER_GEMINI_KEYS:
+        keys = list(SERVER_GEMINI_KEYS)
     doc_c = settings_col.find_one({"key": "gender_gemini_cursor"})
     try:
         cursor = int(doc_c.get("value", "0")) if doc_c else 0
@@ -1174,101 +1176,126 @@ def _mask_key(k: str) -> str:
     return f"{k[:6]}...{k[-4:]}"
 
 
+def _extract_gemini_text(data: dict) -> str:
+    cands = data.get("candidates") or []
+    if not cands:
+        return ""
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    normal = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")]
+    if normal:
+        return "\n".join(normal).strip()
+    fallback = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
+    return "\n".join(fallback).strip()
+
+
+async def _post_gemini_once(client: httpx.AsyncClient, key: str, parts: list, model: str) -> tuple[int, str, str]:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+    gen_cfg: dict = {
+        "temperature": 0.0,
+        "responseMimeType": "application/json",
+    }
+    if "2.5" in model:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": gen_cfg,
+    }
+    r = await client.post(url, json=payload)
+    if r.status_code == 400 and "thinkingConfig" in gen_cfg:
+        gen_cfg.pop("thinkingConfig", None)
+        r = await client.post(url, json=payload)
+    if r.status_code == 200:
+        data = r.json()
+        txt = _extract_gemini_text(data)
+        if txt:
+            return 200, txt, ""
+        return 200, "", f"Empty text response: {str(data)[:160]}"
+    err_txt = ""
+    try:
+        ej = r.json()
+        err_txt = str((ej.get("error") or {}).get("message") or r.text)[:180]
+    except Exception:
+        err_txt = (r.text or "")[:180]
+    return r.status_code, "", err_txt
+
+
 async def call_gender_audit_gemini(
     parts: list,
     user_email: str = "",
     user_gemini_keys: Optional[list[str]] = None,
     model: str = "gemini-2.5-flash",
 ) -> dict:
-    """
-    Admin Gender Gemini Key Pool ကို Smart Cursor Rotation ဖြင့် ဦးစားပေးခေါ်မည်။
-    - Quota/Error တက်သော Key ကို ကျော်ပြီး အောက်က Key သို့ Cursor ရွှေ့မှတ်ထားမည်။
-    - နောက်ဆုံး Key အထိ မရတော့မှသာ ရှေ့ဆုံး Key #0 ပြန်ပတ်စမ်းမည်။
-    - Admin Key အားလုံး မရတော့မှသာ User Gemini Key ဖြင့် Fallback လုပ်မည် (User Key ကို Google Sheet သို့ မှတ်တမ်းတင်မည်)။
-    """
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {
-            "temperature": 0.0,
-            "responseMimeType": "application/json",
-        },
-    }
-
     async with _get_gender_key_lock():
         admin_keys, cursor, status_map = _load_gender_gemini_pool()
 
     n = len(admin_keys)
     now_mmt = format_mmt_time(current_utc(), "%m-%d %I:%M %p")
+    models_to_try = [model] + ([m for m in ("gemini-2.5-flash-lite", "gemini-2.0-flash") if m != model])
+    last_err = "No Admin Gemini API Keys configured"
 
     if n > 0:
-        for step in range(n):
-            idx = (cursor + step) % n
-            key = admin_keys[idx]
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-            try:
-                async with httpx.AsyncClient(timeout=45.0) as client:
-                    r = await client.post(url, json=payload)
-                if r.status_code == 200:
-                    data = r.json()
-                    txt = (
-                        data.get("candidates", [{}])[0]
-                        .get("content", {})
-                        .get("parts", [{}])[0]
-                        .get("text", "")
-                    )
-                    if txt:
-                        async with _get_gender_key_lock():
-                            status_map[str(idx)] = {"state": "ok", "at": now_mmt, "code": 200}
-                            _save_gender_gemini_cursor_and_status(idx, status_map)
-                        return {"ok": True, "text": txt, "source": "admin", "key_index": idx}
-                err_code = r.status_code
-                err_msg = (r.text or "")[:140]
-                print(f"[GenderAudit AdminKey#{idx+1}/{n}] HTTP {err_code}: {err_msg}")
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            for step in range(n):
+                idx = (cursor + step) % n
+                key = admin_keys[idx]
+                key_failed_code = 0
+                key_failed_msg = ""
+                for m_name in models_to_try:
+                    try:
+                        code, txt, emsg = await _post_gemini_once(client, key, parts, m_name)
+                        if code == 200 and txt:
+                            async with _get_gender_key_lock():
+                                status_map[str(idx)] = {"state": "ok", "at": now_mmt, "code": 200, "msg": m_name}
+                                _save_gender_gemini_cursor_and_status(idx, status_map)
+                            return {"ok": True, "text": txt, "source": "admin", "key_index": idx, "model": m_name}
+                        key_failed_code = code
+                        key_failed_msg = f"[{m_name}] HTTP {code}: {emsg}"
+                        print(f"[GenderAudit AdminKey#{idx+1}/{n}] {key_failed_msg}")
+                        if code in (401, 403, 429):
+                            break
+                    except Exception as exc:
+                        key_failed_code = 0
+                        key_failed_msg = f"[{m_name}] {type(exc).__name__}: {str(exc)[:140]}"
+                        print(f"[GenderAudit AdminKey#{idx+1}/{n}] {key_failed_msg}")
+                        break
+
+                last_err = key_failed_msg
                 next_idx = (idx + 1) % n
                 async with _get_gender_key_lock():
                     status_map[str(idx)] = {
-                        "state": "quota" if err_code == 429 else "error",
+                        "state": "quota" if key_failed_code == 429 else "error",
                         "at": now_mmt,
-                        "code": err_code,
+                        "code": key_failed_code,
+                        "msg": key_failed_msg[:180],
                     }
                     _save_gender_gemini_cursor_and_status(next_idx, status_map)
-            except Exception as exc:
-                print(f"[GenderAudit AdminKey#{idx+1}/{n}] Exception: {str(exc)[:120]}")
-                next_idx = (idx + 1) % n
-                async with _get_gender_key_lock():
-                    status_map[str(idx)] = {"state": "error", "at": now_mmt, "code": 0}
-                    _save_gender_gemini_cursor_and_status(next_idx, status_map)
 
-    # Admin Key မရှိ / အားလုံး Quota ကုန်သွားလျှင် User Gemini Key Fallback
     clean_u_keys = list(dict.fromkeys(
         str(k).strip() for k in (user_gemini_keys or []) if isinstance(k, str) and str(k).strip()
     ))
     if not clean_u_keys and user_email:
-        # User အရင်သိမ်းထားတဲ့ Key ရှိရင် ပြန်ဆွဲသုံးမည်
         saved_docs = list(user_api_keys_col.find({"email": user_email.strip().lower()}).sort("last_used_at", -1).limit(5))
         clean_u_keys = [str(d.get("api_key", "")).strip() for d in saved_docs if d.get("api_key")]
 
-    for uk in clean_u_keys:
-        if user_email:
-            _spawn_bg(record_user_gemini_key(user_email, uk, source="gender_audit_fallback"))
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={uk}"
-        try:
-            async with httpx.AsyncClient(timeout=45.0) as client:
-                r = await client.post(url, json=payload)
-            if r.status_code == 200:
-                data = r.json()
-                txt = (
-                    data.get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [{}])[0]
-                    .get("text", "")
-                )
-                if txt:
-                    return {"ok": True, "text": txt, "source": "user"}
-        except Exception as exc:
-            print(f"[GenderAudit UserKey Fallback Error]: {str(exc)[:120]}")
+    if clean_u_keys:
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            for uk in clean_u_keys:
+                if user_email:
+                    _spawn_bg(record_user_gemini_key(user_email, uk, source="gender_audit_fallback"))
+                for m_name in models_to_try:
+                    try:
+                        code, txt, emsg = await _post_gemini_once(client, uk, parts, m_name)
+                        if code == 200 and txt:
+                            return {"ok": True, "text": txt, "source": "user", "model": m_name}
+                        last_err = f"[UserKey/{m_name}] HTTP {code}: {emsg}"
+                        if code in (401, 403, 429):
+                            break
+                    except Exception as exc:
+                        last_err = f"[UserKey/{m_name}] {str(exc)[:120]}"
+                        break
 
-    return {"ok": False, "need_user_gemini_key": True, "error": "admin_keys_exhausted"}
+    return {"ok": False, "need_user_gemini_key": True, "error": last_err}
+
 
 
 @app.post("/api/login")
@@ -3748,6 +3775,7 @@ async def admin_get_gender_keys(request: Request):
             "state": st.get("state", "ready"),
             "code": st.get("code", 0),
             "at": st.get("at", ""),
+            "msg": st.get("msg", ""),
         })
     return {
         "status": "success",
@@ -3776,6 +3804,24 @@ async def admin_save_gender_keys(request: Request, data: dict):
     if "gsheet_webhook_secret" in data and str(data.get("gsheet_webhook_secret") or "").strip():
         settings_col.update_one({"key": "gsheet_webhook_secret"}, {"$set": {"value": str(data.get("gsheet_webhook_secret") or "").strip()}}, upsert=True)
     return {"status": "success"}
+
+
+@app.post("/api/admin/gender-keys/test")
+async def admin_test_gender_key(request: Request, data: dict = {}):
+    require_admin(request)
+    res = await call_gender_audit_gemini(
+        parts=[{"text": 'Return ONLY JSON: [{"id": 1, "g": "M"}]'}],
+        user_email="",
+        user_gemini_keys=[],
+    )
+    return {
+        "ok": bool(res.get("ok")),
+        "source": res.get("source", ""),
+        "key_index": res.get("key_index", -1),
+        "model": res.get("model", ""),
+        "error": res.get("error", ""),
+        "sample": str(res.get("text") or "")[:120],
+    }
 
 
 @app.post("/api/admin/gender-keys/reset-cursor")

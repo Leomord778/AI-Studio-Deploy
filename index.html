@@ -3002,12 +3002,12 @@ Format strictly as JSON ONLY:
                  const list = data.jobs || [];
                  const savedAlerted = new Set(getSafeStorage('mingala_sound_alerted_v2', []));
                  for (const j of list) {
+                                    if (j && j.need_user_gemini_key && j.status !== 'completed') { window.__promptedGKeyJobs = window.__promptedGKeyJobs || {}; if (!window.__promptedGKeyJobs[j.job_id]) { window.__promptedGKeyJobs[j.job_id] = true; setNeedUserKeyPrompt(true); } }
                      if (j.status === 'completed' && j.sound_notified === false && !alertedJobsRef.current.has(j.job_id) && !savedAlerted.has(j.job_id)) {
                          alertedJobsRef.current.add(j.job_id);
                          savedAlerted.add(j.job_id);
                          setSafeStorage('mingala_sound_alerted_v2', Array.from(savedAlerted).slice(-200));
                          apiFetch(`/api/mingala/jobs/${encodeURIComponent(j.job_id)}/ack-sound`, { method: 'POST' }).catch(() => {});
-                                    if (j.need_user_gemini_key) { window.__promptedGKeyJobs = window.__promptedGKeyJobs || {}; if (!window.__promptedGKeyJobs[j.job_id]) { window.__promptedGKeyJobs[j.job_id] = true; setNeedUserKeyPrompt(true); } }
                          playMingalaAlarm(j.filename || 'Recap ဗီဒီယို ပြီးဆုံးပါပြီ', false);
                          fetchUserData(user.email);
                          break;
@@ -6731,6 +6731,24 @@ Format strictly as JSON ONLY:
                                                 <p className="text-xs opacity-75">နှစ်သံထွက် (ကျား/မ) ခွဲပေးတဲ့အပိုင်းသီးသန့်အတွက် Smart Cursor Rotation — Quota ကုန်ရင် အောက်က Key ဆက်သုံးပြီး နောက်ဆုံးကုန်မှ #1 ပြန်ပတ်မည် (User များ လုံးဝမမြင်ရပါ)။</p>
                                             </div>
                                             <div className="flex gap-2">
+                                                <button
+                                                    type="button"
+                                                    disabled={adminGenderBusy}
+                                                    onClick={async () => {
+                                                        setAdminGenderBusy(true);
+                                                        try {
+                                                            const r = await apiFetch('/api/admin/gender-keys/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                                                            const d = await r.json();
+                                                            await loadAdminGenderKeys();
+                                                            if (d.ok) alert(`✅ Key #${(d.key_index ?? 0) + 1} အလုပ်လုပ်ပါသည်! (Model: ${d.model})`);
+                                                            else alert(`❌ Key မရပါ: ${d.error || 'Unknown error'}`);
+                                                        } catch (e) { alert('Test error: ' + e.message); }
+                                                        finally { setAdminGenderBusy(false); }
+                                                    }}
+                                                    className="px-3 py-2 rounded-xl bg-emerald-600 text-white text-xs font-black disabled:opacity-50"
+                                                >
+                                                    🧪 Test Key
+                                                </button>
                                                 <button type="button" onClick={loadAdminGenderKeys} className={`px-3 py-2 rounded-xl text-xs font-bold ${neoBtnClass}`}>🔄 Refresh</button>
                                                 <button
                                                     type="button"
@@ -6761,6 +6779,7 @@ Format strictly as JSON ONLY:
                                                                 <div className="text-[10px] opacity-70">
                                                                     Status: <b className={item.state==='ok' ? 'text-emerald-400' : item.state==='quota' ? 'text-amber-400' : item.state==='error' ? 'text-red-400' : 'text-slate-300'}>{String(item.state || 'ready').toUpperCase()}</b> {item.at ? `(${item.at})` : ''}
                                                                 </div>
+                                                                {item.msg && <div className="text-[10px] font-mono text-rose-300 break-all mt-0.5">{item.msg}</div>}
                                                             </div>
                                                             <button
                                                                 type="button"
