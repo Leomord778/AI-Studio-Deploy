@@ -2001,7 +2001,7 @@ async def audit_uncertain_speakers_multimodal(
             seg_jpg.unlink(missing_ok=True)
 
             src_txt = str(u.get("src_text") or "").replace("\n", " ").strip()[:120]
-            tr_txt = str(u.get("translated_text") or "").replace("\n", " ").strip()[:120]
+            tr_txt = str(u.get("_raw_mm_preview") or u.get("translated_text") or "").replace("\n", " ").strip()[:120]
             manifest_lines.append(
                 f"ID={uid} | AudioReel {seg_start_r:.2f}s-{seg_start_r + seg_dur_r:.2f}s | "
                 f"Frame={'YES' if has_img else 'NO'} | Orig: {src_txt} | MM: {tr_txt}"
@@ -3179,34 +3179,40 @@ async def process_mingala_server_job(
                 if tool == "recap" and str(settings.get("voice_mode", "single")).lower() == "multi" and deps.get("call_gender_audit_gemini") and b_utts:
                     try:
                         for _u_tr in b_utts:
-                            if not _u_tr.get("translated_text"):
-                                _u_tr["translated_text"] = translated_map.get(int(_u_tr["utt_id"]), "")
+                            _u_tr["_raw_mm_preview"] = translated_map.get(int(_u_tr["utt_id"]), "")
                         producer_note = f"ကျား/မ အသံ+မျက်နှာ Gemini စစ်နေသည် (Block {b_idx + 1}/{num_blocks})"
                         update_job(build_stage_payload())
-                        audit_res = await audit_uncertain_speakers_multimodal(
-                            input_path=input_path,
-                            utterances=b_utts,
-                            chunks_dir=chunks_dir,
-                            deps=deps,
-                            settings=settings,
-                            user_email=email,
+                        audit_res = await asyncio.wait_for(
+                            audit_uncertain_speakers_multimodal(
+                                input_path=input_path,
+                                utterances=b_utts,
+                                chunks_dir=chunks_dir,
+                                deps=deps,
+                                settings=settings,
+                                user_email=email,
+                            ),
+                            timeout=45.0,
                         )
                         print(f"[MultimodalGenderAudit] Block {b_idx + 1} result: {audit_res}")
                         if isinstance(audit_res, dict) and audit_res.get("need_user_gemini_key"):
                             update_job({"need_user_gemini_key": True, "gender_audit_error": str(audit_res.get("error") or "")[:180]})
+                    except asyncio.TimeoutError:
+                        print(f"[MultimodalGenderAudit] Block {b_idx + 1} timed out (45s) -> continuing to TTS immediately")
                     except Exception as _aud_err:
-                        print(f"[MultimodalGenderAudit] Block {b_idx} skipped: {_aud_err}")
+                        print(f"[MultimodalGenderAudit] Block {b_idx + 1} skipped: {_aud_err}")
 
                 missing_trigger_ids = []
                 for u in b_utts:
                     uid = int(u["utt_id"])
                     dur_u = max(0.3, float(u["end"]) - float(u["start"]))
                     eff_g = u.get("audited_gender") or u.get("speaker_gender", "unknown")
-                    if u.get("audited_gender") or not u.get("translated_text"):
-                        u["translated_text"] = enforce_burmese_speaker_pronouns(_sanitize_tts_text(u.get("src_text", ""), translated_map.get(uid, ""), dur_sec=dur_u), eff_g, settings)
+                    raw_line = translated_map.get(uid, "") or u.get("translated_text", "")
+                    if raw_line:
+                        u["translated_text"] = enforce_burmese_speaker_pronouns(_sanitize_tts_text(u.get("src_text", ""), raw_line, dur_sec=dur_u), eff_g, settings)
                     if tool == "recap" and uid not in tts_tasks_by_uid and u.get("translated_text"):
                         missing_trigger_ids.append(uid)
                 if missing_trigger_ids:
+                    print(f"[MultiVoice TTS] Block {b_idx + 1}: triggering TTS for {len(missing_trigger_ids)} lines")
                     _trigger_streaming_parallel_tts(missing_trigger_ids, allow_multi=True)
 
                 if tool == "recap" and b_utts:

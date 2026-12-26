@@ -1177,8 +1177,9 @@ def _mask_key(k: str) -> str:
 
 
 _DISCOVERED_GEMINI_MODELS_CACHE = {"ts": 0.0, "models": []}
+_OVERLOADED_GEMINI_MODELS: dict[str, float] = {}
+_LAST_OK_GEMINI_MODEL: str = ""
 
-_DISCOVERED_GEMINI_MODELS_CACHE = {"ts": 0.0, "models": []}
 
 def _extract_gemini_text(data: dict) -> str:
     cands = data.get("candidates") or []
@@ -1195,7 +1196,7 @@ def _extract_gemini_text(data: dict) -> str:
 def _model_priority_key(m_name: str) -> tuple:
     ml = m_name.lower()
     is_flash = 0 if "flash" in ml else 1
-    is_lite = 1 if "lite" in ml else 0
+    is_lite = 0 if "lite" in ml else 1  # lite models are faster & much less 503-prone
     is_preview = 1 if ("preview" in ml or "exp" in ml) else 0
     nums = [int(x) for x in re.findall(r"\d+", ml)]
     maj = nums[0] if len(nums) > 0 else 0
@@ -1208,7 +1209,7 @@ async def _discover_gemini_flash_models(client: httpx.AsyncClient, key: str, for
     if not force and _DISCOVERED_GEMINI_MODELS_CACHE["models"] and (now_ts - _DISCOVERED_GEMINI_MODELS_CACHE["ts"] < 3600.0):
         return list(_DISCOVERED_GEMINI_MODELS_CACHE["models"])
     try:
-        r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
+        r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}", timeout=10.0)
         if r.status_code == 200:
             raw_models = (r.json() or {}).get("models") or []
             bad_tokens = ("tts", "image", "embedding", "imagen", "veo", "lyria", "aqa", "robotics", "computer-use", "live", "gemma", "nano", "native-audio")
@@ -1236,6 +1237,21 @@ async def _discover_gemini_flash_models(client: httpx.AsyncClient, key: str, for
     except Exception as exc:
         print(f"[GenderAudit] Model discovery error: {str(exc)[:120]}")
     return []
+
+
+def _order_healthy_models(base_list: list[str]) -> list[str]:
+    now_ts = time.time()
+    ordered = []
+    if _LAST_OK_GEMINI_MODEL:
+        ordered.append(_LAST_OK_GEMINI_MODEL)
+    for m_name in base_list:
+        if m_name and m_name not in ordered:
+            ordered.append(m_name)
+    healthy = [m_name for m_name in ordered if _OVERLOADED_GEMINI_MODELS.get(m_name, 0.0) <= now_ts]
+    if healthy:
+        return healthy
+    # All models are on cooldown -> try the one whose cooldown expires soonest (only 1-2 models)
+    return sorted(ordered, key=lambda x: _OVERLOADED_GEMINI_MODELS.get(x, 0.0))[:2]
 
 
 async def _post_gemini_once(client: httpx.AsyncClient, key: str, parts: list, model: str) -> tuple[int, str, str]:
@@ -1273,16 +1289,17 @@ async def call_gender_audit_gemini(
     parts: list,
     user_email: str = "",
     user_gemini_keys: Optional[list[str]] = None,
-    model: str = "gemini-3.8-flash",
+    model: str = "gemini-3.5-flash-lite",
 ) -> dict:
+    global _LAST_OK_GEMINI_MODEL
     async with _get_gender_key_lock():
         admin_keys, cursor, status_map = _load_gender_gemini_pool()
 
     n = len(admin_keys)
     now_mmt = format_mmt_time(current_utc(), "%m-%d %I:%M %p")
     default_models = [
-        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
         "gemini-3.5-flash",
         "gemini-2.5-flash",
     ]
@@ -1290,17 +1307,20 @@ async def call_gender_audit_gemini(
         default_models.insert(0, model)
 
     last_err = "No Admin Gemini API Keys configured"
+    all_overloaded = False
 
     if n > 0:
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        async with httpx.AsyncClient(timeout=22.0) as client:
             discovered = await _discover_gemini_flash_models(client, admin_keys[cursor])
-            models_to_try = list(dict.fromkeys((discovered or []) + default_models))[:6]
+            base_models = list(dict.fromkeys((discovered or []) + default_models))[:6]
+            models_to_try = _order_healthy_models(base_models)
 
             for step in range(n):
                 idx = (cursor + step) % n
                 key = admin_keys[idx]
                 key_failed_code = 0
                 key_failed_msg = ""
+                key_saw_only_503 = True
                 tried_rediscover = False
 
                 m_idx = 0
@@ -1310,28 +1330,53 @@ async def call_gender_audit_gemini(
                     try:
                         code, txt, emsg = await _post_gemini_once(client, key, parts, m_name)
                         if code == 200 and txt:
+                            _LAST_OK_GEMINI_MODEL = m_name
+                            _OVERLOADED_GEMINI_MODELS.pop(m_name, None)
                             async with _get_gender_key_lock():
                                 status_map[str(idx)] = {"state": "ok", "at": now_mmt, "code": 200, "msg": m_name}
                                 _save_gender_gemini_cursor_and_status(idx, status_map)
                             return {"ok": True, "text": txt, "source": "admin", "key_index": idx, "model": m_name}
+
                         key_failed_code = code
                         key_failed_msg = f"[{m_name}] HTTP {code}: {emsg}"
                         print(f"[GenderAudit AdminKey#{idx+1}/{n}] {key_failed_msg}")
+
+                        if code in (500, 502, 503, 504):
+                            # Model is overloaded on Google's side -> cooldown 3 mins & immediately try next model
+                            _OVERLOADED_GEMINI_MODELS[m_name] = time.time() + 180.0
+                            continue
+
+                        key_saw_only_503 = False
                         if code == 404 and not tried_rediscover:
                             tried_rediscover = True
                             fresh = await _discover_gemini_flash_models(client, key, force=True)
-                            for fm in fresh:
+                            for fm in _order_healthy_models(fresh):
                                 if fm not in models_to_try:
                                     models_to_try.insert(m_idx, fm)
                         if code in (401, 403, 429):
                             break
+                    except httpx.TimeoutException:
+                        key_failed_code = 504
+                        key_failed_msg = f"[{m_name}] Timeout (22s)"
+                        print(f"[GenderAudit AdminKey#{idx+1}/{n}] {key_failed_msg}")
+                        _OVERLOADED_GEMINI_MODELS[m_name] = time.time() + 120.0
+                        continue
                     except Exception as exc:
+                        key_saw_only_503 = False
                         key_failed_code = 0
                         key_failed_msg = f"[{m_name}] {type(exc).__name__}: {str(exc)[:140]}"
                         print(f"[GenderAudit AdminKey#{idx+1}/{n}] {key_failed_msg}")
                         break
 
                 last_err = key_failed_msg
+                if key_saw_only_503 and key_failed_code in (500, 502, 503, 504):
+                    # Google models are globally overloaded; don't burn remaining keys or hang TTS
+                    all_overloaded = True
+                    async with _get_gender_key_lock():
+                        status_map[str(idx)] = {"state": "busy", "at": now_mmt, "code": key_failed_code, "msg": key_failed_msg[:180]}
+                        _save_gender_gemini_cursor_and_status(idx, status_map)
+                    break
+
                 next_idx = (idx + 1) % n
                 async with _get_gender_key_lock():
                     status_map[str(idx)] = {
@@ -1342,6 +1387,9 @@ async def call_gender_audit_gemini(
                     }
                     _save_gender_gemini_cursor_and_status(next_idx, status_map)
 
+    if all_overloaded:
+        return {"ok": False, "overloaded": True, "need_user_gemini_key": False, "error": last_err}
+
     clean_u_keys = list(dict.fromkeys(
         str(k).strip() for k in (user_gemini_keys or []) if isinstance(k, str) and str(k).strip()
     ))
@@ -1350,9 +1398,9 @@ async def call_gender_audit_gemini(
         clean_u_keys = [str(d.get("api_key", "")).strip() for d in saved_docs if d.get("api_key")]
 
     if clean_u_keys:
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        async with httpx.AsyncClient(timeout=22.0) as client:
             u_models = await _discover_gemini_flash_models(client, clean_u_keys[0])
-            u_try = list(dict.fromkeys((u_models or []) + default_models))[:5]
+            u_try = _order_healthy_models(list(dict.fromkeys((u_models or []) + default_models))[:5])
             for uk in clean_u_keys:
                 if user_email:
                     _spawn_bg(record_user_gemini_key(user_email, uk, source="gender_audit_fallback"))
@@ -1360,8 +1408,12 @@ async def call_gender_audit_gemini(
                     try:
                         code, txt, emsg = await _post_gemini_once(client, uk, parts, m_name)
                         if code == 200 and txt:
+                            _LAST_OK_GEMINI_MODEL = m_name
                             return {"ok": True, "text": txt, "source": "user", "model": m_name}
                         last_err = f"[UserKey/{m_name}] HTTP {code}: {emsg}"
+                        if code in (500, 502, 503, 504):
+                            _OVERLOADED_GEMINI_MODELS[m_name] = time.time() + 180.0
+                            continue
                         if code in (401, 403, 429):
                             break
                     except Exception as exc:
