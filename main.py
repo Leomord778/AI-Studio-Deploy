@@ -1176,6 +1176,8 @@ def _mask_key(k: str) -> str:
     return f"{k[:6]}...{k[-4:]}"
 
 
+_DISCOVERED_GEMINI_MODELS_CACHE = {"ts": 0.0, "models": []}
+
 def _extract_gemini_text(data: dict) -> str:
     cands = data.get("candidates") or []
     if not cands:
@@ -1186,6 +1188,52 @@ def _extract_gemini_text(data: dict) -> str:
         return "\n".join(normal).strip()
     fallback = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
     return "\n".join(fallback).strip()
+
+
+def _model_priority_key(m_name: str) -> tuple:
+    ml = m_name.lower()
+    is_flash = 0 if "flash" in ml else 1
+    is_lite = 1 if "lite" in ml else 0
+    is_preview = 1 if ("preview" in ml or "exp" in ml) else 0
+    nums = [int(x) for x in re.findall(r"\d+", ml)]
+    maj = nums[0] if len(nums) > 0 else 0
+    minor = nums[1] if len(nums) > 1 else 0
+    return (is_flash, is_preview, is_lite, -maj, -minor, ml)
+
+
+async def _discover_gemini_flash_models(client: httpx.AsyncClient, key: str, force: bool = False) -> list[str]:
+    now_ts = time.time()
+    if not force and _DISCOVERED_GEMINI_MODELS_CACHE["models"] and (now_ts - _DISCOVERED_GEMINI_MODELS_CACHE["ts"] < 3600.0):
+        return list(_DISCOVERED_GEMINI_MODELS_CACHE["models"])
+    try:
+        r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
+        if r.status_code == 200:
+            raw_models = (r.json() or {}).get("models") or []
+            bad_tokens = ("tts", "image", "embedding", "imagen", "veo", "lyria", "aqa", "robotics", "computer-use", "live", "gemma", "nano", "native-audio")
+            cands = []
+            for item in raw_models:
+                if not isinstance(item, dict):
+                    continue
+                methods = item.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                full_name = str(item.get("name") or "")
+                short_name = full_name.split("/")[-1].strip()
+                sl = short_name.lower()
+                if not sl.startswith("gemini-"):
+                    continue
+                if any(bt in sl for bt in bad_tokens):
+                    continue
+                cands.append(short_name)
+            cands = sorted(list(dict.fromkeys(cands)), key=_model_priority_key)
+            if cands:
+                _DISCOVERED_GEMINI_MODELS_CACHE["models"] = cands[:6]
+                _DISCOVERED_GEMINI_MODELS_CACHE["ts"] = now_ts
+                print(f"[GenderAudit] Auto-discovered Gemini models: {cands[:6]}")
+                return list(cands[:6])
+    except Exception as exc:
+        print(f"[GenderAudit] Model discovery error: {str(exc)[:120]}")
+    return []
 
 
 async def _post_gemini_once(client: httpx.AsyncClient, key: str, parts: list, model: str) -> tuple[int, str, str]:
@@ -1223,24 +1271,40 @@ async def call_gender_audit_gemini(
     parts: list,
     user_email: str = "",
     user_gemini_keys: Optional[list[str]] = None,
-    model: str = "gemini-2.5-flash",
+    model: str = "gemini-3.8-flash",
 ) -> dict:
     async with _get_gender_key_lock():
         admin_keys, cursor, status_map = _load_gender_gemini_pool()
 
     n = len(admin_keys)
     now_mmt = format_mmt_time(current_utc(), "%m-%d %I:%M %p")
-    models_to_try = [model] + ([m for m in ("gemini-2.5-flash-lite", "gemini-2.0-flash") if m != model])
+    default_models = [
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-2.5-flash",
+    ]
+    if model and model not in default_models:
+        default_models.insert(0, model)
+
     last_err = "No Admin Gemini API Keys configured"
 
     if n > 0:
         async with httpx.AsyncClient(timeout=90.0) as client:
+            discovered = await _discover_gemini_flash_models(client, admin_keys[cursor])
+            models_to_try = list(dict.fromkeys((discovered or []) + default_models))[:6]
+
             for step in range(n):
                 idx = (cursor + step) % n
                 key = admin_keys[idx]
                 key_failed_code = 0
                 key_failed_msg = ""
-                for m_name in models_to_try:
+                tried_rediscover = False
+
+                m_idx = 0
+                while m_idx < len(models_to_try):
+                    m_name = models_to_try[m_idx]
+                    m_idx += 1
                     try:
                         code, txt, emsg = await _post_gemini_once(client, key, parts, m_name)
                         if code == 200 and txt:
@@ -1251,6 +1315,12 @@ async def call_gender_audit_gemini(
                         key_failed_code = code
                         key_failed_msg = f"[{m_name}] HTTP {code}: {emsg}"
                         print(f"[GenderAudit AdminKey#{idx+1}/{n}] {key_failed_msg}")
+                        if code == 404 and not tried_rediscover:
+                            tried_rediscover = True
+                            fresh = await _discover_gemini_flash_models(client, key, force=True)
+                            for fm in fresh:
+                                if fm not in models_to_try:
+                                    models_to_try.insert(m_idx, fm)
                         if code in (401, 403, 429):
                             break
                     except Exception as exc:
@@ -1279,10 +1349,12 @@ async def call_gender_audit_gemini(
 
     if clean_u_keys:
         async with httpx.AsyncClient(timeout=90.0) as client:
+            u_models = await _discover_gemini_flash_models(client, clean_u_keys[0])
+            u_try = list(dict.fromkeys((u_models or []) + default_models))[:5]
             for uk in clean_u_keys:
                 if user_email:
                     _spawn_bg(record_user_gemini_key(user_email, uk, source="gender_audit_fallback"))
-                for m_name in models_to_try:
+                for m_name in u_try:
                     try:
                         code, txt, emsg = await _post_gemini_once(client, uk, parts, m_name)
                         if code == 200 and txt:
